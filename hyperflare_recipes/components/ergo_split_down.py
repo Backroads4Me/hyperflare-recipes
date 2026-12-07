@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import cache
 import hashlib
 from pathlib import Path
@@ -12,6 +13,16 @@ from pathlib import Path
 import torch
 
 _LOADED_MODULE = None
+DECODE_MAX_BLOCK_M = 16
+
+
+@dataclass(frozen=True)
+class ScalePackStats:
+    """Observed 4-bit UE8M0 delta scale clamping statistics for one packing call."""
+
+    observed_max_delta: int
+    clamped_count: int
+    total_scales: int
 
 
 @cache
@@ -42,13 +53,25 @@ def _prepare_cached(kernel_cache: str):
     )
 
 
-def prepare(kernel_cache: Path | str | None = None):
-    """Compile and cache the SM103 split-tier down_proj CUDA extension."""
+def prepare(kernel_cache: Path | str | None = None, *, device: torch.device | int | None = None):
+    """Compile and cache the SM103 split-tier down_proj CUDA extension.
+
+    When ``device`` is given, also runs per-device persistent-prefill shared-memory
+    opt-in and SM-count initialization on that CUDA ordinal before graph capture.
+    """
     global _LOADED_MODULE
     if kernel_cache is None:
         kernel_cache = Path("/tmp/flare-ergo-split-down-cache")
     mod = _prepare_cached(str(Path(kernel_cache).resolve()))
     _LOADED_MODULE = mod
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type != "cuda":
+            raise ValueError(f"ergo_split_down preparation requires a CUDA device, got {dev}")
+        ordinal = torch.cuda.current_device() if dev.index is None else int(dev.index)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("ergo_split_down per-device setup must run before graph capture")
+        mod.prepare_persistent_prefill(ordinal)
     return mod
 
 
@@ -73,19 +96,27 @@ def pack_down_scales_4bit(
     *,
     s_base: torch.Tensor | None = None,
     s_delta: torch.Tensor | None = None,
-    max_clamp_delta: int = 1,
-    max_clamped_fraction: float = 1e-5,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    max_clamp_delta: int = 0,
+    max_clamped_count: int | None = None,
+    max_clamped_fraction: float = 0.0,
+    return_stats: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, ScalePackStats]:
     """Pack checkpoint down_proj_scale [E, 8192, 128] uint8 into branchless 4-bit delta tables.
 
-    Any channel exponent below ``max_exp - 15`` in its 32-element group is clamped up to
-    ``max_exp - 15``. Raises ``ValueError`` if clamping exceeds ``max_clamp_delta`` exponent
-    steps or ``max_clamped_fraction`` of packed scales.
+    Defaults to strictly lossless packing (``max_clamp_delta=0``). Callers that explicitly
+    enable bounded outlier clamping (``max_clamp_delta > 0``) must also provide either
+    ``max_clamped_count`` or ``max_clamped_fraction``; any channel exponent below
+    ``max_exp - 15`` in its 32-element group is clamped up to ``max_exp - 15`` and rejected
+    with ``ValueError`` if either observed delta or count exceeds its bound.
     """
     if scales_u8.ndim != 3 or scales_u8.shape[1:] != (8192, 128) or scales_u8.dtype != torch.uint8:
         raise ValueError(f"pack_down_scales_4bit expects [E, 8192, 128] uint8, got {tuple(scales_u8.shape)} {scales_u8.dtype}")
     if type(max_clamp_delta) is not int or max_clamp_delta < 0:
         raise ValueError(f"pack_down_scales_4bit max_clamp_delta must be a nonnegative int, got {max_clamp_delta!r}")
+    if max_clamped_count is not None and (type(max_clamped_count) is not int or max_clamped_count < 0):
+        raise ValueError(
+            f"pack_down_scales_4bit max_clamped_count must be None or a nonnegative int, got {max_clamped_count!r}"
+        )
     if not (0.0 <= float(max_clamped_fraction) <= 1.0):
         raise ValueError(
             f"pack_down_scales_4bit max_clamped_fraction must be in [0, 1], got {max_clamped_fraction!r}"
@@ -98,13 +129,25 @@ def pack_down_scales_4bit(
     clamp_stats = torch.zeros((2,), dtype=torch.int32, device=scales_u8.device)
     _require_module().pack_down_scales_4bit(scales_u8.contiguous(), s_base, s_delta, clamp_stats)
     observed_delta, clamped_count = clamp_stats.tolist()
-    max_allowed_clamped = int(scales_u8.numel() * float(max_clamped_fraction))
+    total_scales = int(scales_u8.numel())
+    if max_clamp_delta == 0:
+        max_allowed_clamped = 0
+    elif max_clamped_count is not None:
+        max_allowed_clamped = max_clamped_count
+    else:
+        max_allowed_clamped = int(total_scales * float(max_clamped_fraction))
     if observed_delta > max_clamp_delta or clamped_count > max_allowed_clamped:
         raise ValueError(
             f"pack_down_scales_4bit exponent clamping exceeded bound: "
             f"max_clamp_delta={observed_delta} (limit {max_clamp_delta}), "
-            f"clamped={clamped_count}/{scales_u8.numel()} (limit {max_allowed_clamped}); "
+            f"clamped={clamped_count}/{total_scales} (limit {max_allowed_clamped}); "
             "disable sm103_split_tier to preserve full 8-bit UE8M0 scales"
+        )
+    if return_stats:
+        return s_base, s_delta, ScalePackStats(
+            observed_max_delta=int(observed_delta),
+            clamped_count=int(clamped_count),
+            total_scales=total_scales,
         )
     return s_base, s_delta
 
@@ -308,8 +351,28 @@ def run_sparse_down_decode(
     y_out: torch.Tensor,
     split_k: int = 4,
     eps: float = 1e-12,
+    block_m: int = DECODE_MAX_BLOCK_M,
 ) -> torch.Tensor:
-    """Execute sparse 1D-TMA down_proj + post-expert RMSNorm + weighted combine for T <= 32."""
+    """Execute sparse 1D-TMA down_proj + post-expert RMSNorm + weighted combine for producer ``block_m <= 16``.
+
+    Metadata entries in ``sparse_meta[:, 1]`` must originate from a producer configured with
+    ``block_m <= 16``; wider blocks must be dispatched to :func:`run_prefill_down`.
+    """
+    if type(block_m) is not int or not 1 <= block_m <= DECODE_MAX_BLOCK_M:
+        raise ValueError(
+            f"run_sparse_down_decode requires producer block_m in [1, {DECODE_MAX_BLOCK_M}], "
+            f"got {block_m!r}; dispatch wider blocks to run_prefill_down"
+        )
+    if sparse_act_val.ndim != 3 or sparse_act_val.shape[2] != DECODE_MAX_BLOCK_M:
+        raise ValueError(
+            f"run_sparse_down_decode requires sparse_act_val shape [max_blocks, 4096, {DECODE_MAX_BLOCK_M}], "
+            f"got {tuple(sparse_act_val.shape)}"
+        )
+    if v_buf.ndim != 3 or v_buf.shape[1] != DECODE_MAX_BLOCK_M:
+        raise ValueError(
+            f"run_sparse_down_decode requires v_buf shape [max_blocks, {DECODE_MAX_BLOCK_M}, 8192], "
+            f"got {tuple(v_buf.shape)}"
+        )
     _ergo_sparse_down_decode_op(
         w_hbm,
         w_host,

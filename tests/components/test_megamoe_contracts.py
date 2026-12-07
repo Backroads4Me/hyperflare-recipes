@@ -306,8 +306,8 @@ def test_megamoe_prefill_sparse_bounds_cover_all_row_counts():
             return 64
 
     blocks, rows = _max_prefill_sparse_bounds(256, 64, 8, library=FakeLibrary())
-    assert len(calls) == 64 - 33 + 1
-    assert calls[0] == (1, 256, 64, 33, 8, "fp8xfp4")
+    assert len(calls) == 64
+    assert calls[0] == (1, 256, 64, 1, 8, "fp8xfp4")
     assert blocks == 256 + (64 * 8 + 63) // 64
     assert rows == blocks * 64
 
@@ -372,3 +372,39 @@ def test_megamoe_shared_experts_two_and_staged_l1_only_sparse_guards():
         dummy(x, ids, probs, pad, staged=(object(), object()))
     with pytest.raises(ValueError, match="not supported with l1_only_sparse"):
         dummy.encoded(x, inputs=(None, None), staged=(object(), object()))
+
+
+def test_megamoe_sparse_decode_block_m_boundary_and_prefill_bounds():
+    from hyperflare_recipes.components.ergo_split_down import DECODE_MAX_BLOCK_M, run_sparse_down_decode
+
+    # With 4 experts, 32 tokens, top_k=8 -> expected=64 -> block_m=64 > 16 even though t <= 32.
+    bm = _tiered_block_m(4, 32, 8)
+    assert bm > DECODE_MAX_BLOCK_M
+    max_blocks, max_rows = _max_prefill_sparse_bounds(4, 32, 8)
+    expected_blocks = 4 + (32 * 8 + bm - 1) // bm
+    assert max_blocks >= expected_blocks
+    assert max_rows >= expected_blocks * bm
+
+    # Direct wrapper must reject producer block_m > 16 before touching CUDA kernels.
+    empty = torch.empty((1,), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="producer block_m in \\[1, 16\\]"):
+        run_sparse_down_decode(
+            w_hbm=empty,
+            w_host=empty,
+            down_slot_map=empty,
+            s_base=empty,
+            s_delta=empty,
+            sparse_act_idx=empty,
+            sparse_act_cnt=empty,
+            sparse_act_val=torch.empty((1, 4096, 16), dtype=torch.bfloat16),
+            sparse_meta=empty,
+            sparse_num_blocks=empty,
+            post_norm_w=empty,
+            topk_idx=empty,
+            topk_weights=empty,
+            v_buf=torch.empty((1, 16, 8192), dtype=torch.float32),
+            slot_out=empty,
+            shared_out=None,
+            y_out=empty,
+            block_m=32,
+        )

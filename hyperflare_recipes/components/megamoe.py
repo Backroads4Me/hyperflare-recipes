@@ -85,16 +85,18 @@ def _tiered_block_m(num_experts: int, num_tokens: int, num_topk: int) -> int:
 def _max_prefill_sparse_bounds(
     experts: int, capacity: int, top_k: int, *, library=None
 ) -> tuple[int, int]:
-    """Return exact (max_blocks, max_rows) across every prefill row count in [33, capacity]."""
+    """Return exact (max_blocks, max_rows) across every non-decode-sparse row count in [1, capacity]."""
     max_decode_blocks = 256
     max_blocks = max_decode_blocks
     max_rows = max_decode_blocks * 16
-    for t in range(33, capacity + 1):
+    for t in range(1, capacity + 1):
         bm = (
             int(library.get_block_m_for_mega_moe(1, experts, capacity, t, top_k, "fp8xfp4"))
             if library is not None
             else _tiered_block_m(experts, t, top_k)
         )
+        if t <= 32 and bm <= 16:
+            continue
         blocks = experts + triton.cdiv(t * top_k, bm)
         if blocks > max_blocks:
             max_blocks = blocks
@@ -165,7 +167,7 @@ class MegaMoeWorkspace:
             if g.l1_only_sparse:
                 from hyperflare_recipes.components.ergo_split_down import prepare as prepare_split_down
 
-                prepare_split_down(kernel_cache)
+                prepare_split_down(kernel_cache, device=device)
                 max_decode_blocks = 256
                 max_prefill_blocks, max_prefill_rows = _max_prefill_sparse_bounds(
                     g.experts, g.capacity, g.top_k, library=self.library
@@ -391,16 +393,17 @@ class _State:
         if q.tiled_weights:
             extra_kwargs["tiled_weights"] = True
         ws = self.workspace
+        use_sparse_decode = q.l1_only_sparse and q.rows <= 32 and q.prefill_block_m <= 16
         use_pdl_decode = (
-            q.l1_only_sparse
-            and 2 <= q.rows <= 32
+            use_sparse_decode
+            and q.rows >= 2
             and device_sms >= 152
             and q.compute_sm_count == 0
         )
         l1_num_sms = 80 if use_pdl_decode else (effective_sms if 0 < effective_sms < device_sms else 0)
         if q.l1_only_sparse:
             extra_kwargs["l1_only_sparse"] = True
-            if q.rows <= 32:
+            if use_sparse_decode:
                 max_b = min(q.rows * q.top_k, 256)
                 extra_kwargs["sparse_act_idx"] = ws.sparse_act_idx[:max_b]
                 extra_kwargs["sparse_act_cnt"] = ws.sparse_act_cnt[:max_b]
@@ -448,7 +451,7 @@ class _State:
             topk_idx = topk_idx_all[:q.rows]
             topk_weights = topk_weights_all[:q.rows]
             mod = _require_module()
-            if q.rows <= 32:
+            if use_sparse_decode:
                 max_b = min(q.rows * q.top_k, 256)
                 if use_pdl_decode:
                     mod.run_sparse_down_decode_pdl(
@@ -723,6 +726,18 @@ class PreparedMegaMoe:
             int(workspace.library.get_block_m_for_mega_moe(1, g.experts, g.capacity, rows, g.top_k, "fp8xfp4"))
             if g.l1_only_sparse else 16
         )
+        if g.l1_only_sparse:
+            if prefill_bm <= 0 or prefill_bm > 256:
+                raise ValueError(
+                    f"MegaMoE l1_only_sparse requires producer block_m in [1, 256], got {prefill_bm}"
+                )
+            if rows > 32 or prefill_bm > 16:
+                max_pb = g.experts + triton.cdiv(rows * g.top_k, prefill_bm)
+                if max_pb > workspace.sparse_meta.shape[0] or max_pb * prefill_bm > workspace.dense_act_val.shape[0]:
+                    raise ValueError(
+                        f"MegaMoE l1_only_sparse workspace cannot hold {max_pb} blocks x block_m={prefill_bm} "
+                        f"(rows={rows}, experts={g.experts}, top_k={g.top_k})"
+                    )
         q = MegaMoeQuery(rows, g.experts, g.capacity, g.top_k, g.hidden, g.intermediate,
             g.shared_experts, tuple(workspace.views[1].stride()),
             tuple(workspace.views[5].stride()) if shared is not None else (0, 0), block_m, clamp,

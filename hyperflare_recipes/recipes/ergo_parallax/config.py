@@ -255,6 +255,8 @@ class ErgoSM103Config:
     hbm_down_by_layer: tuple[tuple[str, int], ...] = ()
     nvfp4_shared: bool = False
     nvfp4_dspark_mlp: bool = False
+    split_scale_max_clamp_delta: int = 0
+    split_scale_max_clamped_scales: int = 0
 
     def hbm_down_for(self, name: str) -> int:
         for layer_name, count in self.hbm_down_by_layer:
@@ -263,17 +265,39 @@ class ErgoSM103Config:
         return self.hbm_down_experts
 
     @classmethod
-    def calibrated(cls, *, context: int | None = None, split_tier: bool = True) -> "ErgoSM103Config":
+    def calibrated(
+        cls,
+        *,
+        context: int | None = None,
+        split_tier: bool = True,
+        split_scale_max_clamp_delta: int | None = None,
+        split_scale_max_clamped_scales: int | None = None,
+    ) -> "ErgoSM103Config":
         """Load the bundled multi-domain calibrated heterogeneous GB300 placement for 64-layer Ergo."""
         asset = "sm103_split_tier_gb300.json" if split_tier else "sm103_calibrated_gb300.json"
         path = Path(__file__).with_name("assets") / asset
         cfg = cls.load(path)
-        if context is not None and cfg.context != context:
+        next_context = cfg.context if context is None else context
+        next_delta = (
+            cfg.split_scale_max_clamp_delta
+            if split_scale_max_clamp_delta is None
+            else split_scale_max_clamp_delta
+        )
+        next_count = (
+            cfg.split_scale_max_clamped_scales
+            if split_scale_max_clamped_scales is None
+            else split_scale_max_clamped_scales
+        )
+        if (
+            next_context != cfg.context
+            or next_delta != cfg.split_scale_max_clamp_delta
+            or next_count != cfg.split_scale_max_clamped_scales
+        ):
             return cls(
                 placements=cfg.placements,
                 host_lane_clusters=cfg.host_lane_clusters,
                 prefill_staging=cfg.prefill_staging,
-                context=context,
+                context=next_context,
                 dynamic_mover=cfg.dynamic_mover,
                 inline_csf=cfg.inline_csf,
                 host_embed_tokens=cfg.host_embed_tokens,
@@ -285,6 +309,8 @@ class ErgoSM103Config:
                 hbm_down_by_layer=cfg.hbm_down_by_layer,
                 nvfp4_shared=cfg.nvfp4_shared,
                 nvfp4_dspark_mlp=cfg.nvfp4_dspark_mlp,
+                split_scale_max_clamp_delta=next_delta,
+                split_scale_max_clamped_scales=next_count,
             )
         return cfg
 
@@ -317,6 +343,8 @@ class ErgoSM103Config:
         hbm_down_experts: int = 24,
         nvfp4_shared: bool = False,
         nvfp4_dspark_mlp: bool = False,
+        split_scale_max_clamp_delta: int = 0,
+        split_scale_max_clamped_scales: int = 0,
     ) -> "ErgoSM103Config":
         """Build a uniform per-layer HBM/Grace placement for all MoE layers in ``model``.
 
@@ -371,6 +399,8 @@ class ErgoSM103Config:
             hbm_down_experts=effective_hbm_down,
             nvfp4_shared=nvfp4_shared,
             nvfp4_dspark_mlp=nvfp4_dspark_mlp,
+            split_scale_max_clamp_delta=split_scale_max_clamp_delta,
+            split_scale_max_clamped_scales=split_scale_max_clamped_scales,
         )
 
     @classmethod
@@ -410,6 +440,8 @@ class ErgoSM103Config:
             hbm_down_by_layer=hbm_down_by_layer,
             nvfp4_shared=bool(value.get("nvfp4_shared", False)),
             nvfp4_dspark_mlp=bool(value.get("nvfp4_dspark_mlp", False)),
+            split_scale_max_clamp_delta=int(value.get("split_scale_max_clamp_delta", 0)),
+            split_scale_max_clamped_scales=int(value.get("split_scale_max_clamped_scales", 0)),
         )
 
     def __post_init__(self):
@@ -431,6 +463,10 @@ class ErgoSM103Config:
             raise ValueError("Ergo SM103 urgent_lookahead is unsupported: mover lookahead prefetch is not implemented")
         if type(self.hbm_down_experts) is not int or self.hbm_down_experts < 0:
             raise ValueError("Ergo SM103 hbm_down_experts must be a nonnegative integer")
+        if type(self.split_scale_max_clamp_delta) is not int or self.split_scale_max_clamp_delta < 0:
+            raise ValueError("Ergo SM103 split_scale_max_clamp_delta must be a nonnegative integer")
+        if type(self.split_scale_max_clamped_scales) is not int or self.split_scale_max_clamped_scales < 0:
+            raise ValueError("Ergo SM103 split_scale_max_clamped_scales must be a nonnegative integer")
         if self.split_tier:
             if self.dynamic_mover is not None:
                 raise ValueError("Ergo SM103 split_tier requires dynamic_mover=None")
@@ -473,6 +509,8 @@ class ErgoSM103Config:
             "hbm_down_experts": self.hbm_down_experts,
             "nvfp4_shared": self.nvfp4_shared,
             "nvfp4_dspark_mlp": self.nvfp4_dspark_mlp,
+            "split_scale_max_clamp_delta": self.split_scale_max_clamp_delta,
+            "split_scale_max_clamped_scales": self.split_scale_max_clamped_scales,
         }
         if self.prefill_staging is not None:
             result["prefill_staging"] = self.prefill_staging.to_dict()

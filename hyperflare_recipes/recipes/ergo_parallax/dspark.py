@@ -31,29 +31,6 @@ from .config import PAGE_TOKENS
 from .decoder import PreparedErgoDecoder
 
 
-def _stage_paged_tail(history: torch.Tensor, values: torch.Tensor, metadata, pages: int) -> torch.Tensor:
-    """Copy the committed trailing partial page and draft block rows into private FP8 tail pages."""
-    m = metadata
-    rows, page_tokens = m.starts.numel(), history.shape[1]
-    offsets = torch.arange(pages * page_tokens, device=values.device)[None]
-    prefix = m.starts.remainder(page_tokens)[:, None]
-    columns = (m.starts // page_tokens).clamp(max=m.page_table.shape[1] - 1)
-    requests = torch.arange(rows, device=values.device)
-    source_pages = m.page_table[requests, columns].long().clamp_min(0)
-    previous = history[source_pages[:, None], offsets.remainder(page_tokens)].to(values.dtype)
-    indices = (m.query_start_loc[:-1, None] + offsets - prefix).clamp(0, values.shape[0] - 1)
-    current = values[indices]
-    valid = (m.lengths[:, None] > 0) & (offsets < prefix + m.lengths[:, None])
-    staged = torch.where(
-        valid[:, :, None, None],
-        torch.where((offsets < prefix)[:, :, None, None], previous, current),
-        0,
-    )
-    if history.dtype == torch.float8_e4m3fn:
-        staged = staged.clamp(-448, 448)
-    return staged.to(history.dtype).view(rows * pages, page_tokens, *values.shape[1:])
-
-
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     f32 = x.float()
     return (f32 * torch.rsqrt(f32.pow(2).mean(dim=-1, keepdim=True) + eps) * weight.float()).to(x.dtype)

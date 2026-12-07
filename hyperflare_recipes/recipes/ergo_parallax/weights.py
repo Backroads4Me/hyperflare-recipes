@@ -331,6 +331,7 @@ class ModelWeights:
     allocated_bytes: int
     mapped_host_bytes: int
     draft: DraftWeights | None = None
+    split_scale_clamping: dict | None = None
 
     def close_host_regions(self) -> None:
         """Stop the persistent GPU mover and release mapped Grace host weight regions."""
@@ -362,6 +363,7 @@ class ModelWeights:
         dspark: bool = False,
         progress=None,
         max_layers: int | None = None,
+        checkpoint_revision: str | None = None,
     ) -> "ModelWeights":
         """Load Ergo shard-by-shard into HBM and Grace HOST_NUMA tiers."""
         snapshot = Path(snapshot).resolve()
@@ -460,6 +462,28 @@ class ModelWeights:
         # 3. Load layers 0..num_layers-1 one shard at a time.
         layers = []
         dynamic_layers = []
+        scale_clamp_tracker = (
+            {
+                "policy": (
+                    "lossless"
+                    if sm103.split_scale_max_clamp_delta == 0 or sm103.split_scale_max_clamped_scales == 0
+                    else "bounded_outlier_clamp"
+                ),
+                "checkpoint_revision": checkpoint_revision or snapshot.name,
+                "max_allowed_delta": sm103.split_scale_max_clamp_delta,
+                "max_allowed_clamped_scales": sm103.split_scale_max_clamped_scales,
+                "observed_max_delta": 0,
+                "observed_clamped_scales": 0,
+                "total_packed_scales": 0,
+                "clamped_layers": {},
+                "rejection_behavior": (
+                    "raises ValueError during weight preparation if any down_proj scale exceeds "
+                    "max_allowed_delta or cumulative clamped scales exceed max_allowed_clamped_scales"
+                ),
+            }
+            if sm103.split_tier
+            else None
+        )
         with phase(progress, "Load Ergo decoder layers", total=num_layers) as stage:
             for layer_idx in range(num_layers):
                 p = f"layers.{layer_idx}"
@@ -561,6 +585,7 @@ class ModelWeights:
                             shared_scale_cpu=shared_scale_cpu,
                             shared_packed=shared_packed,
                             dynamic_layers=dynamic_layers,
+                            scale_clamp_tracker=scale_clamp_tracker,
                         )
                         mapped_host_bytes += layer_host_bytes
                         del post_norm_cpu, shared_scale_cpu, up_w_cpu, up_s_cpu, down_w_cpu, down_s_cpu
@@ -642,6 +667,7 @@ class ModelWeights:
             allocated_bytes=allocated_bytes,
             mapped_host_bytes=mapped_host_bytes,
             draft=draft,
+            split_scale_clamping=scale_clamp_tracker,
         )
 
 
@@ -695,6 +721,7 @@ def _load_moe_layer(
     shared_scale_cpu: torch.Tensor,
     shared_packed: MegaMoeWeights | None,
     dynamic_layers: list,
+    scale_clamp_tracker: dict | None = None,
 ) -> tuple[MegaMoeLayerWeights, torch.Tensor | None, int]:
     """Load one Ergo MoE layer into HBM/Grace tiers with optional split-tier sparse down_proj or inline 1-bit CSF."""
     g = workspace.geometry
@@ -843,12 +870,39 @@ def _load_moe_layer(
 
         s_base = persistent_empty((experts, g.intermediate // 32), torch.uint8, device)
         s_delta = persistent_empty((experts, g.intermediate // 32, g.hidden // 2), torch.uint8, device)
+        layer_clamped = 0
+        layer_max_delta = 0
         for start in range(0, experts, batch_e):
             stop = min(start + batch_e, experts)
             idx = order_t[start:stop]
             src_s = down_s_cpu[idx].view(torch.uint8).to(device)
-            pack_down_scales_4bit(src_s, s_base=s_base[start:stop], s_delta=s_delta[start:stop])
+            remaining_clamped = (
+                max(0, sm103.split_scale_max_clamped_scales - scale_clamp_tracker["observed_clamped_scales"])
+                if scale_clamp_tracker is not None
+                else sm103.split_scale_max_clamped_scales
+            )
+            _, _, stats = pack_down_scales_4bit(
+                src_s,
+                s_base=s_base[start:stop],
+                s_delta=s_delta[start:stop],
+                max_clamp_delta=sm103.split_scale_max_clamp_delta,
+                max_clamped_count=remaining_clamped,
+                return_stats=True,
+            )
+            layer_clamped += stats.clamped_count
+            layer_max_delta = max(layer_max_delta, stats.observed_max_delta)
+            if scale_clamp_tracker is not None:
+                scale_clamp_tracker["observed_clamped_scales"] += stats.clamped_count
+                scale_clamp_tracker["observed_max_delta"] = max(
+                    scale_clamp_tracker["observed_max_delta"], stats.observed_max_delta
+                )
+                scale_clamp_tracker["total_packed_scales"] += stats.total_scales
             del src_s
+        if scale_clamp_tracker is not None and layer_clamped > 0:
+            scale_clamp_tracker["clamped_layers"][ffn_name] = {
+                "clamped_scales": layer_clamped,
+                "max_delta": layer_max_delta,
+            }
 
         post_norm_bf16 = _persist(post_norm_cpu[order_t], device, dtype=torch.bfloat16)
         for tensor in (w_hbm, w_host, down_slot_map, s_base, s_delta, post_norm_bf16):

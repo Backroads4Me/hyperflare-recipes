@@ -88,6 +88,10 @@ class PreparationConfig(BasePreparationConfig):
     def dspark(self) -> bool:
         return self.parameters.speculation is not None and self.draft_checkpoint is not None
 
+    @property
+    def native_dense_activations(self) -> bool:
+        return self.parameters.native_dense_activations.enabled
+
     def __post_init__(self):
         if not isinstance(self.parameters, ErgoParameters):
             raise TypeError("Ergo PreparationConfig requires ErgoParameters")
@@ -100,16 +104,32 @@ class PreparationConfig(BasePreparationConfig):
         request_capacity(self.max_active)
         if self.dspark and max(self.speculative_widths, default=1) > 8:
             raise ValueError("Ergo-dspark supports at most seven draft tokens (width 8)")
+        spec = self.parameters.speculation
         drafting = self.dspark and max(self.speculative_widths, default=1) > 1
-        packed = drafting and self.speculative_fixed_width is None
+        default_packed = (
+            spec.packed_verification
+            if (drafting and spec is not None and spec.fixed_width is None)
+            else False
+        )
         if self.packed_verification is None:
-            object.__setattr__(self, "packed_verification", packed)
+            object.__setattr__(self, "packed_verification", default_packed)
+        default_prefix = (
+            spec.draft_prefix_selection
+            if (drafting and spec is not None and self.packed_verification == spec.packed_verification)
+            else ("gpu" if self.packed_verification else "cpu")
+        )
         if self.draft_prefix_selection is None:
-            object.__setattr__(self, "draft_prefix_selection", "gpu" if self.packed_verification else "cpu")
+            object.__setattr__(self, "draft_prefix_selection", default_prefix)
         if type(self.packed_verification) is not bool or self.draft_prefix_selection not in ("cpu", "gpu"):
             raise ValueError("Ergo-dspark requires a boolean packed mode and cpu/gpu prefix selection")
         if not drafting and (self.packed_verification or self.draft_prefix_selection != "cpu"):
             raise ValueError("packed GPU speculation requires positive DSpark draft depth")
+        if self.packed_verification and self.speculative_fixed_width is not None:
+            raise ValueError("Ergo-dspark packed verification requires adaptive (unfixed) speculative widths")
+        if self.packed_verification and self.draft_prefix_selection != "gpu":
+            raise ValueError("Ergo-dspark packed verification requires draft_prefix_selection='gpu'")
+        if not self.packed_verification and self.draft_prefix_selection != "cpu":
+            raise ValueError("Ergo-dspark GPU draft prefix selection requires packed_verification=True")
 
     @property
     def request_capacity(self) -> int:
@@ -240,7 +260,12 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         if config.sm103 is not None:
             sm103 = config.sm103
         elif use_calibrated_split:
-            sm103 = ErgoSM103Config.calibrated(context=config.context, split_tier=True)
+            sm103 = ErgoSM103Config.calibrated(
+                context=config.context,
+                split_tier=True,
+                split_scale_max_clamp_delta=p.sm103_split_scale_max_clamp_delta,
+                split_scale_max_clamped_scales=p.sm103_split_scale_max_clamped_scales,
+            )
         elif use_calibrated_legacy:
             sm103 = ErgoSM103Config.calibrated(context=config.context, split_tier=False)
         else:
@@ -258,6 +283,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 hbm_down_experts=p.sm103_hbm_down_experts,
                 nvfp4_shared=p.sm103_nvfp4_shared,
                 nvfp4_dspark_mlp=p.sm103_nvfp4_dspark_mlp,
+                split_scale_max_clamp_delta=p.sm103_split_scale_max_clamp_delta,
+                split_scale_max_clamped_scales=p.sm103_split_scale_max_clamped_scales,
             )
 
     compute_sm_count = 0
@@ -293,6 +320,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         dspark=config.dspark,
         progress=progress,
         max_layers=config.max_layers,
+        checkpoint_revision=RECIPE.checkpoints[0].revision,
     )
     gc.collect()
     release_unused()
@@ -351,6 +379,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             compile_workers=config.compile_workers,
             autotune_effort=config.autotune_effort,
             tuning_replica=config.tuning_replica,
+            native_dense_activations=config.native_dense_activations,
             lock_gpu_clocks=config.lock_gpu_clocks,
             device=device,
             checkpoint=identity,
@@ -437,6 +466,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         speculation = None
         confidence = None
         draft_depth = max(config.speculative_widths) - 1 if config.dspark else 0
+        use_packed_confidence = bool(config.packed_verification and config.draft_prefix_selection == "gpu")
         if config.dspark:
             speculation = SpeculativePreparation(
                 weights,
@@ -458,8 +488,12 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             if draft_depth > 0 and weights.draft is not None and weights.draft.confidence_head is not None:
                 confidence = core_storage.host_allocate("proposal_confidence", (2, slots, draft_depth), torch.float32)
                 buffers["proposal_confidence"] = confidence.device_view
-                if config.packed_verification:
+                if use_packed_confidence:
                     buffers["speculative_prefix_limits"] = torch.zeros(slots, dtype=torch.int32, device=device)
+            elif use_packed_confidence:
+                raise ValueError(
+                    "Ergo-dspark GPU packed verification requires a draft checkpoint with confidence_head"
+                )
 
     scoring = PromptScoring.allocate(
         config, device, buffers, frame=frame, group=None, ipc=None, runtime=None, coordinator=None
@@ -538,7 +572,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                     add(
                         name,
                         forward,
-                        mode,
+                        kind,
                         rows,
                         capacity if mode == "prefill" else 1,
                         forward_inputs,
@@ -548,13 +582,12 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         if speculation is not None:
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
-            use_packed_confidence = bool(
-                config.packed_verification
-                and confidence is not None
-                and config.packed_speculative_shapes
-                and draft_depth > 0
-            )
             if use_packed_confidence:
+                if confidence is None or not config.packed_speculative_shapes or draft_depth <= 0:
+                    raise ValueError(
+                        "Ergo-dspark GPU packed verification requires confidence_head, packed_speculative_shapes, "
+                        "and positive draft depth"
+                    )
                 from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
 
                 proposals = {}
@@ -790,6 +823,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         "compiled_decoder": config.compile_decoder,
         "sm103": sm103.to_dict(),
     }
+    if weights.split_scale_clamping is not None:
+        memory["split_scale_clamping"] = weights.split_scale_clamping
     if scoring is not None:
         memory.update(scoring.memory_report())
     if config.dspark:

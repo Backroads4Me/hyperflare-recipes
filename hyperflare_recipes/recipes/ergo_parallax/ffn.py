@@ -4,7 +4,6 @@
 """Ergo non-gated ReLU2 dense FFN, shared expert with optional stream overlap, and SM103 tiered MXFP4 MoE."""
 
 from dataclasses import dataclass
-import math
 
 import torch
 import torch.nn.functional as F
@@ -142,10 +141,11 @@ class PreparedErgoMoE:
         csf_handle = experts_w.csf_handle
         self.fused_shared = experts_w.shared is not None
         self.moe_chunk = (
-            math.gcd(rows, MOE_MAX_CHUNK_TOKENS)
+            MOE_MAX_CHUNK_TOKENS
             if rows > MOE_MAX_CHUNK_TOKENS and experts_w.split_down is not None
             else rows
         )
+        self.moe_tail = rows % self.moe_chunk if self.moe_chunk < rows else 0
 
         # External shared expert fallback only when MegaMoE does not fuse shared weights.
         self.shared = None
@@ -198,6 +198,45 @@ class PreparedErgoMoE:
             post_norm_eps=config.rms_norm_eps,
             split_down=experts_w.split_down,
         )
+        self.tail_gate_proj = None
+        self.tail_mega_moe = None
+        if self.moe_tail > 0:
+            self.tail_gate_proj = UnquantizedProjection(
+                source[: self.moe_tail],
+                weights.gate_weight,
+                scratch.router_logits[: self.moe_tail],
+                session=session,
+                name=f"{name}.tail_gate",
+            )
+            tail_ids_ex = (
+                torch.arange(config.top_k, dtype=torch.int32, device=device)
+                .expand(self.moe_tail, -1)
+                .contiguous()
+            )
+            tail_probs_ex = torch.full(
+                (self.moe_tail, config.top_k), 1.0 / config.top_k, dtype=torch.float32, device=device
+            )
+            tail_pad_ex = torch.zeros((self.moe_tail,), dtype=torch.bool, device=device)
+            self.tail_mega_moe = PreparedMegaMoe(
+                source[: self.moe_tail],
+                tail_ids_ex,
+                tail_probs_ex,
+                tail_pad_ex,
+                experts_w.routed,
+                experts_w.shared,
+                workspace=experts_w.workspace,
+                clamp=float("inf"),
+                session=session,
+                name=f"{name}.tail_experts",
+                host_tier=experts_w.host_tier,
+                compute_sm_count=compute_sm_count,
+                csf_scales=experts_w.csf_scales,
+                csf_desc=None if csf_handle is None else csf_handle.desc,
+                csf_control=None if csf_handle is None else csf_handle.control,
+                post_expert_norm_weight=None if experts_w.split_down is not None else weights.post_expert_norm,
+                post_norm_eps=config.rms_norm_eps,
+                split_down=experts_w.split_down,
+            )
         self.placement_2d = experts_w.expert_map.view(-1, 1)
         self.expert_map = experts_w.expert_map
 
@@ -221,6 +260,8 @@ class PreparedErgoMoE:
 
         if self.gate_proj is not None:
             self.gate_proj = self.gate_proj.functional(session=session)
+        if self.tail_gate_proj is not None:
+            self.tail_gate_proj = self.tail_gate_proj.functional(session=session)
 
     def supports_encoded(self, rows: int) -> bool:
         """Return True when this MoE layer can consume fused MXFP8 activations directly."""
@@ -230,6 +271,22 @@ class PreparedErgoMoE:
             and self.router_workspace is not None
             and rows <= SM103_ROUTER_MAX_ROWS
         )
+
+    def _run_routed_chunk(
+        self,
+        h_slice: torch.Tensor,
+        p_slice: torch.Tensor,
+        gate_proj,
+        mega_moe,
+    ) -> torch.Tensor:
+        logits = gate_proj(h_slice)
+        u = torch.sigmoid(logits)
+        scores = u + self.weights.router_bias
+        topk = torch.topk(scores, self.config.top_k, dim=-1).indices
+        w = torch.gather(u, 1, topk)
+        probs = w / (w.sum(dim=-1, keepdim=True) + 1e-20) * self.config.routed_scaling_factor
+        ids_i32 = self.expert_map[topk].to(torch.int32)
+        return mega_moe(h_slice, ids_i32, probs, p_slice)
 
     def __call__(
         self,
@@ -289,19 +346,27 @@ class PreparedErgoMoE:
             return routed_out, shared_out
 
         if self.moe_chunk < rows:
+            full_end = (rows // self.moe_chunk) * self.moe_chunk
             routed_parts = []
-            for start in range(0, rows, self.moe_chunk):
+            for start in range(0, full_end, self.moe_chunk):
                 stop = start + self.moe_chunk
-                h_slice = hidden_states[start:stop]
-                p_slice = padding[start:stop]
-                logits = self.gate_proj(h_slice)
-                u = torch.sigmoid(logits)
-                scores = u + self.weights.router_bias
-                topk = torch.topk(scores, self.config.top_k, dim=-1).indices
-                w = torch.gather(u, 1, topk)
-                probs = w / (w.sum(dim=-1, keepdim=True) + 1e-20) * self.config.routed_scaling_factor
-                ids_i32 = self.expert_map[topk].to(torch.int32)
-                routed_parts.append(self.mega_moe(h_slice, ids_i32, probs, p_slice))
+                routed_parts.append(
+                    self._run_routed_chunk(
+                        hidden_states[start:stop],
+                        padding[start:stop],
+                        self.gate_proj,
+                        self.mega_moe,
+                    )
+                )
+            if self.moe_tail > 0:
+                routed_parts.append(
+                    self._run_routed_chunk(
+                        hidden_states[full_end:],
+                        padding[full_end:],
+                        self.tail_gate_proj,
+                        self.tail_mega_moe,
+                    )
+                )
             routed_out = torch.cat(routed_parts, dim=0)
             shared_out = None if self.fused_shared else self.shared(hidden_states)
             return routed_out, shared_out

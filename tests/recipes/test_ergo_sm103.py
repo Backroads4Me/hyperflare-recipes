@@ -99,10 +99,7 @@ def _dequant_mxfp4_expert(w_packed_u8: torch.Tensor, scale_u8: torch.Tensor) -> 
 
 
 def test_ergo_recipe_registration_config_pool_and_frontend(tmp_path):
-    from hyperflare_recipes.recipes.ergo_parallax.recipe import _HAS_PARAMETERS
-
-    if _HAS_PARAMETERS:
-        assert "ergo-parallax" in aliases()
+    assert "ergo-parallax" in aliases()
     assert RECIPE.name == "ergo_parallax"
     assert RECIPE.checkpoints[0].alias == "ergo-parallax"
     assert RECIPE.context == 1_048_576
@@ -680,14 +677,26 @@ def test_ergo_4layer_split_tier_parity_and_compiled_capture_on_gb300(tmp_path, m
     finally:
         weights.close_host_regions()
 
-    # Now verify full prepare() with compile_decoder=True + chunked 1024-token prefill MoE + incremental DSpark fc.
-    spec_kwargs = dict(draft_tokens=7, token_capacity=8, packed_verification=True, graph_budget=16)
+    # Now verify full prepare() with compile_decoder=True + chunked 1024-token prefill MoE + incremental DSpark fc
+    # + prompt_logprobs scored_prefill contract + split-scale clamp reporting.
+    from google.protobuf.json_format import ParseDict
+    from ignition.parameters import PromptLogprobsParameters
+    from ignition.preparation import runtime_core_pb2 as contract_pb
+
+    spec_kwargs = dict(
+        draft_tokens=7,
+        token_capacity=8,
+        packed_verification=True,
+        draft_prefix_selection="gpu",
+        graph_budget=16,
+    )
     if "max_draft_tokens" in getattr(_SpeculationCfg, "__dataclass_fields__", ()):
         spec_kwargs["max_draft_tokens"] = 7
     params = ErgoParameters(
         max_concurrency=1,
         prefill_chunk=1024,
         speculation=_SpeculationCfg(**spec_kwargs),
+        prompt_logprobs=PromptLogprobsParameters(enabled=True),
         sm103_split_tier=True,
         sm103_hbm_experts=190,
         sm103_hbm_down_experts=8,
@@ -717,7 +726,19 @@ def test_ergo_4layer_split_tier_parity_and_compiled_capture_on_gb300(tmp_path, m
         assert prepared.graphs
         assert not getattr(prepared, "persistent_workers", ())
         assert any(sig.kind == "prefill" for sig in prepared.signatures.values())
+        assert any(sig.kind == "scored_prefill" for sig in prepared.signatures.values())
         assert any(sig.kind == "speculative" for sig in prepared.signatures.values())
+        clamp_report = prepared.memory_report["split_scale_clamping"]
+        assert clamp_report["policy"] == "bounded_outlier_clamp"
+        assert clamp_report["max_allowed_delta"] == 1
+        assert clamp_report["max_allowed_clamped_scales"] == 8
+        assert clamp_report["observed_clamped_scales"] <= 8
+        model_pb = ParseDict(prepared.server_config["model_contract"], contract_pb.ModelContract())
+        scored_graphs = [g for g in model_pb.graphs if g.kind == contract_pb.SCORED_PREFILL]
+        assert scored_graphs
+        for sg in scored_graphs:
+            target_inp = next(inp for inp in sg.inputs if inp.source == contract_pb.PROMPT_TARGET_TOKEN)
+            assert target_inp.indexing == contract_pb.PACKED_TOKEN and target_inp.padding == -1
     finally:
         for res in prepared.resources:
             if hasattr(res, "close_host_regions"):
@@ -927,33 +948,433 @@ def test_ergo_sparse_down_decode_pdl_compiles_and_handles_empty_chunks(tmp_path)
 
 @_CUDA_MARK
 def test_pack_down_scales_4bit_enforces_clamp_bounds(tmp_path):
-    """Verify pack_down_scales_4bit accepts bounded +1 outlier clamping and rejects larger/widespread clamps."""
+    """Verify pack_down_scales_4bit defaults to lossless and enforces explicit bounded outlier clamping."""
     device = _require_sm103()
     from hyperflare_recipes.components.ergo_split_down import (
+        ScalePackStats,
         pack_down_scales_4bit,
         prepare as prepare_split_down,
     )
 
-    prepare_split_down(_kernel_cache(tmp_path))
+    prepare_split_down(_kernel_cache(tmp_path), device=device)
     scales = torch.full((1, 8192, 128), 124, dtype=torch.uint8, device=device)
     scales[0, 0, 0] = 109  # span = 15 -> lossless
-    pack_down_scales_4bit(scales, max_clamp_delta=0)
+    _, _, lossless_stats = pack_down_scales_4bit(scales, return_stats=True)
+    assert lossless_stats == ScalePackStats(observed_max_delta=0, clamped_count=0, total_scales=8192 * 128)
 
-    # 3 scales clamped by +1 exponent (matching Amazon-FMR/Ergo layer 61 expert 174).
+    # 3 scales clamped by +1 exponent (matching Amazon-FMR/Ergo layer 61 expert 174):
+    # default lossless policy rejects them; explicit bounded-loss policy accepts and reports exact stats.
     scales_one = scales.clone()
     scales_one[0, 0:3, 0] = 108  # span = 16 -> delta = 1
-    pack_down_scales_4bit(scales_one)
     with pytest.raises(ValueError, match="exponent clamping exceeded bound"):
-        pack_down_scales_4bit(scales_one, max_clamp_delta=0)
+        pack_down_scales_4bit(scales_one)
+    _, _, clamped_stats = pack_down_scales_4bit(
+        scales_one, max_clamp_delta=1, max_clamped_count=8, return_stats=True
+    )
+    assert clamped_stats == ScalePackStats(observed_max_delta=1, clamped_count=3, total_scales=8192 * 128)
 
-    # Exponent delta = 2 exceeds default max_clamp_delta=1.
+    # Exponent delta = 2 exceeds max_clamp_delta=1.
     scales_two = scales.clone()
     scales_two[0, 0, 0] = 107  # span = 17 -> delta = 2
     with pytest.raises(ValueError, match="exponent clamping exceeded bound"):
-        pack_down_scales_4bit(scales_two)
+        pack_down_scales_4bit(scales_two, max_clamp_delta=1, max_clamped_count=8)
 
-    # Widespread +1 clamping exceeds default max_clamped_fraction=1e-5 (10 scales/expert).
+    # Widespread +1 clamping exceeds max_clamped_count=8.
     scales_many = scales.clone()
     scales_many[0, 0:32, 0] = 108
     with pytest.raises(ValueError, match="exponent clamping exceeded bound"):
-        pack_down_scales_4bit(scales_many)
+        pack_down_scales_4bit(scales_many, max_clamp_delta=1, max_clamped_count=8)
+
+
+def test_ergo_scored_prefill_contract_speculation_policy_and_native_dense_option():
+    """Verify scored_prefill contract, draft_prefix_selection validation, and native_dense_activations wiring."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from google.protobuf.json_format import ParseDict
+    from ignition.preparation.execution import GraphSignature
+    from ignition.preparation import runtime_core_pb2 as p
+    from ignition.parameters import PromptLogprobsParameters, SpeculationParameters
+
+    from hyperflare_recipes.components.prompt_logprobs import prefill_modes
+    from hyperflare_recipes.parameters import NativeDenseActivationsParameters
+    from hyperflare_recipes.recipes.ergo_parallax.contract import prepare as prepare_contract
+    from hyperflare_recipes.recipes.ergo_parallax.recipe import _DEFAULT_PARAMETERS
+
+    # 1. Verify PreparationConfig honors draft_prefix_selection and rejects unsupported combinations.
+    gpu_cfg = PreparationConfig(draft_checkpoint="/tmp/fake-dspark")
+    assert gpu_cfg.packed_verification is True
+    assert gpu_cfg.draft_prefix_selection == "gpu"
+
+    cpu_params = replace(
+        _DEFAULT_PARAMETERS,
+        speculation=SpeculationParameters(
+            draft_tokens=7,
+            max_draft_tokens=7,
+            token_capacity=64,
+            packed_verification=False,
+            draft_prefix_selection="cpu",
+            graph_budget=64,
+        ),
+    )
+    cpu_cfg = PreparationConfig(parameters=cpu_params, draft_checkpoint="/tmp/fake-dspark")
+    assert cpu_cfg.packed_verification is False
+    assert cpu_cfg.draft_prefix_selection == "cpu"
+
+    with pytest.raises(ValueError, match="packed verification requires draft_prefix_selection='gpu'"):
+        PreparationConfig(
+            draft_checkpoint="/tmp/fake-dspark",
+            packed_verification=True,
+            draft_prefix_selection="cpu",
+        )
+    with pytest.raises(ValueError, match="GPU draft prefix selection requires packed_verification=True"):
+        PreparationConfig(
+            draft_checkpoint="/tmp/fake-dspark",
+            packed_verification=False,
+            draft_prefix_selection="gpu",
+        )
+
+    # 2. Verify native_dense_activations option and explicit split-scale clamp parameters are exposed.
+    native_params = replace(
+        _DEFAULT_PARAMETERS,
+        native_dense_activations=NativeDenseActivationsParameters(enabled=True),
+        sm103_split_scale_max_clamp_delta=0,
+        sm103_split_scale_max_clamped_scales=0,
+    )
+    native_cfg = PreparationConfig(parameters=native_params)
+    assert native_cfg.native_dense_activations is True
+    assert native_cfg.parameters.sm103_split_scale_max_clamp_delta == 0
+    assert native_cfg.parameters.sm103_split_scale_max_clamped_scales == 0
+
+    # 3. Verify Ergo contract serialization for scored_prefill and GPU vs CPU speculation selectors.
+    base_inputs = ("token_ids", "positions", "query_lengths", "query_start_loc", "slot_mapping", "sampling_grammar_mask")
+    packed_gpu_inputs = tuple(f for f in base_inputs if f != "query_lengths") + ("speculative_prefix_limits",)
+    fake_pool = SimpleNamespace(
+        layout=SimpleNamespace(
+            row_bytes=64,
+            region=lambda name: SimpleNamespace(offset=0, nbytes=8),
+        )
+    )
+
+    signatures = {}
+    for kind, mode, capacities in prefill_modes((128,), (1,), scoring=True):
+        for cap in capacities:
+            fields = (*base_inputs, "prompt_target_tokens") if kind == "scored_prefill" else base_inputs
+            signatures[f"{kind}{cap}"] = GraphSignature(
+                kind,
+                1 if mode == "prefill" else cap,
+                cap if mode == "prefill" else 1,
+                fields,
+                speculation_enabled=(mode == "prefill"),
+            )
+    signatures["packed-speculative1x8-drafts7-tokens8"] = GraphSignature(
+        "speculative", 1, 8, packed_gpu_inputs, speculation_enabled=True, packed_token_capacity=8, draft_tokens=7, confidence_width=7
+    )
+    signatures["cpu-speculative1x8-tokens8"] = GraphSignature(
+        "speculative", 1, 8, base_inputs, speculation_enabled=True, packed_token_capacity=8
+    )
+
+    contract_dict = prepare_contract(signatures, {}, fake_pool, vocabulary=128, draft_lag=0)
+    contract_pb = ParseDict(contract_dict, p.ModelContract())
+    by_name = {g.graph: g for g in contract_pb.graphs}
+
+    scored_graph = by_name["scored_prefill128"]
+    assert scored_graph.kind == p.SCORED_PREFILL
+    target_input = next(inp for inp in scored_graph.inputs if inp.source == p.PROMPT_TARGET_TOKEN)
+    assert target_input.indexing == p.PACKED_TOKEN and target_input.padding == -1
+    assert all(inp.source != p.PROMPT_TARGET_TOKEN for inp in by_name["prefill128"].inputs)
+
+    gpu_sig = signatures["packed-speculative1x8-drafts7-tokens8"]
+    assert "speculative_prefix_limits" in gpu_sig.inputs
+    assert "query_lengths" not in gpu_sig.inputs
+    assert gpu_sig.confidence_width == 7
+    assert by_name["packed-speculative1x8-drafts7-tokens8"].kind == p.SPECULATIVE
+
+    cpu_sig = signatures["cpu-speculative1x8-tokens8"]
+    assert "query_lengths" in cpu_sig.inputs
+    assert "speculative_prefix_limits" not in cpu_sig.inputs
+    assert cpu_sig.confidence_width == 0
+    assert by_name["cpu-speculative1x8-tokens8"].kind == p.SPECULATIVE
+
+
+def test_ergo_moe_oversized_prefill_chunk_and_tail_dispatch(monkeypatch):
+    """Verify oversized prefill (4160 rows) uses one 4096-row chunk plus one 64-row tail (2 calls, not 65)."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.ergo_parallax import ffn as ffn_mod
+
+    dispatched_rows = []
+
+    class _StubGate:
+        def __init__(self, source, weight, out, *, session, name):
+            self.expected_rows = source.shape[0]
+            self.weight = weight
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, x):
+            assert x.shape[0] == self.expected_rows
+            return (x.float() @ self.weight.float().T)
+
+    class _StubMegaMoe:
+        def __init__(self, source, ids_ex, probs_ex, pad_ex, *args, **kwargs):
+            self.expected_rows = source.shape[0]
+            self.split_down = kwargs.get("split_down")
+
+        def __call__(self, h, ids, probs, pad):
+            assert h.shape[0] == self.expected_rows
+            dispatched_rows.append(h.shape[0])
+            scale = (probs * (ids.float() + 1.0)).sum(dim=-1, keepdim=True)
+            return (h.float() * scale).to(h.dtype)
+
+    class _StubShared:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, x):
+            return x * 0.5
+
+    monkeypatch.setattr(ffn_mod, "UnquantizedProjection", _StubGate)
+    monkeypatch.setattr(ffn_mod, "PreparedMegaMoe", _StubMegaMoe)
+    monkeypatch.setattr(ffn_mod, "PreparedUngatedMLP", _StubShared)
+
+    torch.manual_seed(7)
+    rows, hidden, num_experts, top_k = 4160, 16, 8, 2
+    gate_w = torch.randn((num_experts, hidden), dtype=torch.bfloat16)
+    router_bias = torch.randn((num_experts,), dtype=torch.float32) * 0.1
+    expert_map = torch.arange(num_experts, dtype=torch.int32)
+    weights = SimpleNamespace(
+        gate_weight=gate_w,
+        router_bias=router_bias,
+        post_expert_norm=None,
+        shared_up=None,
+        shared_down=None,
+        experts=SimpleNamespace(
+            routed=None,
+            shared=None,
+            workspace=None,
+            host_tier=None,
+            csf_scales=None,
+            csf_handle=None,
+            expert_map=expert_map,
+            split_down=object(),
+        ),
+    )
+    cfg = SimpleNamespace(top_k=top_k, routed_scaling_factor=1.5, rms_norm_eps=1e-6)
+    source = torch.randn((rows, hidden), dtype=torch.bfloat16)
+    scratch = SimpleNamespace(
+        shared_projected=None,
+        shared_intermediate=None,
+        shared_output=None,
+        router_logits=torch.zeros((rows, num_experts), dtype=torch.float32),
+    )
+    moe = ffn_mod.PreparedErgoMoE(weights, cfg, source, scratch, session=None, name="layer1.ffn")
+    assert moe.moe_chunk == ffn_mod.MOE_MAX_CHUNK_TOKENS == 4096
+    assert moe.moe_tail == 64
+
+    padding = torch.zeros((rows,), dtype=torch.bool)
+    routed_out, shared_out = moe(source, padding)
+    assert dispatched_rows == [4096, 64]
+
+    # Exact reference computed in one shot across all 4160 rows.
+    logits_ref = source.float() @ gate_w.float().T
+    u_ref = torch.sigmoid(logits_ref)
+    topk_ref = torch.topk(u_ref + router_bias, top_k, dim=-1).indices
+    w_ref = torch.gather(u_ref, 1, topk_ref)
+    probs_ref = w_ref / (w_ref.sum(dim=-1, keepdim=True) + 1e-20) * cfg.routed_scaling_factor
+    ids_ref = expert_map[topk_ref].to(torch.int32)
+    expected_routed = (source.float() * (probs_ref * (ids_ref.float() + 1.0)).sum(dim=-1, keepdim=True)).to(source.dtype)
+    assert torch.equal(routed_out, expected_routed)
+    assert torch.equal(shared_out, source * 0.5)
+
+
+@_CUDA_MARK
+def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_path):
+    """Verify multi-row decode RMSNorm parity against reference, scatter bounds, and UE8M0 0/255 endpoints."""
+    device = _require_sm103()
+    from hyperflare_recipes.components.ergo_split_down import (
+        pack_down_neuron_major,
+        pack_down_scales_4bit,
+        prepare as prepare_split_down,
+    )
+    from hyperflare_recipes.reference.ergo import dequantize_mxfp4
+
+    mod = prepare_split_down(_kernel_cache(tmp_path), device=device)
+    assert mod.prepare_persistent_prefill(device.index) == torch.cuda.get_device_properties(device).multi_processor_count
+
+    # 1. Two rows with very different norms in the SAME expert block (valid_m=2) across BOTH decode paths,
+    #    checked against an independent PyTorch FP32 reference (catches smem_sq[0] race across warps).
+    torch.manual_seed(42)
+    e = 2
+    w_raw = torch.randint(0, 256, (e, 8192, 2048), dtype=torch.uint8, device=device)
+    s_raw = torch.randint(120, 132, (e, 8192, 128), dtype=torch.uint8, device=device)
+    w_hbm = pack_down_neuron_major(w_raw)
+    w_host = torch.empty((0,), dtype=torch.uint8, device=device)
+    s_base, s_delta = pack_down_scales_4bit(s_raw)
+    down_slot_map = torch.tensor([0, 1], dtype=torch.int32, device=device)
+
+    max_b = 4
+    active_neurons = [0, 31, 32, 63, 127, 255, 512, 1024]
+    k_cnt = len(active_neurons)
+    sparse_act_idx = torch.zeros((max_b, 4096), dtype=torch.int16, device=device)
+    for idx_i, neuron in enumerate(active_neurons):
+        sparse_act_idx[0, idx_i] = neuron
+    sparse_act_val = torch.zeros((max_b, 4096, 16), dtype=torch.bfloat16, device=device)
+    # Row 0 has small norm (~0.125), Row 1 has large norm (~32.0), Row 2 has medium norm (~2.5).
+    for idx_i in range(k_cnt):
+        sparse_act_val[0, idx_i, 0] = 0.125 * (1.0 if idx_i % 2 == 0 else -0.5)
+        sparse_act_val[0, idx_i, 1] = 32.0 * (1.0 if idx_i % 3 != 0 else -0.75)
+        sparse_act_val[0, idx_i, 2] = 2.5 * (1.0 if idx_i % 2 == 1 else -1.0)
+
+    sparse_meta = torch.zeros((max_b, 258), dtype=torch.int32, device=device)
+    sparse_meta[0, 0] = 0
+    sparse_meta[0, 1] = 3
+    sparse_meta[0, 2] = (0 << 8) | 0
+    sparse_meta[0, 3] = (1 << 8) | 0
+    sparse_meta[0, 4] = (2 << 8) | 0
+
+    post_norm = (0.75 + 0.5 * torch.rand((e, 8192), dtype=torch.float32, device=device)).to(torch.bfloat16)
+    topk_idx = torch.zeros((3, 8), dtype=torch.int64, device=device)
+    topk_weights = torch.zeros((3, 8), dtype=torch.float32, device=device)
+    topk_weights[:, 0] = torch.tensor([0.8, 0.5, 1.2], dtype=torch.float32, device=device)
+
+    # Independent PyTorch reference using reference.ergo.dequantize_mxfp4.
+    w_ref = dequantize_mxfp4(w_raw[0], s_raw[0])  # [8192, 4096] FP32
+    y_ref = torch.zeros((3, 8192), dtype=torch.bfloat16, device=device)
+    for row_i in range(3):
+        acc = torch.zeros((8192,), dtype=torch.float32, device=device)
+        for idx_i, neuron in enumerate(active_neurons):
+            acc = acc + sparse_act_val[0, idx_i, row_i].float() * w_ref[:, neuron]
+        v_bf16 = acc.to(torch.bfloat16).float()
+        inv_rms = torch.rsqrt(v_bf16.square().mean() + 1e-12)
+        normed = (v_bf16 * inv_rms * post_norm[0].float()).to(torch.bfloat16).float()
+        y_ref[row_i] = (normed * topk_weights[row_i, 0]).to(torch.bfloat16)
+
+    for use_pdl in (False, True):
+        sparse_act_cnt = torch.tensor([k_cnt, 0, 0, 0], dtype=torch.int32, device=device)
+        sparse_num_blocks = torch.tensor([2], dtype=torch.int32, device=device)
+        v_buf = torch.zeros((max_b, 16, 8192), dtype=torch.float32, device=device)
+        slot_out = torch.zeros((3, 8, 8192), dtype=torch.bfloat16, device=device)
+        y_out = torch.zeros((3, 8192), dtype=torch.bfloat16, device=device)
+        if use_pdl:
+            sparse_tile_done = torch.zeros((max_b,), dtype=torch.int32, device=device)
+            sparse_ready_chunks = torch.zeros((max_b * 64,), dtype=torch.int32, device=device)
+            sparse_ready_chunks[0] = ((0 << 8) | 0) + 1
+            sparse_ready_chunk_tail = torch.tensor([1], dtype=torch.int32, device=device)
+            sparse_published_blocks = torch.tensor([1], dtype=torch.int32, device=device)
+            sparse_task_cursor = torch.zeros((1,), dtype=torch.int32, device=device)
+            mod.run_sparse_down_decode_pdl(
+                w_hbm, w_host, down_slot_map, s_base, s_delta,
+                sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, sparse_num_blocks,
+                sparse_tile_done, sparse_ready_chunks, sparse_ready_chunk_tail, sparse_published_blocks,
+                sparse_task_cursor, post_norm, topk_idx, topk_weights, v_buf, slot_out, None, y_out, 64, 1e-12,
+            )
+        else:
+            mod.run_sparse_down_decode(
+                w_hbm, w_host, down_slot_map, s_base, s_delta,
+                sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, sparse_num_blocks,
+                post_norm, topk_idx, topk_weights, v_buf, slot_out, None, y_out, 4, 1e-12,
+            )
+        torch.cuda.synchronize()
+        for row_i in range(3):
+            assert _calc_diff(y_out[row_i], y_ref[row_i]) < 1e-4, f"row {row_i} mismatch (use_pdl={use_pdl})"
+
+    # 2. Defensive scatter bound: valid_m = 17 in block 0 must not overwrite sentinel in block 1 row 0.
+    v_buf_guard = torch.zeros((2, 16, 8192), dtype=torch.float32, device=device)
+    v_buf_guard[1, 0, :] = 123.0
+    bad_meta = torch.zeros((2, 258), dtype=torch.int32, device=device)
+    bad_meta[0, 0] = 0
+    bad_meta[0, 1] = 17
+    for m in range(17):
+        bad_meta[0, 2 + m] = (0 << 8) | 0
+    mod.run_sparse_down_decode(
+        w_hbm, w_host, down_slot_map, s_base, s_delta,
+        sparse_act_idx[:2], torch.tensor([1, 0], dtype=torch.int32, device=device),
+        sparse_act_val[:2], bad_meta, torch.tensor([2], dtype=torch.int32, device=device),
+        post_norm, topk_idx[:1], topk_weights[:1], v_buf_guard,
+        torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
+        None, torch.zeros((1, 8192), dtype=torch.bfloat16, device=device), 1, 1e-12,
+    )
+    torch.cuda.synchronize()
+    assert torch.all(v_buf_guard[1, 0, :] == 123.0)
+
+    # 3. UE8M0 endpoint codes (0 -> 2^-127 and 255 -> NaN) with nonzero FP4 nibble 7 (6.0).
+    w_six = torch.full((1, 8192, 2048), 0x77, dtype=torch.uint8, device=device)
+    w_six_hbm = pack_down_neuron_major(w_six)
+    one_slot = torch.tensor([0], dtype=torch.int32, device=device)
+    ones_norm = torch.ones((1, 8192), dtype=torch.bfloat16, device=device)
+    one_idx = torch.zeros((1, 8), dtype=torch.int64, device=device)
+    one_w = torch.zeros((1, 8), dtype=torch.float32, device=device)
+    one_w[0, 0] = 1.0
+
+    # Endpoint 0: 2^-127 * 6.0 * 2^120 = 6.0 * 2^-7 = 0.046875 -> RMSNorm(const) = 1.0 (not 0.0!).
+    s_zero = torch.zeros((1, 8192, 128), dtype=torch.uint8, device=device)
+    sb0, sd0 = pack_down_scales_4bit(s_zero)
+    act_idx_ep = torch.zeros((1, 4096), dtype=torch.int16, device=device)
+    act_val_ep = torch.zeros((1, 4096, 16), dtype=torch.bfloat16, device=device)
+    act_val_ep[0, 0, 0] = torch.tensor(float(2**120), dtype=torch.bfloat16, device=device)
+    meta_ep = torch.zeros((1, 258), dtype=torch.int32, device=device)
+    meta_ep[0, 0] = 0
+    meta_ep[0, 1] = 1
+    meta_ep[0, 2] = 0
+    y_ep0 = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+    mod.run_sparse_down_decode(
+        w_six_hbm, w_host, one_slot, sb0, sd0,
+        act_idx_ep, torch.tensor([1], dtype=torch.int32, device=device), act_val_ep, meta_ep,
+        torch.tensor([2], dtype=torch.int32, device=device),
+        ones_norm, one_idx, one_w,
+        torch.zeros((1, 16, 8192), dtype=torch.float32, device=device),
+        torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
+        None, y_ep0, 1, 1e-12,
+    )
+    torch.cuda.synchronize()
+    assert torch.allclose(y_ep0.float(), torch.ones_like(y_ep0.float()), atol=2e-2)
+
+    # Endpoint 255: UE8M0 NaN * 6.0 * 1.0 -> NaN (not +Inf and not 0.0).
+    s_nan = torch.full((1, 8192, 128), 255, dtype=torch.uint8, device=device)
+    sb255, sd255 = pack_down_scales_4bit(s_nan)
+    act_val_ep[0, 0, 0] = 1.0
+    y_ep255 = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+    mod.run_sparse_down_decode(
+        w_six_hbm, w_host, one_slot, sb255, sd255,
+        act_idx_ep, torch.tensor([1], dtype=torch.int32, device=device), act_val_ep, meta_ep,
+        torch.tensor([2], dtype=torch.int32, device=device),
+        ones_norm, one_idx, one_w,
+        torch.zeros((1, 16, 8192), dtype=torch.float32, device=device),
+        torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
+        None, y_ep255, 1, 1e-12,
+    )
+    torch.cuda.synchronize()
+    assert torch.isnan(y_ep255).all()
+
+    # 4. Persistent prefill down_proj (block_m=128 with v_buf) exercises per-device 208 KiB smem opt-in
+    #    and UE8M0 endpoint decoding on the Tensor Core path as well.
+    dense_act = torch.zeros((128, 4096), dtype=torch.bfloat16, device=device)
+    dense_act[0, 0] = torch.tensor(float(2**120), dtype=torch.bfloat16, device=device)
+    persist_vbuf = torch.zeros((256 * 512,), dtype=torch.float32, device=device)
+    y_prefill_ep0 = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+    mod.run_prefill_down(
+        w_six_hbm, w_host, one_slot, sb0, sd0,
+        dense_act, meta_ep, torch.tensor([2], dtype=torch.int32, device=device),
+        ones_norm, one_idx, one_w,
+        torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
+        torch.zeros((1, 8), dtype=torch.float32, device=device),
+        None, y_prefill_ep0, 128, 1e-12, persist_vbuf,
+    )
+    torch.cuda.synchronize()
+    assert torch.allclose(y_prefill_ep0.float(), torch.ones_like(y_prefill_ep0.float()), atol=2e-2)
+
+    dense_act[0, 0] = 1.0
+    y_prefill_ep255 = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+    mod.run_prefill_down(
+        w_six_hbm, w_host, one_slot, sb255, sd255,
+        dense_act, meta_ep, torch.tensor([2], dtype=torch.int32, device=device),
+        ones_norm, one_idx, one_w,
+        torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
+        torch.zeros((1, 8), dtype=torch.float32, device=device),
+        None, y_prefill_ep255, 128, 1e-12, persist_vbuf,
+    )
+    torch.cuda.synchronize()
+    assert torch.isnan(y_prefill_ep255).all()
