@@ -210,6 +210,36 @@ class PreparationConfig(BasePreparationConfig):
         return max(self.speculative_widths, default=1) if self.dspark else 1
 
 
+def _prime_flashinfer_cute_dsl_alpha_one(device: torch.device) -> None:
+    """Prime FlashInfer's per-device CuTe-DSL alpha=1.0 tensor in persistent core storage.
+
+    FlashInfer's MXFP8/FP4 CuTe-DSL GEMM launcher caches an internal ``tensor([1.0])`` per
+    device on first launch (``_prepare_alpha_for_launch`` in ``gemm_mm_fp4_cute_dsl``).
+    Allocating that tensor inside ``core_storage.transient()`` pins the transient pool and
+    leaves captured CUDA graphs pointing outside exported core storage. Guard the symbol
+    lookup so upstream removal degrades cleanly and an incompatible cache type fails clearly.
+    """
+    from ignition.preparation.persistent import persistent_copy
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    try:
+        from flashinfer.gemm import gemm_mm_fp4_cute_dsl as _fi_fp4_cute_dsl
+    except ImportError:
+        return
+    cache = getattr(_fi_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", None)
+    if cache is None:
+        return
+    if not isinstance(cache, dict):
+        raise RuntimeError(
+            "FlashInfer gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE has unexpected type "
+            f"{type(cache).__name__}; update _prime_flashinfer_cute_dsl_alpha_one"
+        )
+    if device not in cache:
+        alpha_one = persistent_copy(torch.tensor([1.0], dtype=torch.float32, device=device))
+        record_numeric_tensor(alpha_one)
+        cache[device] = alpha_one
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=None):
@@ -258,7 +288,11 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             and p.sm103_stream_overlap
         )
         if config.sm103 is not None:
-            sm103 = config.sm103
+            sm103 = (
+                replace(config.sm103, context=config.context)
+                if config.sm103.context != config.context
+                else config.sm103
+            )
         elif use_calibrated_split:
             sm103 = ErgoSM103Config.calibrated(
                 context=config.context,
@@ -714,21 +748,14 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                         enabled=enabled,
                     )
 
-    with phase(progress, "Prepare and tune Ergo kernels") as stage:
+    _prime_flashinfer_cute_dsl_alpha_one(device)
+    with phase(progress, "Prepare and tune Ergo kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
 
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     pages = initial_pages
     arena.release_preparation()
     torch.cuda.empty_cache()
-
-    # Prime FlashInfer's cached per-device alpha=1.0 tensor in persistent storage before capture warmup.
-    from flashinfer.gemm import gemm_mm_fp4_cute_dsl as _fi_fp4_cute_dsl
-
-    if device not in _fi_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE:
-        alpha_one = persistent_copy(torch.tensor([1.0], dtype=torch.float32, device=device))
-        record_numeric_tensor(alpha_one)
-        _fi_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE[device] = alpha_one
 
     def materialize_cache():
         pool.clear_for_preparation()

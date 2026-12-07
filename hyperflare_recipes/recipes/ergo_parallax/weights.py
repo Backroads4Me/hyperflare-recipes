@@ -12,7 +12,11 @@ import torch
 from safetensors import safe_open
 
 from hyperflare_recipes.components.ergo_residual_norm import precompute_residual_coefficients
-from hyperflare_recipes.components.ergo_split_down import pack_down_neuron_major, pack_down_scales_4bit
+from hyperflare_recipes.components.ergo_split_down import (
+    pack_down_neuron_major,
+    pack_down_scales_4bit,
+    validate_scale_pack_stats,
+)
 from hyperflare_recipes.components.megamoe import MegaMoeGeometry, MegaMoeWorkspace
 from hyperflare_recipes.components.megamoe_tiers import (
     CsfLayerHandle,
@@ -870,39 +874,42 @@ def _load_moe_layer(
 
         s_base = persistent_empty((experts, g.intermediate // 32), torch.uint8, device)
         s_delta = persistent_empty((experts, g.intermediate // 32, g.hidden // 2), torch.uint8, device)
-        layer_clamped = 0
-        layer_max_delta = 0
+        layer_clamp_stats = torch.zeros((2,), dtype=torch.int32, device=device)
+        layer_total_scales = 0
         for start in range(0, experts, batch_e):
             stop = min(start + batch_e, experts)
             idx = order_t[start:stop]
             src_s = down_s_cpu[idx].view(torch.uint8).to(device)
-            remaining_clamped = (
-                max(0, sm103.split_scale_max_clamped_scales - scale_clamp_tracker["observed_clamped_scales"])
-                if scale_clamp_tracker is not None
-                else sm103.split_scale_max_clamped_scales
-            )
-            _, _, stats = pack_down_scales_4bit(
+            pack_down_scales_4bit(
                 src_s,
                 s_base=s_base[start:stop],
                 s_delta=s_delta[start:stop],
-                max_clamp_delta=sm103.split_scale_max_clamp_delta,
-                max_clamped_count=remaining_clamped,
-                return_stats=True,
+                clamp_stats=layer_clamp_stats,
             )
-            layer_clamped += stats.clamped_count
-            layer_max_delta = max(layer_max_delta, stats.observed_max_delta)
-            if scale_clamp_tracker is not None:
-                scale_clamp_tracker["observed_clamped_scales"] += stats.clamped_count
-                scale_clamp_tracker["observed_max_delta"] = max(
-                    scale_clamp_tracker["observed_max_delta"], stats.observed_max_delta
-                )
-                scale_clamp_tracker["total_packed_scales"] += stats.total_scales
+            layer_total_scales += int(src_s.numel())
             del src_s
-        if scale_clamp_tracker is not None and layer_clamped > 0:
-            scale_clamp_tracker["clamped_layers"][ffn_name] = {
-                "clamped_scales": layer_clamped,
-                "max_delta": layer_max_delta,
-            }
+        remaining_clamped = (
+            max(0, sm103.split_scale_max_clamped_scales - scale_clamp_tracker["observed_clamped_scales"])
+            if scale_clamp_tracker is not None
+            else sm103.split_scale_max_clamped_scales
+        )
+        stats = validate_scale_pack_stats(
+            layer_clamp_stats,
+            total_scales=layer_total_scales,
+            max_clamp_delta=sm103.split_scale_max_clamp_delta,
+            max_clamped_count=remaining_clamped,
+        )
+        if scale_clamp_tracker is not None:
+            scale_clamp_tracker["observed_clamped_scales"] += stats.clamped_count
+            scale_clamp_tracker["observed_max_delta"] = max(
+                scale_clamp_tracker["observed_max_delta"], stats.observed_max_delta
+            )
+            scale_clamp_tracker["total_packed_scales"] += stats.total_scales
+            if stats.clamped_count > 0:
+                scale_clamp_tracker["clamped_layers"][ffn_name] = {
+                    "clamped_scales": stats.clamped_count,
+                    "max_delta": stats.observed_max_delta,
+                }
 
         post_norm_bf16 = _persist(post_norm_cpu[order_t], device, dtype=torch.bfloat16)
         for tensor in (w_hbm, w_host, down_slot_map, s_base, s_delta, post_norm_bf16):

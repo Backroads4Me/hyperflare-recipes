@@ -145,6 +145,8 @@ def test_ergo_recipe_registration_config_pool_and_frontend(tmp_path):
     cal_split = ErgoSM103Config.calibrated(split_tier=True)
     cal_split.validate_model(cfg)
     assert cal_split.split_tier is True
+    assert cal_split.split_scale_max_clamp_delta == 1
+    assert cal_split.split_scale_max_clamped_scales == 8
     assert cal_split.dynamic_mover is None
     assert cal_split.inline_csf is False
     assert cal_split.host_lane_clusters == 6
@@ -985,6 +987,21 @@ def test_pack_down_scales_4bit_enforces_clamp_bounds(tmp_path):
     with pytest.raises(ValueError, match="exponent clamping exceeded bound"):
         pack_down_scales_4bit(scales_many, max_clamp_delta=1, max_clamped_count=8)
 
+    # Deferred layer-level accumulator combines multiple batches before one host read.
+    from hyperflare_recipes.components.ergo_split_down import validate_scale_pack_stats
+
+    shared_stats = torch.zeros((2,), dtype=torch.int32, device=device)
+    pack_down_scales_4bit(scales, clamp_stats=shared_stats)
+    pack_down_scales_4bit(scales_one, clamp_stats=shared_stats)
+    combined = validate_scale_pack_stats(
+        shared_stats, total_scales=2 * 8192 * 128, max_clamp_delta=1, max_clamped_count=8
+    )
+    assert combined == ScalePackStats(observed_max_delta=1, clamped_count=3, total_scales=2 * 8192 * 128)
+    with pytest.raises(ValueError, match="exponent clamping exceeded bound"):
+        validate_scale_pack_stats(
+            shared_stats, total_scales=2 * 8192 * 128, max_clamp_delta=1, max_clamped_count=2
+        )
+
 
 def test_ergo_scored_prefill_contract_speculation_policy_and_native_dense_option():
     """Verify scored_prefill contract, draft_prefix_selection validation, and native_dense_activations wiring."""
@@ -1378,3 +1395,125 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
     )
     torch.cuda.synchronize()
     assert torch.isnan(y_prefill_ep255).all()
+
+    # 5. Multi-slot decode weighted reduction matches reference/prefill BF16 rounding (unweighted
+    #    BF16 RMSNorm per slot, then FP32 weighted sum across slots before one final BF16 cast).
+    w_two_hbm = pack_down_neuron_major(torch.full((2, 8192, 2048), 0x77, dtype=torch.uint8, device=device))
+    two_slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    s_unit = torch.full((2, 8192, 128), 127, dtype=torch.uint8, device=device)
+    sb_u, sd_u = pack_down_scales_4bit(s_unit)
+    w_norm_var = torch.stack(
+        [
+            torch.linspace(0.75, 1.25, 8192, dtype=torch.bfloat16, device=device),
+            torch.linspace(1.25, 0.75, 8192, dtype=torch.bfloat16, device=device),
+        ],
+        dim=0,
+    )
+    act_idx_ms = torch.zeros((2, 4096), dtype=torch.int16, device=device)
+    act_val_ms = torch.zeros((2, 4096, 16), dtype=torch.bfloat16, device=device)
+    act_val_ms[0, 0, 0] = 1.0
+    act_val_ms[1, 0, 0] = 1.0
+    meta_ms = torch.zeros((2, 258), dtype=torch.int32, device=device)
+    meta_ms[0, 0] = 0
+    meta_ms[0, 1] = 1
+    meta_ms[0, 2] = (0 << 8) | 0
+    meta_ms[1, 0] = 1
+    meta_ms[1, 1] = 1
+    meta_ms[1, 2] = (0 << 8) | 1
+    ms_idx = torch.full((1, 8), -1, dtype=torch.int64, device=device)
+    ms_idx[0, 0] = 0
+    ms_idx[0, 1] = 1
+    ms_w = torch.zeros((1, 8), dtype=torch.float32, device=device)
+    ms_w[0, 0] = 0.3712345
+    ms_w[0, 1] = 0.6287655
+    slot_ms = torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device)
+    y_ms = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+    mod.run_sparse_down_decode(
+        w_two_hbm, w_host, two_slots, sb_u, sd_u,
+        act_idx_ms, torch.tensor([1, 1], dtype=torch.int32, device=device), act_val_ms, meta_ms,
+        torch.tensor([3], dtype=torch.int32, device=device),
+        w_norm_var, ms_idx, ms_w,
+        torch.zeros((2, 16, 8192), dtype=torch.float32, device=device),
+        slot_ms, None, y_ms, 1, 1e-12,
+    )
+    torch.cuda.synchronize()
+    expected_norm0 = w_norm_var[0].float().to(torch.bfloat16)
+    expected_norm1 = w_norm_var[1].float().to(torch.bfloat16)
+    expected_y = (expected_norm0.float() * ms_w[0, 0] + expected_norm1.float() * ms_w[0, 1]).to(torch.bfloat16)
+    assert torch.equal(slot_ms[0, 0], expected_norm0)
+    assert torch.equal(slot_ms[0, 1], expected_norm1)
+    assert torch.equal(y_ms[0], expected_y)
+
+
+def test_ergo_sm103_config_loader_honors_clamp_overrides_and_alpha_guard(tmp_path, monkeypatch):
+    """Verify --sm103-config honors CLI clamp/context overrides and FlashInfer alpha priming guards."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ergo_parallax.bootstrap import _prime_flashinfer_cute_dsl_alpha_one
+    from hyperflare_recipes.recipes.ergo_parallax.recipe import _DEFAULT_PARAMETERS, _load_sm103_config
+
+    bundled = (
+        Path(__file__).resolve().parents[2]
+        / "hyperflare_recipes"
+        / "recipes"
+        / "ergo_parallax"
+        / "assets"
+        / "sm103_split_tier_gb300.json"
+    )
+    loaded = _load_sm103_config(bundled, _DEFAULT_PARAMETERS, context=131072)
+    assert loaded.split_scale_max_clamp_delta == 1
+    assert loaded.split_scale_max_clamped_scales == 8
+    assert loaded.context == 131072
+
+    lossless_params = replace(
+        _DEFAULT_PARAMETERS,
+        sm103_split_scale_max_clamp_delta=0,
+        sm103_split_scale_max_clamped_scales=0,
+    )
+    loaded_lossless = _load_sm103_config(bundled, lossless_params, context=65536)
+    assert loaded_lossless.split_scale_max_clamp_delta == 0
+    assert loaded_lossless.split_scale_max_clamped_scales == 0
+
+    wider_params = replace(
+        _DEFAULT_PARAMETERS,
+        sm103_split_scale_max_clamp_delta=2,
+        sm103_split_scale_max_clamped_scales=16,
+    )
+    loaded_wider = _load_sm103_config(bundled, wider_params, context=65536)
+    assert loaded_wider.split_scale_max_clamp_delta == 2
+    assert loaded_wider.split_scale_max_clamped_scales == 16
+
+    # Legacy split-tier JSON omitting clamp keys must inherit CLI defaults/flags rather than crashing at (0, 0).
+    raw = json.loads(bundled.read_text())
+    raw.pop("split_scale_max_clamp_delta", None)
+    raw.pop("split_scale_max_clamped_scales", None)
+    legacy_path = tmp_path / "legacy_split.json"
+    legacy_path.write_text(json.dumps(raw))
+    loaded_legacy = _load_sm103_config(legacy_path, _DEFAULT_PARAMETERS, context=65536)
+    assert loaded_legacy.split_scale_max_clamp_delta == 1
+    assert loaded_legacy.split_scale_max_clamped_scales == 8
+    loaded_legacy_lossless = _load_sm103_config(legacy_path, lossless_params, context=65536)
+    assert loaded_legacy_lossless.split_scale_max_clamp_delta == 0
+    assert loaded_legacy_lossless.split_scale_max_clamped_scales == 0
+
+    # Explicit non-default JSON values are preserved when CLI flags stay at defaults.
+    raw["split_scale_max_clamp_delta"] = 2
+    raw["split_scale_max_clamped_scales"] = 12
+    custom_path = tmp_path / "custom_split.json"
+    custom_path.write_text(json.dumps(raw))
+    loaded_custom = _load_sm103_config(custom_path, _DEFAULT_PARAMETERS, context=65536)
+    assert loaded_custom.split_scale_max_clamp_delta == 2
+    assert loaded_custom.split_scale_max_clamped_scales == 12
+
+    # FlashInfer alpha-cache priming degrades cleanly if symbol disappears and fails on incompatible types.
+    import flashinfer.gemm as fi_gemm
+
+    monkeypatch.setattr(fi_gemm, "gemm_mm_fp4_cute_dsl", SimpleNamespace(), raising=False)
+    _prime_flashinfer_cute_dsl_alpha_one(torch.device("cpu"))
+
+    monkeypatch.setattr(
+        fi_gemm, "gemm_mm_fp4_cute_dsl", SimpleNamespace(_CUTE_DSL_ALPHA_ONE_CACHE=[]), raising=False
+    )
+    with pytest.raises(RuntimeError, match="unexpected type list"):
+        _prime_flashinfer_cute_dsl_alpha_one(torch.device("cpu"))

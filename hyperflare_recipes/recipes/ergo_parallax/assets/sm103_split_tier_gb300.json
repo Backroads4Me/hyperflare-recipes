@@ -4,6 +4,8 @@
   "hbm_down_experts": 8,
   "nvfp4_shared": true,
   "nvfp4_dspark_mlp": false,
+  "split_scale_max_clamp_delta": 1,
+  "split_scale_max_clamped_scales": 8,
   "context": 65536,
   "host_lane_clusters": 6,
   "inline_csf": false,

@@ -91,26 +91,21 @@ def pack_down_neuron_major(down_u8: torch.Tensor, out: torch.Tensor | None = Non
     return out
 
 
-def pack_down_scales_4bit(
-    scales_u8: torch.Tensor,
+def validate_scale_pack_stats(
+    clamp_stats: torch.Tensor,
     *,
-    s_base: torch.Tensor | None = None,
-    s_delta: torch.Tensor | None = None,
+    total_scales: int,
     max_clamp_delta: int = 0,
     max_clamped_count: int | None = None,
     max_clamped_fraction: float = 0.0,
-    return_stats: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, ScalePackStats]:
-    """Pack checkpoint down_proj_scale [E, 8192, 128] uint8 into branchless 4-bit delta tables.
-
-    Defaults to strictly lossless packing (``max_clamp_delta=0``). Callers that explicitly
-    enable bounded outlier clamping (``max_clamp_delta > 0``) must also provide either
-    ``max_clamped_count`` or ``max_clamped_fraction``; any channel exponent below
-    ``max_exp - 15`` in its 32-element group is clamped up to ``max_exp - 15`` and rejected
-    with ``ValueError`` if either observed delta or count exceeds its bound.
-    """
-    if scales_u8.ndim != 3 or scales_u8.shape[1:] != (8192, 128) or scales_u8.dtype != torch.uint8:
-        raise ValueError(f"pack_down_scales_4bit expects [E, 8192, 128] uint8, got {tuple(scales_u8.shape)} {scales_u8.dtype}")
+) -> ScalePackStats:
+    """Read accumulated ``[max_clamp_delta, clamped_count]`` stats once and enforce bounds."""
+    if clamp_stats.dtype != torch.int32 or clamp_stats.numel() < 2:
+        raise ValueError(
+            f"validate_scale_pack_stats expects an int32 tensor with >=2 elements, got {tuple(clamp_stats.shape)} {clamp_stats.dtype}"
+        )
+    if type(total_scales) is not int or total_scales < 0:
+        raise ValueError(f"validate_scale_pack_stats total_scales must be a nonnegative int, got {total_scales!r}")
     if type(max_clamp_delta) is not int or max_clamp_delta < 0:
         raise ValueError(f"pack_down_scales_4bit max_clamp_delta must be a nonnegative int, got {max_clamp_delta!r}")
     if max_clamped_count is not None and (type(max_clamped_count) is not int or max_clamped_count < 0):
@@ -121,15 +116,7 @@ def pack_down_scales_4bit(
         raise ValueError(
             f"pack_down_scales_4bit max_clamped_fraction must be in [0, 1], got {max_clamped_fraction!r}"
         )
-    e = scales_u8.shape[0]
-    if s_base is None:
-        s_base = torch.empty((e, 128), dtype=torch.uint8, device=scales_u8.device)
-    if s_delta is None:
-        s_delta = torch.empty((e, 128, 4096), dtype=torch.uint8, device=scales_u8.device)
-    clamp_stats = torch.zeros((2,), dtype=torch.int32, device=scales_u8.device)
-    _require_module().pack_down_scales_4bit(scales_u8.contiguous(), s_base, s_delta, clamp_stats)
-    observed_delta, clamped_count = clamp_stats.tolist()
-    total_scales = int(scales_u8.numel())
+    observed_delta, clamped_count = clamp_stats.reshape(-1)[:2].tolist()
     if max_clamp_delta == 0:
         max_allowed_clamped = 0
     elif max_clamped_count is not None:
@@ -143,12 +130,65 @@ def pack_down_scales_4bit(
             f"clamped={clamped_count}/{total_scales} (limit {max_allowed_clamped}); "
             "disable sm103_split_tier to preserve full 8-bit UE8M0 scales"
         )
+    return ScalePackStats(
+        observed_max_delta=int(observed_delta),
+        clamped_count=int(clamped_count),
+        total_scales=total_scales,
+    )
+
+
+def pack_down_scales_4bit(
+    scales_u8: torch.Tensor,
+    *,
+    s_base: torch.Tensor | None = None,
+    s_delta: torch.Tensor | None = None,
+    max_clamp_delta: int = 0,
+    max_clamped_count: int | None = None,
+    max_clamped_fraction: float = 0.0,
+    return_stats: bool = False,
+    clamp_stats: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, ScalePackStats]:
+    """Pack checkpoint down_proj_scale [E, 8192, 128] uint8 into branchless 4-bit delta tables.
+
+    Defaults to strictly lossless packing (``max_clamp_delta=0``). Callers that explicitly
+    enable bounded outlier clamping (``max_clamp_delta > 0``) must also provide either
+    ``max_clamped_count`` or ``max_clamped_fraction``; any channel exponent below
+    ``max_exp - 15`` in its 32-element group is clamped up to ``max_exp - 15`` and rejected
+    with ``ValueError`` if either observed delta or count exceeds its bound.
+
+    When ``clamp_stats`` (a zero-initialized CUDA int32 tensor with at least 2 elements) is
+    supplied, this function accumulates ``[max_clamp_delta, clamped_count]`` atomically on
+    device without a host sync; the caller validates the accumulated tensor once via
+    :func:`validate_scale_pack_stats`.
+    """
+    if scales_u8.ndim != 3 or scales_u8.shape[1:] != (8192, 128) or scales_u8.dtype != torch.uint8:
+        raise ValueError(f"pack_down_scales_4bit expects [E, 8192, 128] uint8, got {tuple(scales_u8.shape)} {scales_u8.dtype}")
+    if clamp_stats is not None:
+        if return_stats:
+            raise ValueError("pack_down_scales_4bit cannot combine return_stats=True with deferred clamp_stats")
+        if not clamp_stats.is_cuda or clamp_stats.dtype != torch.int32 or clamp_stats.numel() < 2 or not clamp_stats.is_contiguous():
+            raise ValueError(
+                "pack_down_scales_4bit clamp_stats must be a contiguous CUDA int32 tensor with >=2 elements"
+            )
+    e = scales_u8.shape[0]
+    if s_base is None:
+        s_base = torch.empty((e, 128), dtype=torch.uint8, device=scales_u8.device)
+    if s_delta is None:
+        s_delta = torch.empty((e, 128, 4096), dtype=torch.uint8, device=scales_u8.device)
+    if clamp_stats is not None:
+        _require_module().pack_down_scales_4bit(scales_u8.contiguous(), s_base, s_delta, clamp_stats)
+        return s_base, s_delta
+    local_stats = torch.zeros((2,), dtype=torch.int32, device=scales_u8.device)
+    _require_module().pack_down_scales_4bit(scales_u8.contiguous(), s_base, s_delta, local_stats)
+    stats = validate_scale_pack_stats(
+        local_stats,
+        total_scales=int(scales_u8.numel()),
+        max_clamp_delta=max_clamp_delta,
+        max_clamped_count=max_clamped_count,
+        max_clamped_fraction=max_clamped_fraction,
+    )
     if return_stats:
-        return s_base, s_delta, ScalePackStats(
-            observed_max_delta=int(observed_delta),
-            clamped_count=int(clamped_count),
-            total_scales=total_scales,
-        )
+        return s_base, s_delta, stats
     return s_base, s_delta
 
 

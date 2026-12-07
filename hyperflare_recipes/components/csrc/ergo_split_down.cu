@@ -502,7 +502,7 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 2a (Decode/Verify): Per-(pb, m) post-expert RMSNorm + topk_weight -> slot_out[tok, slot, 8192]
+// Kernel 2a (Decode/Verify): Per-(pb, m) post-expert RMSNorm (BF16) -> slot_out[tok, slot, 8192]
 // Also zeroes v_buf[pb, m, :], sparse_act_cnt[pb], and optional sparse_tile_done[pb] so ZERO cudaMemsetAsync is needed!
 // ---------------------------------------------------------------------------
 __global__ void ergo_decode_norm_scatter_kernel(
@@ -512,7 +512,6 @@ __global__ void ergo_decode_norm_scatter_kernel(
     const int32_t*     __restrict__ sparse_meta,
     const int32_t*     __restrict__ sparse_num_blks,
     const nv_bfloat16* __restrict__ post_norm_w,
-    const float*       __restrict__ topk_weights,
     nv_bfloat16*       __restrict__ slot_out,
     int num_topk,
     float eps
@@ -534,7 +533,6 @@ __global__ void ergo_decode_norm_scatter_kernel(
         const int packed_ts = __ldg(meta + 2 + m);
         const int tok = packed_ts >> 8;
         const int slot = packed_ts & 0xFF;
-        const float weight = __ldg(topk_weights + tok * num_topk + slot);
 
         float* row = v_buf + (static_cast<size_t>(pb) * kDecodeBlockM + m) * kHidden;
         float vals[32];
@@ -571,13 +569,11 @@ __global__ void ergo_decode_norm_scatter_kernel(
             uint2 w4 = __ldg(reinterpret_cast<const uint2*>(w_ptr + col));
             float2 w01 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&w4.x));
             float2 w23 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&w4.y));
-            float2 n01 = __bfloat1622float2(__float22bfloat162_rn(
-                make_float2(vals[i * 4 + 0] * inv_rms * w01.x, vals[i * 4 + 1] * inv_rms * w01.y)));
-            float2 n23 = __bfloat1622float2(__float22bfloat162_rn(
-                make_float2(vals[i * 4 + 2] * inv_rms * w23.x, vals[i * 4 + 3] * inv_rms * w23.y)));
             uint2 out4;
-            *reinterpret_cast<nv_bfloat162*>(&out4.x) = __float22bfloat162_rn(make_float2(n01.x * weight, n01.y * weight));
-            *reinterpret_cast<nv_bfloat162*>(&out4.y) = __float22bfloat162_rn(make_float2(n23.x * weight, n23.y * weight));
+            *reinterpret_cast<nv_bfloat162*>(&out4.x) = __float22bfloat162_rn(
+                make_float2(vals[i * 4 + 0] * inv_rms * w01.x, vals[i * 4 + 1] * inv_rms * w01.y));
+            *reinterpret_cast<nv_bfloat162*>(&out4.y) = __float22bfloat162_rn(
+                make_float2(vals[i * 4 + 2] * inv_rms * w23.x, vals[i * 4 + 3] * inv_rms * w23.y));
             *reinterpret_cast<uint2*>(dst + col) = out4;
         }
     }
@@ -592,6 +588,7 @@ __global__ void ergo_decode_norm_scatter_kernel(
 __global__ void ergo_slot_reduce_kernel(
     const nv_bfloat16* __restrict__ slot_out,
     const int64_t*     __restrict__ topk_idx,
+    const float*       __restrict__ topk_weights,
     const nv_bfloat16* __restrict__ shared_out,
     nv_bfloat16*       __restrict__ y_out,
     int num_topk,
@@ -624,13 +621,16 @@ __global__ void ergo_slot_reduce_kernel(
 
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     const int64_t* tk_row = topk_idx + static_cast<size_t>(tok) * num_topk;
+    const float* tw_row = topk_weights + static_cast<size_t>(tok) * num_topk;
     for (int k = 0; k < num_topk; ++k) {
         if (__ldg(tk_row + k) >= 0) {
+            const float wt = __ldg(tw_row + k);
             const nv_bfloat16* src = slot_out + (static_cast<size_t>(tok) * num_topk + k) * kHidden + col;
             uint2 v4 = __ldg(reinterpret_cast<const uint2*>(src));
             float2 f01 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&v4.x));
             float2 f23 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162*>(&v4.y));
-            s0 += f01.x; s1 += f01.y; s2 += f23.x; s3 += f23.y;
+            s0 = fmaf(f01.x, wt, s0); s1 = fmaf(f01.y, wt, s1);
+            s2 = fmaf(f23.x, wt, s2); s3 = fmaf(f23.y, wt, s3);
         }
     }
     if (shared_out != nullptr) {
@@ -1820,7 +1820,6 @@ void run_sparse_down_decode(
         sparse_meta.data_ptr<int32_t>(),
         sparse_num_blocks.data_ptr<int32_t>(),
         reinterpret_cast<const nv_bfloat16*>(post_norm_w.data_ptr()),
-        topk_weights.data_ptr<float>(),
         reinterpret_cast<nv_bfloat16*>(slot_out.data_ptr()),
         num_topk,
         static_cast<float>(eps)
@@ -1832,6 +1831,7 @@ void run_sparse_down_decode(
     ergo_split::ergo_slot_reduce_kernel<<<dim3(num_tokens, 8), 256, 0, stream>>>(
         reinterpret_cast<const nv_bfloat16*>(slot_out.data_ptr()),
         topk_idx.data_ptr<int64_t>(),
+        topk_weights.data_ptr<float>(),
         shared_ptr,
         reinterpret_cast<nv_bfloat16*>(y_out.data_ptr()),
         num_topk,
@@ -1939,7 +1939,6 @@ void run_sparse_down_decode_pdl(
         sparse_meta.data_ptr<int32_t>(),
         sparse_num_blocks.data_ptr<int32_t>(),
         reinterpret_cast<const nv_bfloat16*>(post_norm_w.data_ptr()),
-        topk_weights.data_ptr<float>(),
         reinterpret_cast<nv_bfloat16*>(slot_out.data_ptr()),
         num_topk,
         static_cast<float>(eps)
@@ -1951,6 +1950,7 @@ void run_sparse_down_decode_pdl(
     ergo_split::ergo_slot_reduce_kernel<<<dim3(num_tokens, 8), 256, 0, stream>>>(
         reinterpret_cast<const nv_bfloat16*>(slot_out.data_ptr()),
         topk_idx.data_ptr<int64_t>(),
+        topk_weights.data_ptr<float>(),
         shared_ptr,
         reinterpret_cast<nv_bfloat16*>(y_out.data_ptr()),
         num_topk,

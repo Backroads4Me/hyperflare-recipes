@@ -168,6 +168,50 @@ def _resolve_draft_checkpoint(snapshot: str | Path, plan) -> str | None:
     )
 
 
+def _load_sm103_config(
+    sm103_path: str | Path,
+    params: ErgoParameters | None,
+    *,
+    context: int | None = None,
+):
+    """Load an explicit SM103 JSON config, applying plan context and split-scale clamp overrides."""
+    import json
+    from dataclasses import replace
+
+    from .config import ErgoSM103Config
+
+    path = Path(sm103_path).resolve(strict=True)
+    sm103 = ErgoSM103Config.load(path)
+    raw = json.loads(path.read_text())
+    updates = {}
+    if context is not None and sm103.context != context:
+        updates["context"] = context
+    if params is not None and sm103.split_tier:
+        default_delta = _DEFAULT_PARAMETERS.sm103_split_scale_max_clamp_delta
+        default_count = _DEFAULT_PARAMETERS.sm103_split_scale_max_clamped_scales
+        next_delta = (
+            params.sm103_split_scale_max_clamp_delta
+            if (
+                params.sm103_split_scale_max_clamp_delta != default_delta
+                or "split_scale_max_clamp_delta" not in raw
+            )
+            else sm103.split_scale_max_clamp_delta
+        )
+        next_count = (
+            params.sm103_split_scale_max_clamped_scales
+            if (
+                params.sm103_split_scale_max_clamped_scales != default_count
+                or "split_scale_max_clamped_scales" not in raw
+            )
+            else sm103.split_scale_max_clamped_scales
+        )
+        if next_delta != sm103.split_scale_max_clamp_delta:
+            updates["split_scale_max_clamp_delta"] = next_delta
+        if next_count != sm103.split_scale_max_clamped_scales:
+            updates["split_scale_max_clamped_scales"] = next_count
+    return replace(sm103, **updates) if updates else sm103
+
+
 def prepare(
     snapshot,
     plan,
@@ -183,11 +227,14 @@ def prepare(
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("Ergo SM103 Parallax preparation currently supports single-GPU TP1 on SM103")
     from .bootstrap import PreparationConfig, prepare as prepare_model
-    from .config import ErgoSM103Config
 
     params = getattr(plan, "parameters", None)
     sm103_path = getattr(params, "sm103_config", None)
-    sm103 = ErgoSM103Config.load(sm103_path) if sm103_path else None
+    sm103 = (
+        _load_sm103_config(sm103_path, params, context=getattr(plan, "context", None))
+        if sm103_path
+        else None
+    )
     draft_checkpoint = _resolve_draft_checkpoint(snapshot, plan)
 
     config = PreparationConfig(
