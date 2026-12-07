@@ -73,22 +73,45 @@ def pack_down_scales_4bit(
     *,
     s_base: torch.Tensor | None = None,
     s_delta: torch.Tensor | None = None,
+    max_clamp_delta: int = 1,
+    max_clamped_fraction: float = 1e-5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack checkpoint down_proj_scale [E, 8192, 128] uint8 into branchless 4-bit delta tables."""
+    """Pack checkpoint down_proj_scale [E, 8192, 128] uint8 into branchless 4-bit delta tables.
+
+    Any channel exponent below ``max_exp - 15`` in its 32-element group is clamped up to
+    ``max_exp - 15``. Raises ``ValueError`` if clamping exceeds ``max_clamp_delta`` exponent
+    steps or ``max_clamped_fraction`` of packed scales.
+    """
     if scales_u8.ndim != 3 or scales_u8.shape[1:] != (8192, 128) or scales_u8.dtype != torch.uint8:
         raise ValueError(f"pack_down_scales_4bit expects [E, 8192, 128] uint8, got {tuple(scales_u8.shape)} {scales_u8.dtype}")
+    if type(max_clamp_delta) is not int or max_clamp_delta < 0:
+        raise ValueError(f"pack_down_scales_4bit max_clamp_delta must be a nonnegative int, got {max_clamp_delta!r}")
+    if not (0.0 <= float(max_clamped_fraction) <= 1.0):
+        raise ValueError(
+            f"pack_down_scales_4bit max_clamped_fraction must be in [0, 1], got {max_clamped_fraction!r}"
+        )
     e = scales_u8.shape[0]
     if s_base is None:
         s_base = torch.empty((e, 128), dtype=torch.uint8, device=scales_u8.device)
     if s_delta is None:
         s_delta = torch.empty((e, 128, 4096), dtype=torch.uint8, device=scales_u8.device)
-    _require_module().pack_down_scales_4bit(scales_u8.contiguous(), s_base, s_delta)
+    clamp_stats = torch.zeros((2,), dtype=torch.int32, device=scales_u8.device)
+    _require_module().pack_down_scales_4bit(scales_u8.contiguous(), s_base, s_delta, clamp_stats)
+    observed_delta, clamped_count = clamp_stats.tolist()
+    max_allowed_clamped = int(scales_u8.numel() * float(max_clamped_fraction))
+    if observed_delta > max_clamp_delta or clamped_count > max_allowed_clamped:
+        raise ValueError(
+            f"pack_down_scales_4bit exponent clamping exceeded bound: "
+            f"max_clamp_delta={observed_delta} (limit {max_clamp_delta}), "
+            f"clamped={clamped_count}/{scales_u8.numel()} (limit {max_allowed_clamped}); "
+            "disable sm103_split_tier to preserve full 8-bit UE8M0 scales"
+        )
     return s_base, s_delta
 
 
 @torch.library.custom_op(
     "flare::ergo_sparse_down_decode",
-    mutates_args=("sparse_act_cnt", "v_buf", "slot_out", "y_out"),
+    mutates_args=("sparse_act_cnt", "sparse_num_blocks", "v_buf", "slot_out", "y_out"),
 )
 def _ergo_sparse_down_decode_op(
     w_hbm: torch.Tensor,
@@ -215,7 +238,7 @@ def _ergo_sparse_down_decode_pdl_op_fake(*args, **kwargs):
 
 @torch.library.custom_op(
     "flare::ergo_prefill_down",
-    mutates_args=("slot_out", "sum_sq_buf", "y_out"),
+    mutates_args=("sparse_num_blocks", "slot_out", "sum_sq_buf", "y_out", "v_buf"),
 )
 def _ergo_prefill_down_op(
     w_hbm: torch.Tensor,

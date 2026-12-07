@@ -3,7 +3,6 @@
 
 """TP1 SM103 Parallax preparation for Amazon Ergo and Ergo-dspark."""
 
-import contextlib
 from copy import copy
 from dataclasses import dataclass, field, replace
 import gc
@@ -281,8 +280,6 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         if sm103.split_tier
         else max_capacity
     )
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
 
     weights = ModelWeights.load(
         snapshot,
@@ -684,12 +681,21 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                         enabled=enabled,
                     )
 
-    with phase(progress, "Prepare and tune Ergo kernels") as stage, transient:
+    with phase(progress, "Prepare and tune Ergo kernels") as stage:
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
 
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     pages = initial_pages
     arena.release_preparation()
+    torch.cuda.empty_cache()
+
+    # Prime FlashInfer's cached per-device alpha=1.0 tensor in persistent storage before capture warmup.
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl as _fi_fp4_cute_dsl
+
+    if device not in _fi_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE:
+        alpha_one = persistent_copy(torch.tensor([1.0], dtype=torch.float32, device=device))
+        record_numeric_tensor(alpha_one)
+        _fi_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE[device] = alpha_one
 
     def materialize_cache():
         pool.clear_for_preparation()

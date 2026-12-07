@@ -168,6 +168,7 @@ class PreparedErgoAttention:
                             slots_ex,
                             session=session,
                             name=f"{name}.commit",
+                            caller_owned_placeholders=True,
                         ).functional()
                 else:
                     key, value = scratch.window_key, scratch.window_value
@@ -217,6 +218,7 @@ class PreparedErgoAttention:
             session=session,
             workspace=workspace,
             name=f"{name}.attention",
+            caller_owned_placeholders=True,
         ).functional(
             session=session,
             k_cache=None if (self.geometry.window > 0 and mode in ("prefill", "verify")) else key,

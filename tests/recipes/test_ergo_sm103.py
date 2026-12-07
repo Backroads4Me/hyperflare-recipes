@@ -884,13 +884,28 @@ def test_ergo_sparse_down_decode_pdl_compiles_and_handles_empty_chunks(tmp_path)
     sparse_published_blocks = torch.tensor([2], dtype=torch.int32, device=device)
     sparse_task_cursor = torch.zeros((1,), dtype=torch.int32, device=device)
 
-    post_norm = torch.ones((8192,), dtype=torch.bfloat16, device=device)
+    post_norm = torch.ones((e, 8192), dtype=torch.bfloat16, device=device)
     topk_idx = torch.tensor([[0, 1, 0, 0, 0, 0, 0, 0]], dtype=torch.int64, device=device)
     topk_weights = torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.float32, device=device)
     v_buf = torch.zeros((max_b, 16, 8192), dtype=torch.float32, device=device)
-    slot_out = torch.zeros((1, 8, 8192), dtype=torch.float32, device=device)
+    slot_out = torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device)
     y_pdl = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
     y_std = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+
+    # Verify C++ shape/dtype guards reject 1D post_norm and float32 slot_out.
+    with pytest.raises(RuntimeError, match="post_norm_w must have shape"):
+        mod.run_sparse_down_decode_pdl(
+            w_hbm, w_host, down_slot_map, s_base, s_delta,
+            sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, sparse_num_blocks,
+            sparse_tile_done, sparse_ready_chunks, sparse_ready_chunk_tail, sparse_published_blocks,
+            sparse_task_cursor, post_norm[0], topk_idx, topk_weights, v_buf, slot_out, None, y_pdl, 64, 1e-12,
+        )
+    with pytest.raises(RuntimeError, match="slot_out must have dtype"):
+        mod.run_sparse_down_decode(
+            w_hbm, w_host, down_slot_map, s_base, s_delta,
+            sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, sparse_num_blocks,
+            post_norm, topk_idx, topk_weights, v_buf, slot_out.float(), None, y_std, 1, 1e-12,
+        )
 
     mod.run_sparse_down_decode_pdl(
         w_hbm, w_host, down_slot_map, s_base, s_delta,
@@ -908,3 +923,37 @@ def test_ergo_sparse_down_decode_pdl_compiles_and_handles_empty_chunks(tmp_path)
     )
     torch.cuda.synchronize()
     assert torch.equal(y_pdl, y_std)
+
+
+@_CUDA_MARK
+def test_pack_down_scales_4bit_enforces_clamp_bounds(tmp_path):
+    """Verify pack_down_scales_4bit accepts bounded +1 outlier clamping and rejects larger/widespread clamps."""
+    device = _require_sm103()
+    from hyperflare_recipes.components.ergo_split_down import (
+        pack_down_scales_4bit,
+        prepare as prepare_split_down,
+    )
+
+    prepare_split_down(_kernel_cache(tmp_path))
+    scales = torch.full((1, 8192, 128), 124, dtype=torch.uint8, device=device)
+    scales[0, 0, 0] = 109  # span = 15 -> lossless
+    pack_down_scales_4bit(scales, max_clamp_delta=0)
+
+    # 3 scales clamped by +1 exponent (matching Amazon-FMR/Ergo layer 61 expert 174).
+    scales_one = scales.clone()
+    scales_one[0, 0:3, 0] = 108  # span = 16 -> delta = 1
+    pack_down_scales_4bit(scales_one)
+    with pytest.raises(ValueError, match="exponent clamping exceeded bound"):
+        pack_down_scales_4bit(scales_one, max_clamp_delta=0)
+
+    # Exponent delta = 2 exceeds default max_clamp_delta=1.
+    scales_two = scales.clone()
+    scales_two[0, 0, 0] = 107  # span = 17 -> delta = 2
+    with pytest.raises(ValueError, match="exponent clamping exceeded bound"):
+        pack_down_scales_4bit(scales_two)
+
+    # Widespread +1 clamping exceeds default max_clamped_fraction=1e-5 (10 scales/expert).
+    scales_many = scales.clone()
+    scales_many[0, 0:32, 0] = 108
+    with pytest.raises(ValueError, match="exponent clamping exceeded bound"):
+        pack_down_scales_4bit(scales_many)

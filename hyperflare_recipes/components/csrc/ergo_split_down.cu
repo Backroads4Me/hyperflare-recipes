@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <torch/extension.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cstdint>
 
@@ -1443,9 +1444,10 @@ __global__ void pack_down_neuron_major_kernel(
 // (16,911,433,728 scales across 63 MoE layers), 3 scales (1.77e-10, all in layer 61 expert 174) clamp
 // by +1 exponent (2^-19 -> 2^-18 vs group max 2^-3; isolated affected-row rel_l2 <= 5.47e-5).
 __global__ void pack_down_scales_4bit_kernel(
-    const uint8_t* __restrict__ src,    // [E, 8192, 128] U8
-    uint8_t*       __restrict__ s_base, // [E, 128] U8
-    uint8_t*       __restrict__ s_delta // [E, 128, 4096] U8
+    const uint8_t* __restrict__ src,         // [E, 8192, 128] U8
+    uint8_t*       __restrict__ s_base,      // [E, 128] U8
+    uint8_t*       __restrict__ s_delta,     // [E, 128, 4096] U8
+    int32_t*       __restrict__ clamp_stats  // optional [2]: [max_clamp_delta, clamped_count]
 ) {
     // Grid: (128 groups, E experts), Block: 256 threads
     const int grp = blockIdx.x;
@@ -1474,41 +1476,224 @@ __global__ void pack_down_scales_4bit_kernel(
         int base = max(gmin, gmax - 15);
         sm_min[0] = base;
         s_base[static_cast<size_t>(e) * kGroups + grp] = static_cast<uint8_t>(base);
+        if (clamp_stats != nullptr && base > gmin) {
+            atomicMax(clamp_stats + 0, base - gmin);
+        }
     }
     __syncthreads();
     const int base = sm_min[0];
 
     // Pack 64 n_tiles * 32 lanes = 2048 pairs across 256 threads (8 per thread)
+    int local_clamped = 0;
     uint8_t* dst_grp = s_delta + (static_cast<size_t>(e) * kGroups + grp) * 4096ull;
     for (int idx = tid; idx < kNTiles * 32; idx += 256) {
         int nt = idx >> 5;
         int lane = idx & 31;
         int h0 = nt * 128 + lane;
-        int d0 = max(0, min(15, static_cast<int>(src_e[static_cast<size_t>(h0 +  0) * 128ull + grp]) - base));
-        int d1 = max(0, min(15, static_cast<int>(src_e[static_cast<size_t>(h0 + 32) * 128ull + grp]) - base));
-        int d2 = max(0, min(15, static_cast<int>(src_e[static_cast<size_t>(h0 + 64) * 128ull + grp]) - base));
-        int d3 = max(0, min(15, static_cast<int>(src_e[static_cast<size_t>(h0 + 96) * 128ull + grp]) - base));
+        int raw0 = static_cast<int>(src_e[static_cast<size_t>(h0 +  0) * 128ull + grp]) - base;
+        int raw1 = static_cast<int>(src_e[static_cast<size_t>(h0 + 32) * 128ull + grp]) - base;
+        int raw2 = static_cast<int>(src_e[static_cast<size_t>(h0 + 64) * 128ull + grp]) - base;
+        int raw3 = static_cast<int>(src_e[static_cast<size_t>(h0 + 96) * 128ull + grp]) - base;
+        if (clamp_stats != nullptr) {
+            local_clamped += (raw0 < 0) + (raw1 < 0) + (raw2 < 0) + (raw3 < 0);
+        }
+        int d0 = max(0, min(15, raw0));
+        int d1 = max(0, min(15, raw1));
+        int d2 = max(0, min(15, raw2));
+        int d3 = max(0, min(15, raw3));
         dst_grp[nt * 64 + lane * 2 + 0] = static_cast<uint8_t>(d0 | (d1 << 4));
         dst_grp[nt * 64 + lane * 2 + 1] = static_cast<uint8_t>(d2 | (d3 << 4));
+    }
+    if (clamp_stats != nullptr) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            local_clamped += __shfl_down_sync(0xffffffffu, local_clamped, off);
+        }
+        if ((tid & 31) == 0 && local_clamped > 0) {
+            atomicAdd(clamp_stats + 1, local_clamped);
+        }
     }
 }
 
 } // namespace ergo_split
 
+namespace {
+
+inline void check_cuda_contig(
+    const torch::Tensor& t,
+    const c10::Device& dev,
+    torch::ScalarType dtype,
+    const char* name
+) {
+    TORCH_CHECK(t.is_cuda() && t.device() == dev, name, " must be a CUDA tensor on device ", dev);
+    TORCH_CHECK(t.is_contiguous(), name, " must be contiguous");
+    TORCH_CHECK(t.scalar_type() == dtype, name, " must have dtype ", dtype, ", got ", t.scalar_type());
+}
+
+inline void check_split_down_common(
+    const torch::Tensor& w_hbm,
+    const torch::Tensor& w_host,
+    const torch::Tensor& down_slot_map,
+    const torch::Tensor& s_base,
+    const torch::Tensor& s_delta,
+    const torch::Tensor& sparse_num_blocks,
+    const torch::Tensor& post_norm_w,
+    const torch::Tensor& topk_idx,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& slot_out,
+    const c10::optional<torch::Tensor>& shared_out,
+    const torch::Tensor& y_out
+) {
+    TORCH_CHECK(y_out.is_cuda(), "y_out must be a CUDA tensor");
+    const auto dev = y_out.device();
+    check_cuda_contig(y_out, dev, torch::kBFloat16, "y_out");
+    TORCH_CHECK(y_out.dim() == 2 && y_out.size(0) > 0 && y_out.size(1) == ergo_split::kHidden,
+                "y_out must have shape [T, 8192] with T > 0, got ", y_out.sizes());
+    const int64_t num_tokens = y_out.size(0);
+
+    check_cuda_contig(down_slot_map, dev, torch::kInt32, "down_slot_map");
+    TORCH_CHECK(down_slot_map.dim() == 1 && down_slot_map.size(0) > 0,
+                "down_slot_map must have shape [E] with E > 0, got ", down_slot_map.sizes());
+    const int64_t num_experts = down_slot_map.size(0);
+
+    check_cuda_contig(w_hbm, dev, torch::kUInt8, "w_hbm");
+    if (w_hbm.numel() > 0) {
+        TORCH_CHECK(w_hbm.dim() == 3 && w_hbm.size(1) == ergo_split::kIntermediate
+                    && w_hbm.size(2) == ergo_split::kHidden / 2,
+                    "w_hbm must have shape [E_hbm, 4096, 4096], got ", w_hbm.sizes());
+    }
+    check_cuda_contig(w_host, dev, torch::kUInt8, "w_host");
+    if (w_host.numel() > 0) {
+        TORCH_CHECK(w_host.dim() == 3 && w_host.size(1) == ergo_split::kIntermediate
+                    && w_host.size(2) == ergo_split::kHidden / 2,
+                    "w_host must have shape [E_host, 4096, 4096], got ", w_host.sizes());
+    }
+    TORCH_CHECK(w_hbm.numel() > 0 || w_host.numel() > 0,
+                "at least one of w_hbm or w_host must be non-empty");
+
+    check_cuda_contig(s_base, dev, torch::kUInt8, "s_base");
+    TORCH_CHECK(s_base.dim() == 2 && s_base.size(0) == num_experts && s_base.size(1) == ergo_split::kGroups,
+                "s_base must have shape [E, 128], got ", s_base.sizes());
+
+    check_cuda_contig(s_delta, dev, torch::kUInt8, "s_delta");
+    TORCH_CHECK(s_delta.dim() == 3 && s_delta.size(0) == num_experts
+                && s_delta.size(1) == ergo_split::kGroups && s_delta.size(2) == ergo_split::kHidden / 2,
+                "s_delta must have shape [E, 128, 4096], got ", s_delta.sizes());
+
+    check_cuda_contig(sparse_num_blocks, dev, torch::kInt32, "sparse_num_blocks");
+    TORCH_CHECK(sparse_num_blocks.numel() >= 1, "sparse_num_blocks must have at least 1 element");
+
+    check_cuda_contig(post_norm_w, dev, torch::kBFloat16, "post_norm_w");
+    TORCH_CHECK(post_norm_w.dim() == 2 && post_norm_w.size(0) == num_experts
+                && post_norm_w.size(1) == ergo_split::kHidden,
+                "post_norm_w must have shape [E, 8192], got ", post_norm_w.sizes());
+
+    check_cuda_contig(topk_weights, dev, torch::kFloat32, "topk_weights");
+    TORCH_CHECK(topk_weights.dim() == 2 && topk_weights.size(0) == num_tokens && topk_weights.size(1) > 0,
+                "topk_weights must have shape [T, K] with K > 0, got ", topk_weights.sizes());
+    const int64_t num_topk = topk_weights.size(1);
+
+    check_cuda_contig(topk_idx, dev, torch::kInt64, "topk_idx");
+    TORCH_CHECK(topk_idx.dim() == 2 && topk_idx.size(0) == num_tokens && topk_idx.size(1) == num_topk,
+                "topk_idx must have shape [T, K], got ", topk_idx.sizes());
+
+    check_cuda_contig(slot_out, dev, torch::kBFloat16, "slot_out");
+    TORCH_CHECK(slot_out.dim() == 3 && slot_out.size(0) == num_tokens
+                && slot_out.size(1) == num_topk && slot_out.size(2) == ergo_split::kHidden,
+                "slot_out must have shape [T, K, 8192], got ", slot_out.sizes());
+
+    if (shared_out.has_value()) {
+        check_cuda_contig(*shared_out, dev, torch::kBFloat16, "shared_out");
+        TORCH_CHECK(shared_out->dim() == 2 && shared_out->size(0) == num_tokens
+                    && shared_out->size(1) == ergo_split::kHidden,
+                    "shared_out must have shape [T, 8192], got ", shared_out->sizes());
+    }
+}
+
+inline void check_decode_sparse_buffers(
+    const c10::Device& dev,
+    const torch::Tensor& sparse_act_idx,
+    const torch::Tensor& sparse_act_cnt,
+    const torch::Tensor& sparse_act_val,
+    const torch::Tensor& sparse_meta,
+    const torch::Tensor& v_buf
+) {
+    check_cuda_contig(sparse_act_cnt, dev, torch::kInt32, "sparse_act_cnt");
+    TORCH_CHECK(sparse_act_cnt.dim() == 1 && sparse_act_cnt.size(0) > 0,
+                "sparse_act_cnt must have shape [max_blocks] with max_blocks > 0, got ", sparse_act_cnt.sizes());
+    const int64_t max_blocks = sparse_act_cnt.size(0);
+
+    check_cuda_contig(sparse_act_idx, dev, torch::kInt16, "sparse_act_idx");
+    TORCH_CHECK(sparse_act_idx.dim() == 2 && sparse_act_idx.size(0) == max_blocks
+                && sparse_act_idx.size(1) == ergo_split::kIntermediate,
+                "sparse_act_idx must have shape [max_blocks, 4096], got ", sparse_act_idx.sizes());
+
+    check_cuda_contig(sparse_act_val, dev, torch::kBFloat16, "sparse_act_val");
+    TORCH_CHECK(sparse_act_val.dim() == 3 && sparse_act_val.size(0) == max_blocks
+                && sparse_act_val.size(1) == ergo_split::kIntermediate
+                && sparse_act_val.size(2) == ergo_split::kDecodeBlockM,
+                "sparse_act_val must have shape [max_blocks, 4096, 16], got ", sparse_act_val.sizes());
+
+    check_cuda_contig(sparse_meta, dev, torch::kInt32, "sparse_meta");
+    TORCH_CHECK(sparse_meta.dim() == 2 && sparse_meta.size(0) == max_blocks
+                && sparse_meta.size(1) == ergo_split::kMetaStride,
+                "sparse_meta must have shape [max_blocks, 258], got ", sparse_meta.sizes());
+
+    check_cuda_contig(v_buf, dev, torch::kFloat32, "v_buf");
+    TORCH_CHECK(v_buf.dim() == 3 && v_buf.size(0) == max_blocks
+                && v_buf.size(1) == ergo_split::kDecodeBlockM
+                && v_buf.size(2) == ergo_split::kHidden,
+                "v_buf must have shape [max_blocks, 16, 8192], got ", v_buf.sizes());
+}
+
+} // namespace
+
 void pack_down_neuron_major(torch::Tensor src, torch::Tensor dst) {
-    TORCH_CHECK(src.is_cuda() && dst.is_cuda(), "pack_down_neuron_major requires CUDA tensors");
+    TORCH_CHECK(src.is_cuda(), "pack_down_neuron_major requires CUDA tensors");
+    const auto dev = src.device();
+    check_cuda_contig(src, dev, torch::kUInt8, "src");
+    check_cuda_contig(dst, dev, torch::kUInt8, "dst");
+    TORCH_CHECK(src.dim() == 3 && src.size(0) > 0 && src.size(1) == ergo_split::kHidden
+                && src.size(2) == ergo_split::kIntermediate / 2,
+                "pack_down_neuron_major src must have shape [E, 8192, 2048], got ", src.sizes());
+    TORCH_CHECK(dst.dim() == 3 && dst.size(0) == src.size(0) && dst.size(1) == ergo_split::kIntermediate
+                && dst.size(2) == ergo_split::kHidden / 2,
+                "pack_down_neuron_major dst must have shape [E, 4096, 4096], got ", dst.sizes());
     int num_experts = static_cast<int>(src.size(0));
     auto stream = at::cuda::getCurrentCUDAStream(src.device().index()).stream();
     ergo_split::pack_down_neuron_major_kernel<<<dim3(64, 1024, num_experts), 128, 0, stream>>>(
         src.data_ptr<uint8_t>(), dst.data_ptr<uint8_t>(), num_experts);
 }
 
-void pack_down_scales_4bit(torch::Tensor src, torch::Tensor s_base, torch::Tensor s_delta) {
-    TORCH_CHECK(src.is_cuda() && s_base.is_cuda() && s_delta.is_cuda(), "pack_down_scales_4bit requires CUDA tensors");
+void pack_down_scales_4bit(
+    torch::Tensor src,
+    torch::Tensor s_base,
+    torch::Tensor s_delta,
+    c10::optional<torch::Tensor> clamp_stats = c10::nullopt
+) {
+    TORCH_CHECK(src.is_cuda(), "pack_down_scales_4bit requires CUDA tensors");
+    const auto dev = src.device();
+    check_cuda_contig(src, dev, torch::kUInt8, "src");
+    check_cuda_contig(s_base, dev, torch::kUInt8, "s_base");
+    check_cuda_contig(s_delta, dev, torch::kUInt8, "s_delta");
+    TORCH_CHECK(src.dim() == 3 && src.size(0) > 0 && src.size(1) == ergo_split::kHidden
+                && src.size(2) == ergo_split::kGroups,
+                "pack_down_scales_4bit src must have shape [E, 8192, 128], got ", src.sizes());
+    TORCH_CHECK(s_base.dim() == 2 && s_base.size(0) == src.size(0) && s_base.size(1) == ergo_split::kGroups,
+                "pack_down_scales_4bit s_base must have shape [E, 128], got ", s_base.sizes());
+    TORCH_CHECK(s_delta.dim() == 3 && s_delta.size(0) == src.size(0)
+                && s_delta.size(1) == ergo_split::kGroups && s_delta.size(2) == ergo_split::kHidden / 2,
+                "pack_down_scales_4bit s_delta must have shape [E, 128, 4096], got ", s_delta.sizes());
+    int32_t* stats_ptr = nullptr;
+    if (clamp_stats.has_value()) {
+        check_cuda_contig(*clamp_stats, dev, torch::kInt32, "clamp_stats");
+        TORCH_CHECK(clamp_stats->numel() >= 2, "clamp_stats must have at least 2 int32 elements");
+        stats_ptr = clamp_stats->data_ptr<int32_t>();
+    }
     int num_experts = static_cast<int>(src.size(0));
     auto stream = at::cuda::getCurrentCUDAStream(src.device().index()).stream();
     ergo_split::pack_down_scales_4bit_kernel<<<dim3(128, num_experts), 256, 0, stream>>>(
-        src.data_ptr<uint8_t>(), s_base.data_ptr<uint8_t>(), s_delta.data_ptr<uint8_t>());
+        src.data_ptr<uint8_t>(), s_base.data_ptr<uint8_t>(), s_delta.data_ptr<uint8_t>(), stats_ptr);
 }
 
 void run_sparse_down_decode(
@@ -1532,6 +1717,11 @@ void run_sparse_down_decode(
     int64_t split_k,
     double eps
 ) {
+    check_split_down_common(
+        w_hbm, w_host, down_slot_map, s_base, s_delta, sparse_num_blocks,
+        post_norm_w, topk_idx, topk_weights, slot_out, shared_out, y_out);
+    check_decode_sparse_buffers(
+        y_out.device(), sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, v_buf);
     auto stream = at::cuda::getCurrentCUDAStream(y_out.device().index()).stream();
     const int max_blocks = static_cast<int>(sparse_act_cnt.size(0));
     const int num_tokens = static_cast<int>(y_out.size(0));
@@ -1627,8 +1817,26 @@ void run_sparse_down_decode_pdl(
     int64_t persistent_ctas,
     double eps
 ) {
-    auto stream = at::cuda::getCurrentCUDAStream(y_out.device().index()).stream();
+    check_split_down_common(
+        w_hbm, w_host, down_slot_map, s_base, s_delta, sparse_num_blocks,
+        post_norm_w, topk_idx, topk_weights, slot_out, shared_out, y_out);
+    const auto dev = y_out.device();
+    check_decode_sparse_buffers(
+        dev, sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, v_buf);
     const int max_blocks = static_cast<int>(sparse_act_cnt.size(0));
+    check_cuda_contig(sparse_tile_done, dev, torch::kInt32, "sparse_tile_done");
+    TORCH_CHECK(sparse_tile_done.dim() == 1 && sparse_tile_done.size(0) == max_blocks,
+                "sparse_tile_done must have shape [max_blocks], got ", sparse_tile_done.sizes());
+    check_cuda_contig(sparse_ready_chunks, dev, torch::kInt32, "sparse_ready_chunks");
+    TORCH_CHECK(sparse_ready_chunks.dim() == 1 && sparse_ready_chunks.numel() >= static_cast<int64_t>(max_blocks) * 64,
+                "sparse_ready_chunks must have at least max_blocks * 64 elements, got ", sparse_ready_chunks.sizes());
+    check_cuda_contig(sparse_ready_chunk_tail, dev, torch::kInt32, "sparse_ready_chunk_tail");
+    TORCH_CHECK(sparse_ready_chunk_tail.numel() >= 1, "sparse_ready_chunk_tail must have at least 1 element");
+    check_cuda_contig(sparse_published_blocks, dev, torch::kInt32, "sparse_published_blocks");
+    TORCH_CHECK(sparse_published_blocks.numel() >= 1, "sparse_published_blocks must have at least 1 element");
+    check_cuda_contig(sparse_task_cursor, dev, torch::kInt32, "sparse_task_cursor");
+    TORCH_CHECK(sparse_task_cursor.numel() >= 1, "sparse_task_cursor must have at least 1 element");
+    auto stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
     const int num_tokens = static_cast<int>(y_out.size(0));
     const int max_m = std::min(num_tokens, 16);
     const int num_topk = static_cast<int>(topk_weights.size(1));
@@ -1648,7 +1856,7 @@ void run_sparse_down_decode_pdl(
     cfg.numAttrs = 1;
 
     auto launch_pdl = [&](auto kernel_fn) {
-        cudaLaunchKernelEx(
+        C10_CUDA_CHECK(cudaLaunchKernelEx(
             &cfg, kernel_fn,
             w_hbm_ptr, w_host_ptr, down_slot_map.data_ptr<int32_t>(),
             s_base.data_ptr<uint8_t>(), s_delta.data_ptr<uint8_t>(),
@@ -1662,7 +1870,7 @@ void run_sparse_down_decode_pdl(
             sparse_published_blocks.data_ptr<int32_t>(),
             sparse_task_cursor.data_ptr<int32_t>(),
             v_buf.data_ptr<float>()
-        );
+        ));
     };
 
     if (max_m <= 1) {
@@ -1725,11 +1933,30 @@ void run_prefill_down(
     double eps,
     c10::optional<torch::Tensor> v_buf = c10::nullopt
 ) {
-    auto stream = at::cuda::getCurrentCUDAStream(y_out.device().index()).stream();
+    check_split_down_common(
+        w_hbm, w_host, down_slot_map, s_base, s_delta, sparse_num_blocks,
+        post_norm_w, topk_idx, topk_weights, slot_out, shared_out, y_out);
+    const auto dev = y_out.device();
+    check_cuda_contig(sparse_meta, dev, torch::kInt32, "sparse_meta");
+    TORCH_CHECK(sparse_meta.dim() == 2 && sparse_meta.size(0) > 0
+                && sparse_meta.size(1) == ergo_split::kMetaStride,
+                "sparse_meta must have shape [max_blocks, 258], got ", sparse_meta.sizes());
+    TORCH_CHECK(block_m > 0, "block_m must be positive, got ", block_m);
     const int max_blocks = static_cast<int>(sparse_meta.size(0));
     const int num_tokens = static_cast<int>(y_out.size(0));
     const int num_topk = static_cast<int>(topk_weights.size(1));
     const int bm = static_cast<int>(block_m);
+    check_cuda_contig(dense_act_val, dev, torch::kBFloat16, "dense_act_val");
+    TORCH_CHECK(dense_act_val.dim() == 2 && dense_act_val.size(1) == ergo_split::kIntermediate
+                && dense_act_val.size(0) >= static_cast<int64_t>(max_blocks) * bm,
+                "dense_act_val must have shape [>= max_blocks * block_m, 4096], got ", dense_act_val.sizes());
+    check_cuda_contig(sum_sq_buf, dev, torch::kFloat32, "sum_sq_buf");
+    TORCH_CHECK(sum_sq_buf.dim() == 2 && sum_sq_buf.size(0) == num_tokens && sum_sq_buf.size(1) == num_topk,
+                "sum_sq_buf must have shape [T, K], got ", sum_sq_buf.sizes());
+    if (v_buf.has_value()) {
+        check_cuda_contig(*v_buf, dev, torch::kFloat32, "v_buf");
+    }
+    auto stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
 
     sum_sq_buf.zero_();
     const uint8_t* w_hbm_ptr = w_hbm.numel() > 0 ? w_hbm.data_ptr<uint8_t>() : nullptr;
@@ -1755,11 +1982,11 @@ void run_prefill_down(
             2 * 128 * 256 + 8 * 64 * 16 * sizeof(nv_bfloat16) + 8 * 512 * 16 * sizeof(nv_bfloat16);
         static bool persist_attr_set = false;
         if (!persist_attr_set) {
-            cudaFuncSetAttribute(
+            C10_CUDA_CHECK(cudaFuncSetAttribute(
                 ergo_split::ergo_prefill_down_tc_persistent_kernel,
                 cudaFuncAttributeMaxDynamicSharedMemorySize,
                 static_cast<int>(kPersistSmemBytes)
-            );
+            ));
             persist_attr_set = true;
         }
         static int cached_num_sms = 0;
@@ -1802,7 +2029,8 @@ void run_prefill_down(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("pack_down_neuron_major", &pack_down_neuron_major, "Pack MXFP4 down_proj into neuron-major tile layout");
-    m.def("pack_down_scales_4bit", &pack_down_scales_4bit, "Pack UE8M0 down_proj scales into branchless 4-bit delta layout");
+    m.def("pack_down_scales_4bit", &pack_down_scales_4bit, "Pack UE8M0 down_proj scales into branchless 4-bit delta layout",
+          py::arg("src"), py::arg("s_base"), py::arg("s_delta"), py::arg("clamp_stats") = c10::nullopt);
     m.def("run_sparse_down_decode", &run_sparse_down_decode, "Sparse 1D-TMA down_proj + post-expert RMSNorm + combine (T <= 32)");
     m.def("run_sparse_down_decode_pdl", &run_sparse_down_decode_pdl, "Pipelined PDL persistent sparse 1D-TMA down_proj + post-expert RMSNorm + combine (T <= 32)");
     m.def("run_prefill_down", &run_prefill_down, "Zero-skipped Tensor Core down_proj + post-expert RMSNorm + combine (T > 32)",

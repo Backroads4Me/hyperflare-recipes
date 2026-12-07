@@ -56,12 +56,18 @@ class MegaMoeGeometry:
         if (type(self.with_post_norm) is not bool or type(self.tiled_weights) is not bool
                 or type(self.l1_only_sparse) is not bool):
             raise ValueError("MegaMoE with_post_norm, tiled_weights, and l1_only_sparse must be booleans")
-        if self.l1_only_sparse and (self.gated or self.shared_experts != 0 or self.with_post_norm):
-            raise ValueError("MegaMoE l1_only_sparse requires non-gated relu2, shared_experts=0, and with_post_norm=False")
+        if self.l1_only_sparse and (
+            self.gated or self.shared_experts != 0 or self.with_post_norm
+            or self.hidden != 8192 or self.intermediate != 4096
+        ):
+            raise ValueError(
+                "MegaMoE l1_only_sparse requires non-gated relu2, shared_experts=0, with_post_norm=False, "
+                "hidden=8192, and intermediate=4096"
+            )
 
 
 def _tiered_block_m(num_experts: int, num_tokens: int, num_topk: int) -> int:
-    """Exact match to deep_gemm::tiered::tiered_block_config_for_mega_moe (TP1)."""
+    """CPU reference matching deep_gemm::tiered::tiered_block_config_for_mega_moe (TP1)."""
     expected = float(num_tokens) * num_topk / num_experts
     covered = expected + math.sqrt(expected)
     block_m = 16 if expected <= 10.0 else 32
@@ -76,13 +82,19 @@ def _tiered_block_m(num_experts: int, num_tokens: int, num_topk: int) -> int:
     return block_m
 
 
-def _max_prefill_sparse_bounds(experts: int, capacity: int, top_k: int) -> tuple[int, int]:
+def _max_prefill_sparse_bounds(
+    experts: int, capacity: int, top_k: int, *, library=None
+) -> tuple[int, int]:
     """Return exact (max_blocks, max_rows) across every prefill row count in [33, capacity]."""
     max_decode_blocks = 256
     max_blocks = max_decode_blocks
     max_rows = max_decode_blocks * 16
     for t in range(33, capacity + 1):
-        bm = _tiered_block_m(experts, t, top_k)
+        bm = (
+            int(library.get_block_m_for_mega_moe(1, experts, capacity, t, top_k, "fp8xfp4"))
+            if library is not None
+            else _tiered_block_m(experts, t, top_k)
+        )
         blocks = experts + triton.cdiv(t * top_k, bm)
         if blocks > max_blocks:
             max_blocks = blocks
@@ -156,7 +168,7 @@ class MegaMoeWorkspace:
                 prepare_split_down(kernel_cache)
                 max_decode_blocks = 256
                 max_prefill_blocks, max_prefill_rows = _max_prefill_sparse_bounds(
-                    g.experts, g.capacity, g.top_k
+                    g.experts, g.capacity, g.top_k, library=self.library
                 )
                 buf_base = self.buffer.data_ptr()
                 l2_acts, l2_acts_sf = self.views[10], self.views[11]
@@ -707,7 +719,10 @@ class PreparedMegaMoe:
                 record_numeric_tensor(tensor)
         block_m = workspace.library.get_block_m_for_mega_moe(
             1, g.experts, g.capacity, rows, g.top_k, "fp8xfp4") if shared is not None else 1
-        prefill_bm = _tiered_block_m(g.experts, rows, g.top_k) if g.l1_only_sparse else 16
+        prefill_bm = (
+            int(workspace.library.get_block_m_for_mega_moe(1, g.experts, g.capacity, rows, g.top_k, "fp8xfp4"))
+            if g.l1_only_sparse else 16
+        )
         q = MegaMoeQuery(rows, g.experts, g.capacity, g.top_k, g.hidden, g.intermediate,
             g.shared_experts, tuple(workspace.views[1].stride()),
             tuple(workspace.views[5].stride()) if shared is not None else (0, 0), block_m, clamp,

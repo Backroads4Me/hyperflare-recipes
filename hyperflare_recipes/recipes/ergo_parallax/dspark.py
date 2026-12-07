@@ -134,6 +134,7 @@ class PreparedErgoContext:
                     slots_ex,
                     session=session,
                     name=f"{name}.{idx}.write",
+                    caller_owned_placeholders=True,
                 ).functional()
                 for idx in range(self.config.layers)
             )

@@ -92,8 +92,10 @@ class MegaMoeLayerLayout:
                 or (shared_prefix is not None) != bool(g.shared_experts)
                 or loader.device != self.workspace.buffer.device):
             raise ValueError("MegaMoE placement must cover canonical experts with unique rows per tier and matching workspace")
+        if not g.gated:
+            raise ValueError("MegaMoeLayerLayout.load only supports gated SwiGLU MegaMoE geometries")
         routed = allocate_mxfp4_weights(
-            len(self.hbm_experts), g.hidden, g.intermediate, device=loader.device, gated=g.gated
+            len(self.hbm_experts), g.hidden, g.intermediate, device=loader.device, gated=True
         )
         tier = (MegaMoeHostTier(g, rows=len(self.host_experts), storage=self.storage,
                                name=name, host_lane_clusters=self.host_lane_clusters)
