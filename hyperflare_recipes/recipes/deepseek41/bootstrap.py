@@ -1442,6 +1442,7 @@ def _resolve_resident_canonical_offload_params(
     lcm_atom_dir: Path | None,
     tmx_source: object | None,
     device_capability: tuple[int, int] | Callable[[], tuple[int, int]] | None,
+    is_exl3: bool = False,
 ) -> TieredMoeOffloadParameters:
     """Enable canonical LCM MXFP4 atom sharing under ignition's ``lcm_atom_dir`` for pure-resident multi-TP exports.
 
@@ -1453,6 +1454,7 @@ def _resolve_resident_canonical_offload_params(
     if (
         offload_params.enabled
         or offload_params.extents_dir is not None
+        or is_exl3
         or tmx_source is not None
         or lcm_shards is None
         or int(lcm_shards) <= 1
@@ -1485,8 +1487,9 @@ def _preparation_identity_payload(
         "headers": list(headers),
         "world_size": world_size,
         "contract": "deepseek41.graph-inputs.v1",
-        "expert_scale_compression": expert_scale_compression,
     }
+    if expert_scale_compression is not None:
+        payload["expert_scale_compression"] = expert_scale_compression
     if trellismx_manifest_sha256 is not None:
         payload["trellismx_manifest_sha256"] = trellismx_manifest_sha256
     if dfly_identity is not None:
@@ -1714,13 +1717,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             default_predictor_model=model_tag,
             default_multi_gpu_predictor="none",
         )
+    base_offload_params = offload_params
     export_opts = core_snapshot._OPTIONS.get()
     offload_params = _resolve_resident_canonical_offload_params(
         offload_params,
         lcm_shards=lcm_shards,
-        lcm_atom_dir=None if export_opts is None else export_opts.lcm_atom_dir,
+        lcm_atom_dir=None if export_opts is None else getattr(export_opts, "lcm_atom_dir", None),
         tmx_source=tmx_source,
         device_capability=lambda: torch.cuda.get_device_capability(device),
+        is_exl3=is_exl3,
     )
     tiered = TieredMoeAttachment.configure(
         offload_params,
@@ -1744,6 +1749,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         world_size=shard.world_size,
         lcm_shards=lcm_shards,
     )
+    if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
+        progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
     dfly_identity = None
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,

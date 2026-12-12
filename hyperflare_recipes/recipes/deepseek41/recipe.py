@@ -391,7 +391,7 @@ class DeepSeek41Parameters(RecipeParameters):
             if self.tiered_moe_offload.enabled:
                 raise UsageError("--enable-offload is not supported for pre-encoded MXFP4 CSF checkpoints")
             lcm_shards = getattr(context, "lcm_shards", None)
-            if self.tiered_moe_offload._has_user_extents_dir and (lcm_shards is None or int(lcm_shards) <= 1):
+            if self.tiered_moe_offload.extents_dir is not None and (lcm_shards is None or int(lcm_shards) <= 1):
                 raise UsageError("--offload-extents-dir is not supported for pre-encoded MXFP4 CSF checkpoints")
 
     def _supports_shared_extents_gpus(self, context: ParameterContext) -> bool:
@@ -413,6 +413,7 @@ class DeepSeek41Parameters(RecipeParameters):
             and lcm_shards is not None
             and int(lcm_shards) > 1
             and self.expert_scale_compression.encoding == "csf"
+            and not _is_exl3_checkpoint(getattr(context, "checkpoint", None))
             and _trellismx_sidecar_bytes(getattr(context, "checkpoint", None)) is None
         )
 
