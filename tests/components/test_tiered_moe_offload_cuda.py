@@ -6262,3 +6262,197 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         finally:
             worker_p.stop()
             control_p.close()
+
+    # Case 5: Inclusive partial variable-rate pool where s_vcap + s_rcap >= E while s_rcap < E
+    # (so E - s_rcap experts remain disk-only). Predictor NVMe->RAM lookahead (do_nvme_to_ram)
+    # must NOT early-exit via `no_nvme` and must submit DISK_TO_HOST for a disk-only target.
+    L5, E5, s_active5 = 4, 64, 4
+    expert_rates5 = [(layer_i + e) % 2 for layer_i in range(L5) for e in range(E5)]
+    gen5 = torch.Generator().manual_seed(4251)
+    disk_extents5 = [
+        torch.randint(1, 255, (rate_list[expert_rates5[idx]],), dtype=torch.uint8, generator=gen5)
+        for idx in range(L5 * E5)
+    ]
+    dev_pool5 = s_active5 * max_slab + 672 * 1024  # 168 KiB/layer -> 28 VRAM experts/layer
+    host_pool5 = 912 * 1024  # inclusive (>= 672 KiB) & partial (< 1536 KiB) -> 38 RAM experts/layer
+    # vcap + rcap = 66 >= 64 (would hit buggy `s_vcap + s_rcap >= E`), while
+    # (vcap - excl_clean_ring(28)) + rcap = 25 + 38 = 63 < 64 (passes dual-horizon scorer).
+    (
+        control5, device_pool5, status_out5, layer_weights5, priority_order5,
+        vram_slot_byte_off5, ram_slot_byte_off5, state5, canon_meta5, _active5,
+    ) = _alloc_varrate_harness(
+        device=device, L=L5, E=E5, num_rates=num_rates,
+        device_pool_bytes=dev_pool5, s_active=s_active5, ring_capacity=256, completion_slots=1024,
+    )
+    expert_rate_all5 = torch.tensor(expert_rates5, dtype=torch.int32, device=device)
+    worker5 = _VarRateHostTransferWorker(
+        control=control5, device_pool=device_pool5, device_completions=state5[1],
+        disk_extents=disk_extents5, host_pool_bytes=host_pool5,
+    )
+    worker5.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                state5[0], state5[1], state5[2],
+                layer_weights5, priority_order5,
+                expert_rate_all5, rate_bytes_t,
+                vram_slot_byte_off5, ram_slot_byte_off5,
+                *state5[3:], status_out5,
+                L5, E5, num_rates, L5 * E5, L5 * E5, s_active5, s_active5,
+                *canon_meta5,
+            )
+        compute_stream.synchronize()
+        worker5.wait_idle()
+        assert status_out5.item() == 0
+
+        vcap5_l1 = int(state5[2][16 + 4 * 1 + 1].item())
+        rcap5_l1 = int(state5[2][16 + 4 * 1 + 3].item())
+        assert vcap5_l1 + rcap5_l1 >= E5 and rcap5_l1 < E5, (
+            f"expected inclusive partial overlap (vcap+rcap>=E, rcap<E), got vcap={vcap5_l1}, rcap={rcap5_l1}"
+        )
+        vram5 = state5[3].cpu().tolist()
+        ram5 = state5[4].cpu().tolist()
+        disk_only5 = [e for e in range(E5) if vram5[E5 + e] < 0 and ram5[E5 + e] < 0]
+        assert disk_only5
+        target5 = disk_only5[0]
+        target5_idx = E5 + target5
+
+        h_in5 = torch.ones((1, H_pref), dtype=torch.bfloat16, device=device)
+        nv5 = torch.tensor([1], dtype=torch.int32, device=device)
+        logits5 = torch.zeros((2 * 8 * E5,), dtype=torch.float32, device=device)
+        w_router5 = torch.full((E5, H_pref), -2.0, dtype=torch.bfloat16, device=device)
+        w_router5[target5, :] = 10.0
+
+        cmds_before5 = len(worker5.commands_seen)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_direct_prefetch(
+                *state5,
+                h_in5, nv5, logits5,
+                w_router5, None, -1, 0,
+                w_router5, None, 1, 2,
+                2, 0, 48,
+                canon_meta5[0], canon_meta5[1], canon_meta5[2], canon_meta5[3],
+                canon_meta5[4], canon_meta5[5],
+                0, 0, 0, None,
+                vram_slot_byte_off5, ram_slot_byte_off5, expert_rate_all5, rate_bytes_t, num_rates,
+            )
+        compute_stream.synchronize()
+        worker5.wait_idle()
+        nvme_cmds5 = worker5.commands_seen[cmds_before5:]
+        assert any(cmd[0] == OPCODE_DISK_TO_HOST and cmd[1] == target5_idx for cmd in nvme_cmds5), (
+            f"inclusive partial varrate (vcap+rcap>=E, rcap<E) must still issue DISK_TO_HOST, saw {nvme_cmds5}"
+        )
+    finally:
+        worker5.stop()
+        control5.close()
+
+    # Case 6: Unconsumed k_dma=1 predictor bypass pins saturating bypass_cap must be reclaimed
+    # cleanly by Pass B (`vram_pin_step == step_clock && vram_last_use != step_clock`) rather
+    # than falling through to persistent VRAM-only eviction to NVMe.
+    L6, E6, s_active6 = 4, 64, 4
+    expert_rates6 = [(layer_i + e) % 2 for layer_i in range(L6) for e in range(E6)]
+    gen6 = torch.Generator().manual_seed(4252)
+    disk_extents6 = [
+        torch.randint(1, 255, (rate_list[expert_rates6[idx]],), dtype=torch.uint8, generator=gen6)
+        for idx in range(L6 * E6)
+    ]
+    dev_pool6 = s_active6 * max_slab + 960 * 1024
+    host_pool6 = 576 * 1024  # tight disjoint full-fit: 40 VRAM-only + 24 RAM-only per layer, 0 NVMe
+    (
+        control6, device_pool6, status_out6, layer_weights6, priority_order6,
+        vram_slot_byte_off6, ram_slot_byte_off6, state6, canon_meta6, active6,
+    ) = _alloc_varrate_harness(
+        device=device, L=L6, E=E6, num_rates=num_rates,
+        device_pool_bytes=dev_pool6, s_active=s_active6, ring_capacity=256, completion_slots=1024,
+    )
+    expert_rate_all6 = torch.tensor(expert_rates6, dtype=torch.int32, device=device)
+    layer_w13_base6 = torch.zeros((2 * E6,), dtype=torch.int64, device=device)
+    layer_w2_base6 = torch.zeros((E6,), dtype=torch.int64, device=device)
+    worker6 = _VarRateHostTransferWorker(
+        control=control6, device_pool=device_pool6, device_completions=state6[1],
+        disk_extents=disk_extents6, host_pool_bytes=host_pool6,
+    )
+    worker6.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                state6[0], state6[1], state6[2],
+                layer_weights6, priority_order6,
+                expert_rate_all6, rate_bytes_t,
+                vram_slot_byte_off6, ram_slot_byte_off6,
+                *state6[3:], status_out6,
+                L6, E6, num_rates, L6 * E6, L6 * E6, s_active6, s_active6,
+                *canon_meta6,
+            )
+        compute_stream.synchronize()
+        worker6.wait_idle()
+        assert status_out6.item() == 0
+
+        vram6_init = state6[3].cpu().tolist()
+        ram6_init = state6[4].cpu().tolist()
+        vram_only6 = [e for e in range(E6) if vram6_init[E6 + e] >= 0 and ram6_init[E6 + e] < 0]
+        ram_only6 = [e for e in range(E6) if vram6_init[E6 + e] < 0 and ram6_init[E6 + e] >= 0]
+        assert len(vram_only6) > 0 and len(ram_only6) >= 6
+
+        bypass_base6 = int(state6[2][5].item())
+        bypass_cap6 = int(state6[2][6].item())
+        assert bypass_cap6 >= 4
+        next_step6 = int(state6[2][7].item()) + 1
+        # Saturate every bypass slot with completed unconsumed predictor pins for next_step6
+        # (`vram_pin_step == next_step6`, `vram_last_use == 0`), owned by other cold experts.
+        for b in range(bypass_cap6):
+            s = bypass_base6 + b
+            decoy_e = ram_only6[2 + (b % (len(ram_only6) - 2))]
+            state6[13][s] = E6 + decoy_e  # vram_owner
+            state6[14][s] = 0             # vram_last_use (unconsumed predictor prefetch)
+            state6[15][s] = next_step6    # vram_pin_step == upcoming step_clock
+            state6[16][s] = -1            # vram_slot_comp (completed)
+
+        miss_e0, miss_e1 = ram_only6[0], ram_only6[1]
+        state6[12][E6 + miss_e0] = 4  # admit_score >= ADMIT_THRESHOLD
+        state6[12][E6 + miss_e1] = 4
+        cmds_before6 = len(worker6.commands_seen)
+        r_ids6 = torch.tensor([[miss_e0, miss_e1]], dtype=torch.int32, device=device)
+        r_wts6 = torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=device)
+        out_ids6 = torch.full_like(r_ids6, -1)
+        out_wts6 = torch.zeros_like(r_wts6)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                *state6,
+                r_ids6, r_wts6, None, out_ids6, out_wts6, *active6[:5],
+                1, E6, s_active6, -1, -1,
+                canon_meta6[0], canon_meta6[1], canon_meta6[2], canon_meta6[3],
+                canon_meta6[4], canon_meta6[5], active6[5],
+                0, 0, 0, None,
+                vram_slot_byte_off6, ram_slot_byte_off6, expert_rate_all6, rate_bytes_t, num_rates, 1,
+            )
+            mod.tiered_moe_wait_and_bind_p8(
+                state6[0], state6[1], state6[2],
+                state6[3], state6[4], state6[5], state6[6], state6[9], state6[10],
+                state6[13], state6[16], state6[18], state6[20],
+                active6[0], active6[1], active6[2], active6[3], active6[4],
+                vram_slot_byte_off6, expert_rate_all6, rate_bytes_t,
+                layer_w13_base6, layer_w2_base6,
+                1, E6,
+                canon_meta6[0], canon_meta6[1], canon_meta6[2], canon_meta6[3],
+                canon_meta6[4], canon_meta6[5], active6[5],
+            )
+        compute_stream.synchronize()
+        worker6.wait_idle()
+
+        cmds6 = worker6.commands_seen[cmds_before6:]
+        assert all(cmd[0] == OPCODE_HOST_TO_DEV for cmd in cmds6), (
+            f"Pass B bypass reclaim must stream via HOST_TO_DEV only, saw {cmds6}"
+        )
+        vram6_after = state6[3].cpu().tolist()
+        for e in vram_only6:
+            assert vram6_after[E6 + e] >= 0, (
+                f"saturated unconsumed predictor bypass pins evicted VRAM-only expert {e} to NVMe!"
+            )
+        for miss_e in (miss_e0, miss_e1):
+            off6 = int(layer_w13_base6[2 * miss_e].item()) * 4
+            nb6 = rate_list[expert_rates6[E6 + miss_e]]
+            assert torch.equal(device_pool6[off6 : off6 + nb6].cpu(), disk_extents6[E6 + miss_e])
+    finally:
+        worker6.stop()
+        control6.close()

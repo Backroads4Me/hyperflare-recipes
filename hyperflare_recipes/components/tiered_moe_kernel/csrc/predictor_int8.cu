@@ -2730,11 +2730,11 @@ __global__ void issue_prefetch_kernel(
     // 4-layer-ahead precision and wastes PCIe bandwidth if allowed to prefetch far.
     const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E) && (use_calibrated != 0);
     const bool do_nvme_to_ram = (is_nvme_warm != 0) && !ram_far_dma;
-    const bool varrate_disjoint = is_varrate_disjoint_pool(hdr, dir_meta, vram_slot_byte_off);
-    const bool varrate_full_fit = varrate_disjoint && (s_vcap + s_rcap > static_cast<int64_t>(E));
-    const bool exclusive_ram = is_varrate_pool
-        ? (varrate_disjoint && s_vcap > 0 && has_ram_tier)
-        : is_exclusive_ram_layer(s_vcap, s_rcap, E);
+    const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
+        hdr, dir_meta, vram_slot_byte_off, s_vcap, s_rcap, E);
+    const bool varrate_disjoint = vr_flags.varrate_disjoint;
+    const bool varrate_full_fit = vr_flags.varrate_full_fit;
+    const bool exclusive_ram = vr_flags.exclusive_ram;
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
     const bool partial_varrate_ram = is_varrate_pool && has_ram_tier && (s_rcap < static_cast<int64_t>(E));
@@ -2757,7 +2757,9 @@ __global__ void issue_prefetch_kernel(
     // off before saturating NVMe or PCIe behind demand reads without H2D bursts starving NVMe warm.
     if (do_nvme_to_ram) {
         const bool no_nvme = is_varrate_pool
-            ? (s_vcap + s_rcap >= static_cast<int64_t>(E))
+            ? (varrate_disjoint
+                ? varrate_full_fit
+                : (s_vcap >= static_cast<int64_t>(E) || s_rcap >= static_cast<int64_t>(E)))
             : layer_no_nvme_needed(s_vcap, s_rcap, E);
         if (no_nvme) return;
         if (total_pending >= static_cast<uint64_t>(nvme_cap)) return;
@@ -3259,13 +3261,15 @@ __global__ void issue_prefetch_kernel(
             const int best_e = s_top_ids[p];
             const int idx = target_layer * E + best_e;
             const int32_t rslot_p = ram_slot[idx];
-            const int erate = var_rate_ex ? expert_rate_all[idx] : 0;
-            const int64_t vr_base = var_rate_ex ? m_r_vram_base(dir_meta, L_meta_ex, num_rates, target_layer, erate) : s_vbase;
-            const int vr_cap = var_rate_ex ? static_cast<int>(min(m_r_vram_cap(dir_meta, L_meta_ex, num_rates, target_layer, erate), static_cast<int64_t>(SMEM_CAP))) : vcap_i;
-            const int vr_off = static_cast<int>(vr_base - s_vbase);
-            const int64_t rr_base = var_rate_ex ? m_r_ram_base(dir_meta, L_meta_ex, num_rates, target_layer, erate) : s_rbase;
-            const int rr_cap = var_rate_ex ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta_ex, num_rates, target_layer, erate), static_cast<int64_t>(SMEM_CAP))) : rcap_i;
-            const int rr_off = static_cast<int>(rr_base - s_rbase);
+            const RateBucketSlice rbs = load_rate_bucket_slice(
+                dir_meta, L_meta_ex, num_rates, target_layer, idx, var_rate_ex, expert_rate_all,
+                s_vbase, vcap_i, s_rbase, rcap_i, SMEM_CAP);
+            const int64_t vr_base = rbs.vr_base;
+            const int vr_cap = rbs.vr_cap;
+            const int vr_off = rbs.vr_off;
+            const int64_t rr_base = rbs.rr_base;
+            const int rr_cap = rbs.rr_cap;
+            const int rr_off = rbs.rr_off;
             const bool bucket_excl_d2h = excl_d2h_mode && (!var_rate_ex || (vr_cap >= 4 && rr_cap >= 2));
             const bool want_promo = bucket_excl_d2h && (rslot_p >= 0) && (s_top_prob[p] >= promo_thr);
             int32_t free_vi = -1, vic_vi = -1, cold_ri = -1;
@@ -3473,7 +3477,7 @@ __global__ void issue_prefetch_kernel(
                             }
                             vram_owner[dst] = idx;
                             vram_pin_step[dst] = step_clock + bypass_pin_h;
-                            vram_last_use[dst] = 1;
+                            vram_last_use[dst] = 0;
                             vram_slot_comp[dst] = static_cast<int32_t>(cslot);
                             vram_slot_cookie[dst] = cookie;
                             if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[dst] = n_cmds;
@@ -3531,10 +3535,12 @@ __global__ void issue_prefetch_kernel(
             if (s_stop) break;
             const int best_e = s_top_ids[p];
             const int idx = target_layer * E + best_e;
-            const int erate = var_rate_ex ? expert_rate_all[idx] : 0;
-            const int64_t rr_base = var_rate_ex ? m_r_ram_base(dir_meta, L_meta_ex, num_rates, target_layer, erate) : s_rbase;
-            const int rr_cap = var_rate_ex ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta_ex, num_rates, target_layer, erate), static_cast<int64_t>(SMEM_CAP))) : rcap_i;
-            const int rr_off = static_cast<int>(rr_base - s_rbase);
+            const RateBucketSlice rbs = load_rate_bucket_slice(
+                dir_meta, L_meta_ex, num_rates, target_layer, idx, var_rate_ex, expert_rate_all,
+                s_vbase, 0, s_rbase, rcap_i, SMEM_CAP);
+            const int64_t rr_base = rbs.rr_base;
+            const int rr_cap = rbs.rr_cap;
+            const int rr_off = rbs.rr_off;
             if (rr_cap <= 0) continue;
             int32_t cold_ri = -1;
             uint64_t cold_rv = UINT64_MAX;

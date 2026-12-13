@@ -910,29 +910,27 @@ __global__ void tiered_moe_init_varrate_kernel(
             uint64_t rem_bytes_total = (total_model_bytes > vram_used_bytes) ? (total_model_bytes - vram_used_bytes) : 0ULL;
             int64_t rem_exp_total = total_exp - total_persist_vram_slots;
             if (rem_bytes_total > 0) {
-                auto calc_clean = [&](bool minimal, int64_t& out_slots, uint64_t& out_bytes) {
-                    out_slots = 0;
-                    out_bytes = 0;
-                    for (int l = 0; l < L; ++l) {
-                        int64_t rate_tot[MAX_RATES];
-                        for (int r = 0; r < num_rates; ++r) rate_tot[r] = 0;
-                        for (int e = 0; e < E; ++e) rate_tot[expert_rate_all[l * E + e]] += 1;
-                        for (int r = 0; r < num_rates; ++r) {
-                            int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
-                            int64_t cl = (rate_tot[r] > vc)
-                                ? (minimal ? ((vc >= 4) ? int64_t{1} : int64_t{0}) : varrate_excl_clean_ring(vc))
-                                : int64_t{0};
-                            out_slots += cl;
-                            out_bytes += static_cast<uint64_t>(cl) * static_cast<uint64_t>(rate_bytes[r]);
-                        }
-                    }
+                int64_t full_clean_slots = 0, min_clean_slots = 0;
+                uint64_t full_clean_bytes = 0, min_clean_bytes = 0;
+                auto count_layer_rates = [&](int l, int64_t (&rate_tot)[MAX_RATES]) {
+                    for (int r = 0; r < num_rates; ++r) rate_tot[r] = 0;
+                    for (int e = 0; e < E; ++e) rate_tot[expert_rate_all[l * E + e]] += 1;
                 };
-                int64_t full_clean_slots = 0;
-                uint64_t full_clean_bytes = 0;
-                calc_clean(false, full_clean_slots, full_clean_bytes);
-                int64_t min_clean_slots = 0;
-                uint64_t min_clean_bytes = 0;
-                calc_clean(true, min_clean_slots, min_clean_bytes);
+                for (int l = 0; l < L; ++l) {
+                    int64_t rate_tot[MAX_RATES];
+                    count_layer_rates(l, rate_tot);
+                    for (int r = 0; r < num_rates; ++r) {
+                        int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+                        if (rate_tot[r] <= vc) continue;
+                        int64_t cl_full = varrate_clean_ring(vc, false);
+                        int64_t cl_min = varrate_clean_ring(vc, true);
+                        uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                        full_clean_slots += cl_full;
+                        full_clean_bytes += static_cast<uint64_t>(cl_full) * sz;
+                        min_clean_slots += cl_min;
+                        min_clean_bytes += static_cast<uint64_t>(cl_min) * sz;
+                    }
+                }
 
                 const bool fit_full_clean = (full_clean_slots > 0)
                     && (host_pool_bytes >= rem_bytes_total + 2ULL * full_clean_bytes)
@@ -945,24 +943,22 @@ __global__ void tiered_moe_init_varrate_kernel(
                 if (fit_full_clean || fit_min_clean) {
                     // Full-fit exclusive 2-level disjoint tier:
                     // 1) Demote lowest-priority `cl` VRAM experts per active (l, r) so `cl` VRAM slots
-                    //    start empty as DEV_TO_HOST swap targets.
+                    //    start empty as DEV_TO_HOST swap targets, and reserve `cl` extra empty Host RAM
+                    //    clean-ring slots so every DEV_TO_HOST demotion lands in an empty RAM slot.
                     // 2) Pre-warm 100% of non-VRAM experts into Host RAM (zero NVMe misses ever).
-                    // 3) Append `cl` empty Host RAM clean-ring slots per active (l, r) so every
-                    //    DEV_TO_HOST demotion lands in an empty RAM slot without evicting to NVMe.
+                    const bool use_min_clean = !fit_full_clean;
                     for (int l = 0; l < L; ++l) {
                         int64_t rate_tot[MAX_RATES];
                         int64_t to_demote[MAX_RATES];
-                        for (int r = 0; r < num_rates; ++r) {
-                            rate_tot[r] = 0;
-                            to_demote[r] = 0;
-                        }
-                        for (int e = 0; e < E; ++e) rate_tot[expert_rate_all[l * E + e]] += 1;
+                        count_layer_rates(l, rate_tot);
                         for (int r = 0; r < num_rates; ++r) {
                             int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
-                            if (rate_tot[r] > vc) {
-                                to_demote[r] = fit_full_clean
-                                    ? varrate_excl_clean_ring(vc)
-                                    : ((vc >= 4) ? int64_t{1} : int64_t{0});
+                            int64_t cl = (rate_tot[r] > vc) ? varrate_clean_ring(vc, use_min_clean) : int64_t{0};
+                            to_demote[r] = cl;
+                            if (cl > 0) {
+                                m_r_ram_cap(dir_meta, L, num_rates, l, r) += cl;
+                                total_ram_slots += cl;
+                                ram_used_bytes += static_cast<uint64_t>(cl) * static_cast<uint64_t>(rate_bytes[r]);
                             }
                         }
                         for (int i = E - 1; i >= 0; --i) {
@@ -977,22 +973,6 @@ __global__ void tiered_moe_init_varrate_kernel(
                         }
                     }
                     fill_all_ram(2);
-                    for (int l = 0; l < L; ++l) {
-                        int64_t rate_tot[MAX_RATES];
-                        for (int r = 0; r < num_rates; ++r) rate_tot[r] = 0;
-                        for (int e = 0; e < E; ++e) rate_tot[expert_rate_all[l * E + e]] += 1;
-                        for (int r = 0; r < num_rates; ++r) {
-                            int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
-                            int64_t cl = (rate_tot[r] > vc)
-                                ? (fit_full_clean ? varrate_excl_clean_ring(vc) : ((vc >= 4) ? int64_t{1} : int64_t{0}))
-                                : int64_t{0};
-                            if (cl > 0) {
-                                m_r_ram_cap(dir_meta, L, num_rates, l, r) += cl;
-                                total_ram_slots += cl;
-                                ram_used_bytes += static_cast<uint64_t>(cl) * static_cast<uint64_t>(rate_bytes[r]);
-                            }
-                        }
-                    }
                 } else if (host_pool_bytes >= rem_bytes_total && rem_exp_total <= max_ram_slots) {
                     // Tight full-fit without clean-ring headroom: 100% of non-VRAM cold experts fit in Host RAM.
                     fill_all_ram(2);
