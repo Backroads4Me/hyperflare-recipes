@@ -207,6 +207,17 @@ class DeepSeek41Parameters(RecipeParameters):
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
     )
+    persistent_moe_decode: bool = param(
+        False,
+        flag="--persistent-moe-decode",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="prepare SM120/SM121 persistent W4A8 and TrellisMX P8 MoE FFN megakernels"
+             " for eligible decode, verify, and draft capacities (up to 96 tokens)",
+        status_label=lambda v: "persistent MoE decode" if v else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host RoCE ranks
     # (multi_host=True, including SM121 GB10 hosts) use roce_oneshot collectives, which support
@@ -259,6 +270,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.persistent_moe_decode) is not bool:
+            raise TypeError("persistent_moe_decode must be a boolean")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -403,6 +416,13 @@ class DeepSeek41Parameters(RecipeParameters):
             lcm_shards = getattr(context, "lcm_shards", None)
             if self.tiered_moe_offload.extents_dir is not None and (lcm_shards is None or int(lcm_shards) <= 1):
                 raise UsageError("--offload-extents-dir is not supported for pre-encoded MXFP4 CSF checkpoints")
+        if self.persistent_moe_decode:
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("--persistent-moe-decode is supported only on SM120 or SM121 GPUs")
+            if self.steering_sidecar is not None:
+                raise UsageError("--persistent-moe-decode cannot accompany --steering-sidecar")
+            if self.tiered_moe_offload.enabled and not self._is_unified_offload_export(context):
+                raise UsageError("--enable-offload cannot accompany --persistent-moe-decode")
 
     def _supports_shared_extents_gpus(self, context: ParameterContext) -> bool:
         """True when context GPUs are unspecified or all support SM120/SM121 shared extents."""
@@ -433,7 +453,7 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().unified_export_entries(
             context, kernel_cache=kernel_cache, staging_dir=staging_dir,
         )
-        if entries is None or not self.row_shard_prefill:
+        if entries is None or (not self.row_shard_prefill and not self.persistent_moe_decode):
             return entries
         adjusted = []
         for entry in entries:
@@ -442,12 +462,14 @@ class DeepSeek41Parameters(RecipeParameters):
                     entry.parameters,
                     row_shard_prefill=False,
                     row_shard_attention=False,
+                    persistent_moe_decode=False,
                 )
-                strip_flags = tuple(dict.fromkeys((
-                    *entry.strip_flags,
-                    "--row-shard-prefill",
-                    "--row-shard-attention",
-                )))
+                extra_strip = []
+                if self.row_shard_prefill:
+                    extra_strip.extend(("--row-shard-prefill", "--row-shard-attention"))
+                if self.persistent_moe_decode:
+                    extra_strip.append("--persistent-moe-decode")
+                strip_flags = tuple(dict.fromkeys((*entry.strip_flags, *extra_strip)))
                 adjusted.append(replace(entry, parameters=child_params, strip_flags=strip_flags))
             else:
                 adjusted.append(entry)
