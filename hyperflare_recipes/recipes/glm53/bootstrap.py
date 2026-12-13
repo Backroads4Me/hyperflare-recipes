@@ -60,7 +60,15 @@ from .generation import PreparedGeneration
 from .maintenance import PreparedMaintenance
 from .pool import ContinuationPool, continuation_layout
 from .resume import PreparedResume
-from .stack import DMA_PREFILL_TOKENS, DecoderScratch, PreparedDecoder, RowShardExchangeScratch
+from .stack import (
+    DMA_PREFILL_TOKENS,
+    DecoderScratch,
+    PIPELINED_PREFILL_TOKENS,
+    PreparedDecoder,
+    QUARTER_MLP_PREFILL_TOKENS,
+    ROW_SHARD_ATTENTION_MIN_TOKENS_PCIE,
+    RowShardExchangeScratch,
+)
 from .state import DecoderMetadata
 from .weights import ModelWeights
 from .vision import PreparedVision, VisionMetadata, VisionScratch
@@ -120,6 +128,37 @@ def races_context_transport(config, world_size, device):
     """
     return (config.compile_decoder and config.autotune_effort != "off"
             and world_size == 4 and torch.cuda.get_device_capability(device) == (12, 0))
+
+
+def _pcie_prefill_dma_tokens(config, world_size: int) -> int:
+    """Size single-host PCIe DmaAllReduce buffer for prefill capacities."""
+    if config.row_shard_attention and config.stream_overlap and not config.prompt_logprobs:
+        q_min = max(QUARTER_MLP_PREFILL_TOKENS, ROW_SHARD_ATTENTION_MIN_TOKENS_PCIE)
+        q_align = 4 * 128 * world_size
+        p_align = 2 * 128 * world_size
+        max_dma = max(
+            (c // 4 if (c >= q_min and c % q_align == 0)
+             else (c // 2 if (c >= PIPELINED_PREFILL_TOKENS and c % p_align == 0) else c)
+             for c in config.prefill_capacities),
+            default=4096,
+        )
+        # Cap at 8192 tokens (64 MiB) when all large chunks use quarter-MLP mode:
+        # frees ~288 MiB/GPU of PeerStorage on 32K chunks and splits 128 MiB BF16 MLA o_proj
+        # into two 64 MiB halves for zero-stall overlap behind the next layer's qkv_a_proj.
+        return max(max_dma, 8192)
+    return max(config.prefill_chunk_size, 4096) if config.row_shard_attention else config.prefill_chunk_size
+
+
+def _row_shard_exchange_single_segment(config, world_size: int, *, spans_hosts: bool) -> bool:
+    """True when any eligible prefill capacity runs serial (non-pipelined) row-sharded attention."""
+    if spans_hosts or not config.stream_overlap or config.prompt_logprobs:
+        return True
+    return any(
+        c >= ROW_SHARD_ATTENTION_MIN_TOKENS_PCIE
+        and c % (128 * world_size) == 0
+        and c % (2 * 128 * world_size) != 0
+        for c in config.prefill_capacities
+    )
 
 
 def _default_parameters() -> Glm53Parameters:
@@ -486,12 +525,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 group, device, max_tokens=decode_tokens, pipe_tokens=roce_pipe_tokens, hidden_size=4096,
                 gather_bytes=gather_bytes, ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage, varlen_bytes=varlen_bytes)
         elif group is not None:
-            from .stack import (
-                PIPELINED_PREFILL_TOKENS,
-                QUARTER_MLP_PREFILL_TOKENS,
-                ROW_SHARD_ATTENTION_MIN_TOKENS_PCIE,
-            )
-
             # Prefill chunks >= DMA_PREFILL_TOKENS route through prefill_collective (DmaAllReduce),
             # so the oneshot/twoshot PCIe AllReduce runtime only needs decode, small-prefill, and
             # (when enabled) prompt-scoring capacities — reclaiming ~6-7 GiB/GPU of PeerStorage at 32K.
@@ -504,25 +537,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             )
             collective = create_all_reduce_runtime(group, device, max_tokens=ar_tokens,
                                                    hidden_size=4096, ipc=ipc)
-
-            if (config.row_shard_attention and config.context_parallel
-                    and config.stream_overlap and not config.prompt_logprobs):
-                q_min = max(QUARTER_MLP_PREFILL_TOKENS, ROW_SHARD_ATTENTION_MIN_TOKENS_PCIE)
-                q_align = 4 * 128 * shard.world_size
-                p_align = 2 * 128 * shard.world_size
-                max_dma = max(
-                    (c // 4 if (c >= q_min and c % q_align == 0)
-                     else (c // 2 if (c >= PIPELINED_PREFILL_TOKENS and c % p_align == 0) else c)
-                     for c in config.prefill_capacities),
-                    default=4096,
-                )
-                # Cap at 8192 tokens (64 MiB) when all large chunks use quarter-MLP mode:
-                # frees ~288 MiB/GPU of PeerStorage on 32K chunks and splits 128 MiB BF16 MLA o_proj
-                # into two 64 MiB halves for zero-stall overlap behind the next layer's qkv_a_proj.
-                dma_tokens = max(max_dma, 8192)
-            else:
-                dma_tokens = (max(config.prefill_chunk_size, 4096)
-                              if config.row_shard_attention else config.prefill_chunk_size)
+            dma_tokens = _pcie_prefill_dma_tokens(config, shard.world_size)
             prefill_collective = create_dma_all_reduce_runtime(group, device, max_tokens=dma_tokens,
                                                                hidden_size=4096, ipc=ipc)
             vocabulary_collective = create_all_gather_runtime(group, device,
@@ -656,10 +671,13 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 vision_owners.extend((vision_metadata, encoder, forward))
         prefill_feedback = (torch.empty((config.prefill_chunk_size, 4096), dtype=torch.bfloat16, device=device)
                             if config.mtp else None)
+        row_shard_single_segment = _row_shard_exchange_single_segment(
+            config, shard.world_size, spans_hosts=bool(coordinator is not None and coordinator.spans_hosts),
+        )
         row_shard_exchange = (RowShardExchangeScratch.allocate(
                                   config.prefill_chunk_size, shard, device,
                                   blocks=blocks, context=context, shared_slab=prefill_storage.mla.slab,
-                                  single_segment=remote)
+                                  single_segment=row_shard_single_segment)
                               if config.row_shard_attention and shard.world_size > 1 else None)
         shared_kda_templates: dict[object, dict[str, object]] = {}
         shared_mla_templates: dict[object, dict[str, object]] = {}

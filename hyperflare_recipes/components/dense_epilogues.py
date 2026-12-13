@@ -22,7 +22,7 @@ from b12x.preparation.types import plan_from_handle
 from b12x.quantization import mxfp8
 from ignition.preparation.scratch import ScratchArena, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.rotary import _rotate_grouped
@@ -785,7 +785,62 @@ class PreparedFusedSwiGLUDown:
                 ),
             )
 
-        declare(session, (self.plan.request(name=name, prepare_call=_prepare_call),))
+        def _benchmark_call(state):
+            ref_gate_up, ref_output, ref_workspace, ref_parts = decl_refs
+            if ref_gate_up is None:
+                raise RuntimeError(
+                    "fused SwiGLU down declaration examples were already released"
+                )
+
+            def make_inputs():
+                trial_gate_up = torch.empty_like(ref_gate_up)
+                trial_output = torch.empty_like(ref_output)
+                return trial_gate_up, trial_output
+
+            trial_gate_up, trial_output = benchmark_resource(
+                session, ("fused_swiglu_down", name), make_inputs
+            )
+            active_bases = _mxfp8_bases_from_workspace(
+                ref_workspace, encoded_layout, rows, device
+            )
+
+            def produce():
+                trial_gate_up.fill_(0.25)
+
+            return PreparedCall(
+                run=lambda: state.run(
+                    trial_gate_up,
+                    active_bases[0],
+                    active_bases[1],
+                    active_bases[2],
+                    ref_parts[0],
+                    ref_parts[1],
+                    trial_output,
+                ),
+                produce=produce,
+                output=trial_output,
+                owners=(
+                    trial_gate_up,
+                    trial_output,
+                    *prime_owners(
+                        ref_workspace,
+                        *active_bases,
+                        ref_parts[0],
+                        ref_parts[1],
+                    ),
+                ),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=_prepare_call,
+                    benchmark_call=_benchmark_call,
+                ),
+            ),
+        )
         self.output_layout = None
 
         def _finalize_preparation() -> None:

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -41,15 +42,17 @@ class Kimi3Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
+        encoding="csf", implicit_default=True,
+    )
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         default_scope="all",
         supported_scopes=("all", "kda-input", "kda-all"),
     )
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
-        # Resident CSF-compressed routed experts included in Kimi K3 / K3.1 device_bytes
-        # (92 MoE layers x 896 latent MXFP4 experts).
-        offloaded_expert_bytes=1_376_272_350_732,
+        # Native uncompressed routed experts included in Kimi K3 / K3.1 device_bytes
+        # (92 MoE layers x 896 latent MXFP4 experts; offloaded and shared slabs bypass CSF).
+        offloaded_expert_bytes=1_446_106_255_360,
     )
     row_shard_prefill: bool = param(
         False,
@@ -68,8 +71,20 @@ class Kimi3Parameters(RecipeParameters):
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
 
+    def _effective_parameters(self) -> Kimi3Parameters:
+        if self.tiered_moe_offload.uses_shared_extents and self.expert_scale_compression.encoding is not None:
+            # Offloaded and shared-slab routed experts always store native uncompressed scales.
+            return replace(self, expert_scale_compression=ExpertScaleCompressionParameters(encoding=None))
+        return self
+
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        effective = self._effective_parameters()
+        if effective is not self:
+            weights_bytes = RecipeParameters.adjust_weights_bytes(
+                effective, weights_bytes, replace(context, root=effective),
+            )
+        else:
+            weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if not self.online_mxfp8.enabled or context.checkpoint is None or context.world_size is None:
             return weights_bytes
         savings = _exl3_scope_savings_for(context.checkpoint)
@@ -88,6 +103,12 @@ class Kimi3Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if (
+            self.tiered_moe_offload.uses_shared_extents
+            and self.expert_scale_compression.encoding is not None
+            and not self.expert_scale_compression.is_implicit_default(context)
+        ):
+            raise UsageError("--expert-scale-compression cannot accompany tiered MoE offload")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
             raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
         if self.row_shard_prefill:
@@ -103,21 +124,54 @@ class Kimi3Parameters(RecipeParameters):
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
+    def manifest_parameters(self, context: ParameterContext):
+        effective = self._effective_parameters()
+        if effective is not self:
+            return RecipeParameters.manifest_parameters(effective, replace(context, root=effective))
+        return super().manifest_parameters(context)
 
-def _exl3_quantization(metadata: Path) -> tuple[dict, dict] | None:
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        effective = self._effective_parameters()
+        if effective is not self:
+            return RecipeParameters.reproduction_args(effective, replace(context, root=effective))
+        return super().reproduction_args(context)
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict:
+        effective = self._effective_parameters()
+        if effective is not self:
+            ctx = None if context is None else replace(context, root=effective)
+            return RecipeParameters.to_dict(effective, ctx)
+        return super().to_dict(context)
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        effective = self._effective_parameters()
+        if effective is not self:
+            return RecipeParameters.status_parts(effective, replace(context, root=effective))
+        return super().status_parts(context)
+
+
+def _checkpoint_config(metadata: Path) -> dict:
     config_path = metadata / "config.json"
     if not config_path.is_file():
-        return None
+        return {}
     raw = json.loads(config_path.read_text())
     if not isinstance(raw, dict):
         raise ValueError("checkpoint configuration must be an object")
+    return raw
+
+
+def _exl3_quantization(raw: dict) -> dict | None:
     text = raw.get("text_config", {})
-    quant = text.get("quantization_config") if isinstance(text, dict) else None
-    if not isinstance(quant, dict) or quant.get("quant_method") != "exl3":
+    if not isinstance(text, dict):
+        raise ValueError("Kimi text_config must be an object")
+    quant = text.get("quantization_config", {})
+    if not isinstance(quant, dict):
+        raise ValueError("Kimi quantization_config must be an object")
+    if quant.get("quant_method") != "exl3":
         return None
     if not isinstance(quant.get("exl3"), dict) or quant["exl3"].get("manifest") != "exl3-manifest.json":
         raise ValueError("EXL3 requires exl3-manifest.json")
-    return raw, quant
+    return quant
 
 
 def _exl3_files(metadata: Path, quant: dict) -> tuple[str, ...]:
@@ -196,20 +250,62 @@ def _exl3_scope_savings_for(checkpoint: Checkpoint) -> dict[str, int]:
         return cached
     repo_path = Path(checkpoint.repository)
     if repo_path.is_dir():
-        parsed = _exl3_quantization(repo_path)
-        if parsed is not None:
-            savings = _exl3_mxfp8_savings(parsed[0])
+        raw = _checkpoint_config(repo_path)
+        if _exl3_quantization(raw) is not None:
+            savings = _exl3_mxfp8_savings(raw)
             _EXL3_SCOPE_SAVINGS[key] = savings
             return savings
     return {}
 
 
-def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
-    """Size an unregistered Kimi EXL3 checkpoint and reject incompatible expert scale compression."""
-    parsed = _exl3_quantization(metadata)
-    if parsed is None:
-        return None
-    raw, quant = parsed
+def _mxfp4_storage(metadata: Path, repository: str, raw: dict) -> tuple[bool, int | None]:
+    """Return whether scales are compressed and the logical native size, if recorded."""
+    index = metadata / "model.safetensors.index.json"
+    if metadata.parent == Path(repository):
+        manifest = json.loads((metadata.parent / "manifest.json").read_text())
+        if manifest.get("schema") == "lil-mxfp4-csf-checkpoint/1":
+            # A LiL manifest sizes the physical shards, but its index describes the native source.
+            from ignition.preparation.checkpoint import parse_safetensors_index
+
+            if not index.is_file():
+                return True, None
+            logical, _ = parse_safetensors_index(json.loads(index.read_text()), str(index))
+            return True, logical
+    quant = raw.get("text_config", {}).get("quantization_config")
+    if quant is not None:
+        encoding = quant.get("weight_scale_encoding")
+        if encoding not in (None, "csf_32x2_v1"):
+            raise ValueError(f"unsupported Kimi MXFP4 scale encoding: {encoding!r}")
+        return encoding is not None, None
+    if not index.is_file():
+        return False, None
+    suffixes = (".weight_scale.csf32_bases", ".weight_scale.mxfp4_csf_fixed")
+    weights = json.loads(index.read_text()).get("weight_map") or {}
+    return any(name.endswith(suffixes) for name in weights), None
+
+
+def _inspect_replacement(metadata: Path, replacement: Checkpoint, *, native: Checkpoint) -> Checkpoint:
+    """Estimate target weights from their on-disk encoding; the draft is a separate checkpoint."""
+    raw = _checkpoint_config(metadata)
+    quant = _exl3_quantization(raw)
+    if quant is None:
+        csf, logical = _mxfp4_storage(metadata, replacement.repository, raw)
+        saving = native.device_bytes - native.scale_compressed_device_bytes["csf"]
+        reference = native.stored_bytes - (saving if csf else 0)
+        stored = replacement.stored_bytes
+        if (metadata == Path(replacement.repository) and not (metadata / "model.safetensors.index.json").is_file()
+                and not (metadata / "model.safetensors").is_file()):
+            # With only a config the registry defaults to its first declared format.
+            stored = reference
+        if logical is not None:
+            delta = max(0, logical - stored)
+        else:
+            # Round the estimated native expansion up, or the inferred compression saving down.
+            delta = -(-stored * saving // reference) if csf else stored * saving // reference
+        device = stored + native.draft_bytes
+        return replace(replacement, stored_bytes=stored, device_bytes=device, draft_bytes=native.draft_bytes,
+                       expansion_bytes=delta if csf else 0,
+                       scale_compressed_device_bytes={"csf": device - delta})
     manifest_path = metadata / quant["exl3"]["manifest"]
     if manifest_path.is_file():
         _exl3_files(metadata, quant)
@@ -265,7 +361,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
         resolved_offload = TieredMoeAttachment.resolve_parameters(
-            plan.parameters.tiered_moe_offload, model_tag=recipe.name, hub_cache=plan.hub_cache,
+            plan.parameters.tiered_moe_offload,
+            model_tag=recipe.name,
+            hub_cache=plan.hub_cache,
+            world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
@@ -287,6 +386,14 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
+_NATIVE_CHECKPOINT = Checkpoint(
+    alias="kimi-k3", repository="moonshotai/Kimi-K3",
+    revision="2496450e92e425c886db095102a52a6682ca3970", architecture="KimiK3ForConditionalGeneration",
+    stored_bytes=1_560_860_324_864, device_bytes=1_568_760_324_864, draft_bytes=7_900_000_000,
+    scale_compressed_device_bytes={"csf": 1_498_926_420_236},
+)
+
+
 RECIPE = Recipe(
     name="kimi3",
     served_model_name="Kimi-K3",
@@ -298,25 +405,23 @@ RECIPE = Recipe(
         ranges={"top_p": SamplingRange(.95, 1.)},
     ),
     checkpoints=(
+        # Pre-compressed CSF checkpoints expand block scales by 69,833,904,628 bytes when native is
+        # selected; keeping default CSF encoding avoids that expansion.
         Checkpoint(
             alias="kimi-k3-mxfp4-csf", repository="/data/models/Kimi-K3-MXFP4-CSF",
             revision="local", architecture="KimiK3ForConditionalGeneration",
             stored_bytes=1_491_026_420_236, device_bytes=1_498_926_420_236, draft_bytes=7_900_000_000,
-            scale_compressed_device_bytes={"csf": 1_498_926_420_236},
+            expansion_bytes=69_833_904_628,
+            scale_compressed_device_bytes={"csf": 1_498_926_420_236 - 69_833_904_628},
         ),
-        # The native checkpoint's block scales are compressed while loading, as resident as the CSF copy's.
-        Checkpoint(
-            alias="kimi-k3", repository="moonshotai/Kimi-K3",
-            revision="2496450e92e425c886db095102a52a6682ca3970", architecture="KimiK3ForConditionalGeneration",
-            stored_bytes=1_560_860_324_864, device_bytes=1_498_926_420_236, draft_bytes=7_900_000_000,
-            scale_compressed_device_bytes={"csf": 1_498_926_420_236},
-        ),
+        _NATIVE_CHECKPOINT,
         # A local target checkpoint carrying Red Hat's DSpark weights in dspark/.
         Checkpoint(
             alias="kimi-k3-dspark", repository="/data/kimi-k3-dspark", revision="local",
             architecture="KimiK3ForConditionalGeneration", stored_bytes=1_500_516_228_062,
             device_bytes=1_498_926_420_236, draft_bytes=7_900_000_000,
-            scale_compressed_device_bytes={"csf": 1_498_926_420_236},
+            expansion_bytes=69_833_904_628,
+            scale_compressed_device_bytes={"csf": 1_498_926_420_236 - 69_833_904_628},
         ),
     ),
     context=1048576,
@@ -334,7 +439,7 @@ RECIPE = Recipe(
     max_images=4,
     image_bytes=32 << 20,
     verification_rows=0,
-    inspect_replacement=_inspect_exl3_replacement,
+    inspect_replacement=partial(_inspect_replacement, native=_NATIVE_CHECKPOINT),
     # Kimi K3 small-M W4A16 expert host-barrier setting. PCIe all-reduce and DCP settings
     # are passed as explicit runtime kwargs in bootstrap.py rather than process-global env vars.
     b12x_environment=MappingProxyType({

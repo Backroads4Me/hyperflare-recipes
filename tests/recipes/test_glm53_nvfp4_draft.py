@@ -591,10 +591,54 @@ def test_recipe_prepare_forwards_draft_quantization_to_preparation_config(monkey
     assert captured["config"].draft_head_quantization == "nvfp4"
     assert captured["config"].draft_projection_quantization == "nvfp4"
 
-    # Default at TP4 still automatically expands expert scales.
-    plan_tp4 = planning.plan(
+    # SM121 TP4 keeps inline CSF scales unless shared offload extents are used;
+    # SM120 and SM103 TP4 still expand expert scales.
+    plan_tp4_sm121 = planning.plan(
         GLM53_RECIPE, GLM53_RECIPE.checkpoints[0], gpus_tp4, selected=(0, 1, 2, 3), parameters=base_params, reserve_bytes=0
     )
     captured.clear()
-    glm_recipe.prepare(tmp_path, plan_tp4, compile_forwards=False, kernel_cache=None, progress=None)
+    glm_recipe.prepare(tmp_path, plan_tp4_sm121, compile_forwards=False, kernel_cache=None, progress=None)
+    assert captured["config"].expand_expert_scales is False
+
+    shared_extents_params = replace(
+        base_params,
+        tiered_moe_offload=replace(base_params.tiered_moe_offload, extents_dir=str(tmp_path / "extents")),
+    )
+    assert shared_extents_params.tiered_moe_offload.uses_shared_extents is True
+    plan_tp4_sm121_shared = planning.plan(
+        GLM53_RECIPE,
+        GLM53_RECIPE.checkpoints[0],
+        gpus_tp4,
+        selected=(0, 1, 2, 3),
+        parameters=shared_extents_params,
+        reserve_bytes=0,
+    )
+    captured.clear()
+    glm_recipe.prepare(tmp_path, plan_tp4_sm121_shared, compile_forwards=False, kernel_cache=None, progress=None)
     assert captured["config"].expand_expert_scales is True
+
+    gpus_tp4_sm120 = tuple(planning.Gpu(i, "RTX PRO 6000", f"GPU-{i}", 96 * gib, 94 * gib, (12, 0)) for i in range(4))
+    plan_tp4_sm120 = planning.plan(
+        GLM53_RECIPE, GLM53_RECIPE.checkpoints[0], gpus_tp4_sm120, selected=(0, 1, 2, 3), parameters=base_params, reserve_bytes=0
+    )
+    captured.clear()
+    glm_recipe.prepare(tmp_path, plan_tp4_sm120, compile_forwards=False, kernel_cache=None, progress=None)
+    assert captured["config"].expand_expert_scales is True
+
+    gpus_tp4_sm103 = tuple(planning.Gpu(i, "B300", f"GPU-{i}", 192 * gib, 188 * gib, (10, 3)) for i in range(4))
+    (tmp_path / "config.json").write_text(
+        '{"quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "quantized_layers": {}}}'
+    )
+    monkeypatch.setattr(glm_weights, "require_draft_experts_supported", lambda *a, **kw: None)
+    plan_tp4_sm103 = planning.plan(
+        GLM53_RECIPE,
+        GLM53_RECIPE.checkpoints[0],
+        gpus_tp4_sm103,
+        selected=(0, 1, 2, 3),
+        parameters=base_params,
+        reserve_bytes=0,
+    )
+    captured.clear()
+    glm_recipe.prepare(tmp_path, plan_tp4_sm103, compile_forwards=False, kernel_cache=None, progress=None)
+    assert captured["config"].expand_expert_scales is True
+    assert captured["config"].expert_activation == "a4"

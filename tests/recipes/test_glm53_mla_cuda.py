@@ -372,3 +372,153 @@ def test_cp_prefill_query_reuse_matches_separate_values_across_slices(model_weig
             assert torch.equal(operations[rows, True].scratch.expanded, expected)
         for graph in graphs.values():
             graph.reset()
+
+
+@pytest.mark.parametrize("model_weights", [1], indirect=True)
+@torch.no_grad()
+def test_cp1_row_shard_mla_matches_replicated_prefill(model_weights):
+    """CP=1 row-sharded PreparedGlmMLA matches replicated prefill across serial and pipelined paths."""
+    import copy
+
+    module, weights, world = model_weights
+    assert world == 1
+    device = torch.device("cuda:0")
+    torch.manual_seed(42)
+
+    mod_ref = copy.deepcopy(module)
+    mod_rs = copy.deepcopy(module)
+    replicated = {k: weights[k] for k in ("q_b_proj", "kv_b_proj", "o_proj")}
+
+    total_tokens = 2048
+    shard_rows = 512
+    blocks = 32
+    init_pages = 8
+    rebind_pages = 32
+    arena = ScratchArena(device, overlap=False)
+
+    with RecordedPreparationSession(
+        device=device, checkpoint="glm53-cp1-rs-mla", autotune_effort="default",
+        workload_schema="glm-cp1-rs-mla-v1", numerical_policy="default",
+    ) as sess:
+        sess.register_scratch(arena)
+        state_ref = MLAState.allocate(init_pages, 2, device)
+        state_rs = MLAState.allocate(init_pages, 2, device)
+        meta = IndexMetadata.allocate(total_tokens, 1, blocks, device)
+        sc_ref = MLAScratch.allocate(total_tokens, 64, blocks, "prefill", device, context_ranks=1)
+        sc_rs = MLAScratch.allocate_row_shard(total_tokens, shard_rows, blocks, device, context_ranks=1)
+        src_full = torch.zeros((total_tokens, 4096), dtype=torch.bfloat16, device=device)
+        src_sh = torch.zeros((shard_rows, 4096), dtype=torch.bfloat16, device=device)
+
+        ref = PreparedGlmMLA(
+            mod_ref, weights, src_full, sc_ref, state_ref, meta,
+            mode="prefill", session=sess, name="ref", workspace=arena,
+            max_cache_pages=rebind_pages, context=None,
+        ).functional(session=sess)
+        rs = PreparedGlmMLA(
+            mod_rs, weights, src_sh, sc_rs, state_rs, meta,
+            mode="prefill", session=sess, name="rs", workspace=arena,
+            max_cache_pages=rebind_pages, context=None,
+            row_shard_rows=shard_rows, replicated_weights=replicated, runtime_weights=False,
+        ).functional(session=sess)
+        sess.tune()
+        sess.freeze()
+
+    new_ref = MLAState.allocate(rebind_pages, 2, device)
+    new_rs = MLAState.allocate(rebind_pages, 2, device)
+    ref.state = new_ref
+    ref.indexer.state = new_ref.index
+    ref.rebind_pages()
+    rs.state = new_rs
+    rs.indexer.state = new_rs.index
+    rs.rebind_pages()
+
+    phys_pages = [3, 1, 7, 2, 15, 10, 4, 19, 25, 11, 28, 6, 30, 14, 21, 9]
+    for offset, live in ((0, 2048), (2048, 1773)):
+        x = (torch.randn((total_tokens, 4096), dtype=torch.bfloat16, device=device) * 0.5).contiguous()
+        m = IndexMetadata.allocate(total_tokens, 1, blocks, device)
+        m.state_slots[0] = 0
+        m.query_start_loc[0] = 0
+        m.query_start_loc[1] = live
+        for p_i, phys in enumerate(phys_pages):
+            m.block_table[0, p_i] = phys
+        for t in range(live):
+            pos = offset + t
+            m.positions[t] = pos
+            m.token_slots[t] = phys_pages[pos // 256] * 256 + (pos % 256)
+            m.requests[t] = 0
+
+        out_ref, _ = ref.forward(x, m)
+
+        qres_list, idxq_list, win_list, cache_list = [], [], [], []
+        for r in range(4):
+            s, e = r * shard_rows, (r + 1) * shard_rows
+            qr, iq, wi, cp = rs.project_shard(x[s:e])
+            qres_list.append(qr)
+            idxq_list.append(iq)
+            win_list.append(wi)
+            cache_list.append(cp)
+        cache_full = torch.cat(cache_list, dim=0)
+
+        # Exercise pipelined CP=1 helpers (write_and_gather_pools returning end=None, gather_slab, finish_select_shards).
+        idx_cache, end = rs.write_and_gather_pools(cache_full, m)
+        assert end is None
+        slab = rs.gather_slab(m, end)
+        assert slab is new_rs.cache
+
+        assert torch.equal(new_ref.cache, new_rs.cache)
+        assert torch.equal(new_ref.index.tail, new_rs.index.tail)
+        # BF16 wk/gate GEMMs at M=2048 vs 4x M=512 can differ by 1 ULP, flipping a small fraction of FP8 pool bytes.
+        # Verify dequantized index cache parity on the full row-sharded path, and bit-exact pool writes on identical projections.
+        def _dequant_index_cache(ic):
+            flat = ic.view(ic.shape[0], -1)
+            q = flat[:, :64 * 128].view(-1, 64, 128).view(torch.float8_e4m3fn).float()
+            s = flat[:, 64 * 128:].contiguous().view(torch.float32).view(-1, 64, 1)
+            return q * s
+
+        dq_ref = _dequant_index_cache(new_ref.index.cache)
+        dq_rs = _dequant_index_cache(new_rs.index.cache)
+        assert torch.equal(dq_ref.any(dim=-1), dq_rs.any(dim=-1))
+        assert torch.linalg.vector_norm(dq_rs - dq_ref) / torch.linalg.vector_norm(dq_ref) < 1e-2
+        if offset == 0:
+            from flashinfer.triton.norm import rms_norm
+            exact_rs = MLAState.allocate(rebind_pages, 2, device)
+            rs.state, rs.indexer.state = exact_rs, exact_rs.index
+            rs.rebind_pages()
+            qkv_ref = ref.projections["qkv_a_proj"](x)
+            latent_ref = torch.empty((total_tokens, 512), dtype=torch.bfloat16, device=device)
+            rms_norm(qkv_ref[:, 1536:2048].contiguous(), mod_ref.kv_a_layernorm.weight, latent_ref,
+                     mod_ref.kv_a_layernorm.variance_epsilon, round_before_weight=True)
+            norm_key_ref = mod_ref.indexer.k_norm(qkv_ref[:, 2048:2176].contiguous())
+            gate_ref = ref.indexer.gate_projection(x)
+            rs.write_and_gather_pools(torch.cat((latent_ref, norm_key_ref, gate_ref), dim=-1), m)
+            assert torch.equal(new_ref.cache, exact_rs.cache)
+            assert torch.equal(new_ref.index.cache, exact_rs.index.cache)
+            assert torch.equal(new_ref.index.tail, exact_rs.index.tail)
+            rs.state, rs.indexer.state = new_rs, new_rs.index
+            rs.rebind_pages()
+
+        out_serial_parts, out_pipe_parts = [], []
+        for pair in range(2):
+            r_a, r_b = 2 * pair, 2 * pair + 1
+            pos_a = m.positions[r_a * shard_rows : (r_a + 1) * shard_rows]
+            pos_b = m.positions[r_b * shard_rows : (r_b + 1) * shard_rows]
+            p_sel = rs.start_select_shards(
+                idxq_list[r_a], win_list[r_a], pos_a, idxq_list[r_b], win_list[r_b], pos_b, idx_cache,
+            )
+            assert p_sel is None
+            (phys_a, sel_a), (phys_b, sel_b) = rs.finish_select_shards(
+                p_sel, idxq_list[r_a], win_list[r_a], pos_a, idxq_list[r_b], win_list[r_b], pos_b,
+                idx_cache, slab, metadata=m,
+            )
+            for r, phys, sel, pos_sh in ((r_a, phys_a, sel_a, pos_a), (r_b, phys_b, sel_b, pos_b)):
+                out_s = rs.attend_selected_shard(qres_list[r], phys, sel, pos_sh, slab)
+                abs_q = rs.prepare_query_shard(qres_list[r])
+                out_p = rs.attend_prepared_shard(abs_q, phys, sel, pos_sh, slab)
+                out_serial_parts.append(out_s)
+                out_pipe_parts.append(out_p)
+
+        out_serial = torch.cat(out_serial_parts, dim=0)
+        out_pipe = torch.cat(out_pipe_parts, dim=0)
+        torch.testing.assert_close(out_serial[:live], out_ref[:live], rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(out_pipe[:live], out_ref[:live], rtol=1e-2, atol=2e-2)
+        assert torch.equal(out_serial[:live], out_pipe[:live])

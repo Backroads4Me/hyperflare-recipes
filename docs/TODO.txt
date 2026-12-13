@@ -54,18 +54,29 @@
     with concurrency 8, a 64-token speculative budget, DCP8, and 129 graphs
     per rank. Capture exhausted host memory on a 251 GiB host without swap.
 
-[ ] Complete multi-GPU exported-core latency qualification for combined MXFP8
-    GDN QKV/Z/B/A projections in Qwen3.8 Flash Next (in_proj_qkvzba in
-    hyperflare_recipes/components/gated_delta.py). Shared loading and execution
-    with 32-row alignment padding across TP1/TP2/TP4 are wired; compare full
-    multi-GPU TP2/TP4 graph latency against separate QKV/Z and B/A projections
-    with stream overlap.
+[ ] Complete TP4 and SM120/SM103 exported-core latency qualification (and
+    resolve the SM121 `M=8192` prefill regression) for combined MXFP8 GDN
+    QKV/Z/B/A projections in Qwen3.8 Flash Next (`in_proj_qkvzba` in
+    `hyperflare_recipes/components/gated_delta.py`). On 2x GB10 (SM121) TP2
+    RoCE exported cores (with #336 `PreparedFusedSwiGLUDown.benchmark_call`),
+    32-row-padded `in_proj_qkvzba` (`N=8256`) matches or slightly beats
+    separate `in_proj_qkvz` (`N=8192`) + `in_proj_ba` (`N=48`) across decode
+    (`M=8..64`, -36 launches/step), but regresses by +40.47 ms (+48.2%, 124.40
+    vs 83.93 ms across 36 GDN layers; +39.0 ms end-to-end 8.6k prefill wall
+    time) at `M=8192` prefill (non-128-column `N=8256` dense GEMM alignment is
+    an unverified hypothesis pending a matched `N=8320` control). Close once
+    TP4/SM120/SM103 are measured and the prefill regression is resolved or
+    explicitly bounded.
 
-[ ] Complete multi-GPU exported-core replay and graph-latency qualification for
-    Qwen3.8 Flash Next QSA fused MRoPE + paged KV cache write
-    (hyperflare_recipes/components/head_norm_rope.py, alongside existing qsa_gate_mask). Single-GPU
-    SM120 parity and CUDA-graph microbenchmarks are verified; complete multi-GPU
-    TP/RoCE and SM103/SM121 exported-core validation remains.
+[ ] Complete remaining SM120 multi-GPU TP/RoCE, SM103, and TP4 exported-core
+    replay and graph-latency qualification for Qwen3.8 Flash Next QSA fused
+    MRoPE + paged KV cache write (`hyperflare_recipes/components/head_norm_rope.py`,
+    alongside existing `qsa_gate_mask`). Single-GPU SM120 parity/microbenchmarks
+    and 2x GB10 (SM121) TP2 RoCE exported-core validation (105/105 CUDA parity
+    tests; -8.5% to -44.2% QSA MRoPE+KV-write GPU time across `M=2..8192`,
+    eliminating 12 `PagedKVWriteKernel` launches/step and saving 0.719 ms/chunk
+    / -11.0% at `M=8192`) are verified. Close once SM120 multi-GPU TP/RoCE,
+    SM103, and TP4 exported-core validation pass.
 
 [ ] Validate full-width INT64 expert IDs in b12x W4A16 route packing,
     reductions, and MoE calibration. These paths narrow IDs before range
@@ -136,10 +147,10 @@
     latency. The candidate reduces latent replication but adds a serial
     collective stage.
 
-[ ] Honor --expert-scale-compression native in Kimi K3 and K3.1 preparation
-    and report the default encoding accurately. The shared loader always uses
-    CSF, and the declared resident weight estimate already includes compression.
-    Wire the option through loading and add native-scale memory costs and tests.
+[ ] Qualify Kimi K3 and K3.1 --expert-scale-compression native on hardware
+    (TP16 export, load-time native scale expansion kernel parity, and serving
+    memory measurement against default CSF; preparation wiring, native-scale
+    memory costs, and CPU tests are complete).
 
 [ ] Review fusion of pooled DeepSeek V4.1 indexer lengths: captured graphs split
     clamp from amax and retain explicit copy kernels. Measure complete GPU steps
@@ -494,14 +505,17 @@
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
 
-[ ] Qualify the SM121 `M=33..64` PDL decode hyperconnection path (`DownDsmem16Pdl`
-    and widened `GateNoSyncPdl` in `hyperconnection_decode_pdl.py`, wired in
-    `qwen38/decoder.py` and `qwen38/mtp.py`) via full `ignition export` and live
-    `flare run CORE` serving on GB10 for `qwen3.8-flash` or `qwen4-35b-a3b` at a
-    configuration exercising `M in 33..64` (such as concurrency >= 8 with DFlash2
-    or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
-    exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
-    hardware checks pass.
+[ ] Run discrete SM120 and SM103 non-regression checks for the `M=33..64` PDL
+    decode hyperconnection wiring (`DownDsmem16Pdl` and widened `GateNoSyncPdl`
+    in `hyperconnection_decode_pdl.py`, wired in `qwen38/decoder.py` and
+    `qwen38/mtp.py`): verify SM120 retains the `M <= 32` cap (`_MAX_DECODE_TOKENS`)
+    across the 32->33 boundary and SM103 keeps the PDL path disengaged via
+    `supports_decode_combine_mix_pdl` (`major < 12`), using the pre-existing
+    combine-norm/tiled route. SM121 GB10 exported-core qualification
+    (`qwen3.8-flash` TP2 with DFlash2 exercising `M=48` and `M=64` via
+    `ignition export` and live `flare run`, plus `M=1..64` CUDA parity tests)
+    is complete; see `docs/models/qwen38.md`. Close once both SM120 and SM103
+    hardware non-regression checks pass.
 
 [ ] Qualify `inkling-2-mini` and `tml-d24-varloop-research` on SM120 against
     `local-inference-lab/flashinfer` `main` (tracked by `pyproject.toml`, which

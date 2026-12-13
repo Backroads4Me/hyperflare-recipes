@@ -71,8 +71,8 @@ class MLAScratch:
     @classmethod
     def allocate_row_shard(cls, total_tokens, shard_rows, blocks, device, *, context_ranks,
                            remote=False, gather_context=False, shared_slab=None):
-        if total_tokens <= 0 or shard_rows <= 0 or context_ranks <= 1:
-            raise ValueError("row-sharded GLM MLA scratch requires positive capacities and DCP ranks > 1")
+        if total_tokens <= 0 or shard_rows <= 0 or context_ranks < 1:
+            raise ValueError("row-sharded GLM MLA scratch requires positive capacities and context_ranks >= 1")
         from .dcp import WINDOW_RECORDS
 
         index = IndexScratch.allocate_row_shard(total_tokens, shard_rows, blocks, device,
@@ -80,15 +80,15 @@ class MLAScratch:
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, dtype=dtype, device=device)
         projected = zeros(shard_rows, 2208)
-        positions = blocks * 256 * context_ranks
-        window = min(WINDOW_RECORDS, blocks * 256) if (remote or gather_context) else 0
+        positions = blocks * 256 * context_ranks if context_ranks > 1 else 0
+        window = min(WINDOW_RECORDS, blocks * 256) if (context_ranks > 1 and (remote or gather_context)) else 0
         return cls(
             projected, projected[:, :1536], zeros(shard_rows, 1536), projected[:, 1536:2048],
             zeros(total_tokens, 512), zeros(shard_rows, 64, 256), zeros(shard_rows, 64, 512),
             zeros(shard_rows, 64, 512), zeros(shard_rows, 64, 256), zeros(shard_rows, 4096),
             zeros(shard_rows, dtype=torch.int32), index,
             zeros(0, 64, 512), zeros(0, 64, 512), zeros(0, 64, dtype=torch.float32),
-            shared_slab if shared_slab is not None else zeros(positions, 528, dtype=torch.uint8),
+            shared_slab if (shared_slab is not None and context_ranks > 1) else zeros(positions, 528, dtype=torch.uint8),
             zeros(0, 0), zeros(0, 0),
             zeros(context_ranks if window else 0, window * 528, dtype=torch.uint8),
             zeros(context_ranks if window else 0, dtype=torch.int64),
@@ -538,9 +538,9 @@ class PreparedGlmMLA:
         self.row_shard = row_shard_rows is not None
         self.runtime_weights = bool(runtime_weights) if self.row_shard else False
         if self.row_shard:
-            if (mode != "prefill" or context is None or replicated_weights is None
+            if (mode != "prefill" or (context is not None and context.records is None) or replicated_weights is None
                     or rows != row_shard_rows or heads != 64):
-                raise ValueError("row-sharded GLM MLA requires DCP prefill, full 64-head weights/template, and matching shard rows")
+                raise ValueError("row-sharded GLM MLA requires prefill (with DCP records if CP>1), full 64-head weights/template, and matching shard rows")
         active_weights = (
             {**weights, **replicated_weights} if self.row_shard else weights
         )
@@ -627,33 +627,26 @@ class PreparedGlmMLA:
             mode="decode" if mode == "decode" else "extend",
             **({} if context is None else {"return_lse": True, "lse_scale": "natural"}))
         self.end = None
-        if context is None and mode == "prefill" and sm103.is_sm103(source.device):
-            # SM103 prefill dequantizes the request's records into a slab and attends to selected positions.
-            self.end = torch.zeros(1, dtype=torch.int64, device=source.device)
-            self.attention = Sm103PrefillSparseMLA(scratch.absorbed_query, state.cache, scratch.index.physical,
-                scratch.index.selected_lengths, metadata.block_table[0], self.end, scratch.attended, caps=caps,
-                session=session, name=f"{name}.attention", workspace=workspace)
-            return
-        if context is None:
-            # SM103 decode attends through Triton or Cake; b12x's sparse MLA serves SM120/SM121.
-            attend = Sm103SparseMLA if sm103.is_sm103(source.device) else PreparedSparseMLA
-            self.attention = attend(scratch.absorbed_query, state.cache, scratch.index.physical,
-                scratch.visible, scratch.index.selected_lengths, scratch.attended, caps=caps,
-                session=session, name=f"{name}.attention", workspace=workspace)
-            if mode != "prefill" and workspace.overlap:
-                self.query_chain = QueryChain(self.projections["q_b_proj"], self.query_absorption,
-                    scratch.query_residual, scratch.query, scratch.absorbed_query, session=session,
-                    workspace=workspace, parallel_plans=self.indexer.scratch_plans)
-            return
         if self.row_shard:
-            # Row-owned prefill gathers the global latent slab once per chunk and runs all 64 heads
+            if context is None:
+                # CP=1 row-owned prefill attends directly to the rank's replicated local paged cache
+                # with all 64 heads on this rank's owned query rows (promoting b12x sparse MLA to mg_n_hg=2).
+                rs_caps = replace(caps, num_q_heads=64, max_q_rows=rs_s, max_batch=rs_s, mode="extend")
+                self.attention = PreparedSparseMLA(
+                    scratch.absorbed_query[:rs_s], state.cache,
+                    scratch.index.physical[:rs_s], scratch.visible[:rs_s],
+                    scratch.index.selected_lengths[:rs_s], scratch.attended[:rs_s],
+                    caps=rs_caps, session=session, name=f"{name}.attention", workspace=workspace,
+                )
+                return
+            # Row-owned DCP prefill gathers the global latent slab once per chunk and runs all 64 heads
             # directly on this rank's owned query rows (promoting b12x sparse MLA to mg_n_hg=2).
             from .dcp import PreparedContextGather
 
-            slab_caps = sparse_mla.Caps(device=source.device, num_q_heads=64, max_q_rows=rs_s, max_width=2051,
-                softmax_scale=module.scaling, max_batch=rs_s, max_kv_rows=scratch.slab.shape[0],
-                kv_dtype=torch.uint8, head_dim=512, v_head_dim=512, page_size=64,
-                model_type=sparse_mla.ModelType.GLM_NEXT, cache_record_bytes=528, mode="extend")
+            slab_caps = replace(
+                caps, num_q_heads=64, max_q_rows=rs_s, max_batch=rs_s,
+                max_kv_rows=scratch.slab.shape[0], mode="extend", return_lse=False, lse_scale="base2",
+            )
             if scratch.slab.shape[0] != metadata.block_table.shape[1] * context.shards.page_tokens:
                 raise ValueError("GLM prefill slab must hold every position of the prepared context")
             self.context_gather = PreparedContextGather(state, scratch, context, session=session, name=name)
@@ -676,6 +669,24 @@ class PreparedGlmMLA:
             self.slab_shape = tuple(scratch.slab.shape)
             self.records_shape = tuple(scratch.records.shape)
             self.record_counts_shape = tuple(scratch.record_counts.shape)
+            return
+        if context is None and mode == "prefill" and sm103.is_sm103(source.device):
+            # SM103 prefill dequantizes the request's records into a slab and attends to selected positions.
+            self.end = torch.zeros(1, dtype=torch.int64, device=source.device)
+            self.attention = Sm103PrefillSparseMLA(scratch.absorbed_query, state.cache, scratch.index.physical,
+                scratch.index.selected_lengths, metadata.block_table[0], self.end, scratch.attended, caps=caps,
+                session=session, name=f"{name}.attention", workspace=workspace)
+            return
+        if context is None:
+            # SM103 decode attends through Triton or Cake; b12x's sparse MLA serves SM120/SM121.
+            attend = Sm103SparseMLA if sm103.is_sm103(source.device) else PreparedSparseMLA
+            self.attention = attend(scratch.absorbed_query, state.cache, scratch.index.physical,
+                scratch.visible, scratch.index.selected_lengths, scratch.attended, caps=caps,
+                session=session, name=f"{name}.attention", workspace=workspace)
+            if mode != "prefill" and workspace.overlap:
+                self.query_chain = QueryChain(self.projections["q_b_proj"], self.query_absorption,
+                    scratch.query_residual, scratch.query, scratch.absorbed_query, session=session,
+                    workspace=workspace, parallel_plans=self.indexer.scratch_plans)
             return
         if mode == "prefill":
             # Prefill gathers every rank's records of the context into the slab, where a record's index is its
@@ -758,6 +769,8 @@ class PreparedGlmMLA:
         self.writer.cache = self.state.cache
         self.indexer.rebind_pages()
         if getattr(self, "row_shard", False):
+            if self.context is None:
+                self.attention.rebind_cache(self.state.cache)
             return
         if self.context is None:
             self.attention.rebind_cache(self.state.cache)
@@ -928,18 +941,22 @@ class PreparedGlmMLA:
         return self.prepare_query_shard(query_res_sh, weights=weights)
 
     def write_and_gather_pools(self, cache_payload_all, metadata):
-        """Write full-chunk striped DCP caches and gather global C4 pools on main stream."""
+        """Write full-chunk caches and gather global C4 pools on main stream (or return local cache at CP=1)."""
         latent_all = cache_payload_all[:, :512].contiguous()
         norm_key_all = cache_payload_all[:, 512:640].contiguous()
         gate_all = cache_payload_all[:, 640:768].contiguous()
         self.writer(latent_all, metadata.token_slots)
         self.indexer.update_cache(norm_key_all, gate_all, metadata)
+        if self.context is None:
+            return self.indexer.cache, None
         end = (metadata.positions.max() + 1).clamp_min(0).reshape(1)
         global_index_cache = self.indexer.gather_pools(metadata.block_table[0], end)
         return global_index_cache, end
 
     def gather_slab(self, metadata, end):
-        """Gather the global latent KV slab on main stream (preserving DcpAllToAll stream affinity)."""
+        """Gather the global latent KV slab on main stream (or return local paged cache at CP=1)."""
+        if self.context is None:
+            return self.cache
         device = metadata.positions.device
         slab = torch.empty(self.slab_shape, dtype=torch.uint8, device=device)
         if self.context_gather.uses_records:
@@ -952,8 +969,10 @@ class PreparedGlmMLA:
         return slab
 
     def write_and_gather_context(self, cache_payload_all, metadata):
-        """Write full-chunk striped DCP caches and gather global C4 pools + latent slab on main stream."""
+        """Write full-chunk caches and gather global C4 pools + latent slab (or return local caches at CP=1)."""
         global_index_cache, end = self.write_and_gather_pools(cache_payload_all, metadata)
+        if self.context is None:
+            return global_index_cache, self.cache
         order_barrier(end, [global_index_cache])
         slab = self.gather_slab(metadata, end)
         return global_index_cache, slab
@@ -965,16 +984,17 @@ class PreparedGlmMLA:
         return self.select_chain.start(idxq_a, win_a, pos_a, idxq_b, win_b, pos_b,
                                        global_index_cache, dependencies=dependencies)
 
-    def finish_select_shards(self, pending, idxq_a, win_a, pos_a, idxq_b, win_b, pos_b, global_index_cache, dependency):
+    def finish_select_shards(self, pending, idxq_a, win_a, pos_a, idxq_b, win_b, pos_b, global_index_cache,
+                             dependency, *, metadata=None):
         """Join auxiliary C4 selection or run synchronously."""
         if pending is not None:
             return self.select_chain.finish(pending, dependency)
-        return (self.select_shard(idxq_a, win_a, pos_a, global_index_cache),
-                self.select_shard(idxq_b, win_b, pos_b, global_index_cache))
+        return (self.select_shard(idxq_a, win_a, pos_a, global_index_cache, metadata=metadata),
+                self.select_shard(idxq_b, win_b, pos_b, global_index_cache, metadata=metadata))
 
-    def select_shard(self, idx_query_sh, weight_in_sh, positions_sh, global_index_cache):
-        """Select top-k global positions for owned rows."""
-        return self.indexer.select_shard(idx_query_sh, weight_in_sh, positions_sh, global_index_cache)
+    def select_shard(self, idx_query_sh, weight_in_sh, positions_sh, global_index_cache, *, metadata=None):
+        """Select top-k physical (CP=1) or global (DCP) positions for owned rows."""
+        return self.indexer.select_shard(idx_query_sh, weight_in_sh, positions_sh, global_index_cache, metadata=metadata)
 
     def _attend_prepared_slice(self, absorbed_s, physical_s, selected_lengths_s, positions_s, cache, *,
                                weights=None, attach_o=None):

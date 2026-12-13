@@ -14,7 +14,6 @@ from ignition.errors import UsageError
 from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
 from hyperflare_recipes.recipes.kimi3.examples import ExampleArena, declaration_tensor
 from hyperflare_recipes.recipes.kimi3.recipe import _exl3_scope_savings_for
-from hyperflare_recipes.recipes.kimi3.vision import PATCH_CAPACITIES
 from hyperflare_recipes.recipes.kimi31.recipe import RECIPE as KIMI31
 
 
@@ -86,7 +85,15 @@ def test_kimi31_exl3_replacement_inspection_and_csf_rejection(tmp_path):
     with pytest.raises(UsageError, match="--expert-scale-compression csf"):
         planning.fit(KIMI31, resolved.checkpoint, gpus, parameters=csf_params, reserve_bytes=0)
 
-    # TP8/DCP8 EXL3 planning succeeds with kda-all MXFP8 and DSpark draft-body MXFP8.
+    # CLI parameter resolution clears Kimi's default CSF encoding automatically for EXL3 replacements.
+    from ignition.cli import parse_args, preparation
+
+    exl3_args = parse_args(["export", str(ckpt_dir), "--gpus", "0-7", "--max-concurrency", "4"], recipes=(KIMI31,))
+    resolved_exl3_params = preparation.resolve_parameters(resolved, exl3_args)
+    assert resolved_exl3_params.expert_scale_compression.encoding is None
+
+    # TP8/DCP8 EXL3 planning succeeds with kda-all MXFP8 and DSpark draft-body MXFP8
+    # using recipe defaults directly (implicit CSF default falls back to native on EXL3).
     kda_all_params = replace(
         base_params,
         max_concurrency=4,
@@ -97,6 +104,9 @@ def test_kimi31_exl3_replacement_inspection_and_csf_rejection(tmp_path):
     )
     plan = planning.fit(KIMI31, resolved.checkpoint, gpus, parameters=kda_all_params, reserve_bytes=0)
     assert plan.world_size == 8 and plan.pages > 0
+    assert "expert_scale_compression" not in plan.to_dict()
+    assert not any(key == "expert_scale_compression" for key, _, _ in
+                   plan.parameters.manifest_parameters(plan.parameter_context))
 
     kda_input_params = replace(
         kda_all_params,
@@ -157,6 +167,8 @@ def test_example_arena_disjoint_namespaces_validation_and_fallback():
 
 
 def test_vision_patch_capacities_include_full_65536():
+    from hyperflare_recipes.recipes.kimi3.vision import PATCH_CAPACITIES
+
     assert PATCH_CAPACITIES == (256, 1024, 4096, 16384, 65536)
 
 

@@ -718,3 +718,291 @@ def test_kda_split_mxfp8_zero_copy_segment_and_stride_contract(monkeypatch):
     }
     assert bf16_op.zero_copy_segment is True
     assert bf16_op.segment_projected_width == 24768
+
+
+def test_cp1_row_shard_scratch_allocation_and_bounds():
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.glm53 import decoder as decoder_module
+    from hyperflare_recipes.recipes.glm53.indexer import IndexScratch
+    from hyperflare_recipes.recipes.glm53.mla import MLAScratch
+
+    idx_sc = IndexScratch.allocate_row_shard(4096, 1024, 64, torch.device("cpu"), context_ranks=1)
+    assert idx_sc.global_cache is None
+    assert idx_sc.pool_records is None
+    assert idx_sc.pool_counts is None
+    assert idx_sc.page_table.shape == (1, 64)
+    assert idx_sc.query.shape == (1024, 4096)
+    assert idx_sc.normalized_key.shape == (4096, 128)
+
+    mla_sc = MLAScratch.allocate_row_shard(
+        4096, 1024, 64, torch.device("cpu"),
+        context_ranks=1, remote=False, gather_context=False, shared_slab=None,
+    )
+    assert mla_sc.slab.shape == (0, 528)
+    assert mla_sc.records.shape == (0, 0)
+    assert mla_sc.record_counts.shape == (0,)
+    assert mla_sc.output.shape == (1024, 4096)
+    sliced = mla_sc.rows_row_shard(2048, 512)
+    assert sliced.output.shape == (512, 4096)
+    assert sliced.latent.shape == (2048, 512)
+    with pytest.raises(ValueError, match="exceed scratch capacity"):
+        mla_sc.rows_row_shard(4096, 2048)
+
+    shard = TensorParallelShard(0, 4)
+    ex_half = stack.RowShardExchangeScratch.allocate(
+        16384, shard, torch.device("cpu"), blocks=64, context=None, single_segment=False,
+    )
+    assert ex_half.cache_sh.shape == (2048, 768)
+    assert ex_half.cache_full.shape == (8192, 768)
+    assert ex_half.mla_scratch is not None and ex_half.mla_scratch.output.shape == (2048, 4096)
+
+    ex_full = stack.RowShardExchangeScratch.allocate(
+        16384, shard, torch.device("cpu"), blocks=64, context=None, single_segment=True,
+    )
+    assert ex_full.cache_sh.shape == (4096, 768)
+    assert ex_full.cache_full.shape == (16384, 768)
+    assert ex_full.mla_scratch is not None and ex_full.mla_scratch.output.shape == (4096, 4096)
+
+    layer = object.__new__(decoder_module.PreparedGlmLayer)
+    with pytest.raises(ValueError, match="smaller than required"):
+        layer._init_row_shard_mla(
+            None, None, None, None, None, None, None,
+            mode="prefill", collective={}, session=None, name="l0", workspace=None,
+            max_cache_pages=None, context=None, shard_rows=4096, full_tokens=16384,
+            row_shard_buffers=ex_half, pipelined=False, runtime_weights=False,
+        )
+
+
+def test_cp1_indexer_select_shard_rebind_and_select_shard_into_guard(monkeypatch):
+    from hyperflare_recipes.recipes.glm53 import indexer as indexer_module
+
+    idx = object.__new__(indexer_module.PreparedGlmIndexer)
+    idx.context = None
+    idx.row_shard = True
+    idx.row_shard_dcp = False
+    idx.logical = False
+    idx.query_plan = object()
+    idx.expand_plan = object()
+    idx.expand_options = {"pool_size": 4, "block_size": 256, "block_stride_rows": 256, "num_cache_blocks": 8}
+
+    rebound_caches = []
+    selector_calls = []
+
+    class FakeSelector:
+        def rebind_cache(self, cache):
+            rebound_caches.append(cache)
+
+        def __call__(self, q_fp8, weights, page_table, pool_lengths, active_width, *, cache):
+            selector_calls.append((tuple(q_fp8.shape), tuple(page_table.shape), tuple(cache.shape)))
+            return torch.full((q_fp8.shape[0], 512), 7, dtype=torch.int32)
+
+    idx.selectors = (FakeSelector(),)
+    idx.state = SimpleNamespace(cache=torch.zeros((12, 256, 132), dtype=torch.uint8))
+    idx.rebind_pages()
+    assert len(rebound_caches) == 1 and rebound_caches[0].shape[0] == 12
+    assert idx.expand_options["num_cache_blocks"] == 12
+
+    expand_calls = []
+    monkeypatch.setattr(
+        indexer_module.glm_pool, "quantize_queries",
+        lambda q, q_fp8, scales, w, plan=None: (q_fp8.zero_(), scales.zero_()),
+    )
+    monkeypatch.setattr(
+        indexer_module.sparse_mla, "expand_pooled_topk_to_physical_slots",
+        lambda pools, pos, req, bt, phys, sel_len, **kw: (
+            expand_calls.append((tuple(pools.shape), tuple(req.shape), tuple(bt.shape), kw["num_cache_blocks"])),
+            phys.fill_(3),
+            sel_len.fill_(16),
+        ),
+    )
+
+    rows = 16
+    idxq = torch.zeros((rows, 4096), dtype=torch.bfloat16)
+    win = torch.zeros((rows, 32), dtype=torch.bfloat16)
+    pos = torch.arange(rows, dtype=torch.int32)
+    meta = SimpleNamespace(
+        block_table=torch.arange(6, dtype=torch.int32).unsqueeze(0),
+        requests=torch.zeros(64, dtype=torch.int32),
+    )
+
+    with pytest.raises(ValueError, match="requires metadata"):
+        idx.select_shard(idxq, win, pos, idx.state.cache, metadata=None)
+
+    phys, sel_len = idx.select_shard(idxq, win, pos, idx.state.cache, metadata=meta)
+    assert selector_calls == [((rows, 32, 128), (rows, 6), (12, 256 * 132))]
+    assert expand_calls == [((rows, 512), (rows,), (1, 6), 12)]
+    assert torch.equal(phys, torch.full((rows, 2051), 3, dtype=torch.int32))
+    assert torch.equal(sel_len, torch.full((rows,), 16, dtype=torch.int32))
+
+    with pytest.raises(ValueError, match="context-parallel"):
+        idx.select_shard_into(idxq, win, pos, pos, idx.state.cache, None, None, None, phys, sel_len, ())
+
+
+def test_cp1_mla_pipelined_forwards_metadata_and_avoids_snapshot_on_lower_storage():
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from ignition.preparation.compilation import _lower_storage
+    from hyperflare_recipes.recipes.glm53 import decoder as decoder_module
+    from hyperflare_recipes.recipes.glm53 import mla as mla_module
+
+    # 1. Verify write_and_gather_pools / gather_slab / write_and_gather_context return (local_cache, None).
+    mla = object.__new__(mla_module.PreparedGlmMLA)
+    mla.context = None
+    local_kv = torch.zeros((4, 64, 528), dtype=torch.uint8)
+    local_idx = torch.zeros((4, 256, 132), dtype=torch.uint8)
+    mla.cache = local_kv
+    wrote = []
+    mla.writer = lambda latent, slots: wrote.append(("kv", tuple(latent.shape)))
+    mla.indexer = SimpleNamespace(
+        cache=local_idx,
+        update_cache=lambda k, g, meta: wrote.append(("idx", tuple(k.shape), tuple(g.shape))),
+    )
+    meta = SimpleNamespace(
+        token_slots=torch.arange(16, dtype=torch.int32),
+        positions=torch.arange(16, dtype=torch.int32),
+    )
+    payload = torch.zeros((16, 768), dtype=torch.bfloat16)
+    g_idx, end = mla.write_and_gather_pools(payload, meta)
+    assert g_idx is local_idx and end is None
+    assert mla.gather_slab(meta, end) is local_kv
+    assert mla.write_and_gather_context(payload, meta) == (local_idx, local_kv)
+    assert wrote[:2] == [("kv", (16, 512)), ("idx", (16, 128), (16, 128))]
+
+    # 2. Verify _forward_pipelined_row_shard_mla forwards metadata=metadata and skips order_barrier when end is None.
+    layer = object.__new__(decoder_module.PreparedGlmLayer)
+    layer.contiguous_shards = True
+    layer.has_carry = False
+    layer.half_tokens = 8
+    layer.shard_tokens = 2
+    layer.mlp_quarters = False
+    layer.next_row_shard_attention = False
+    layer.defer_post = False
+    layer.steering = None
+    layer.attention_hc = lambda src: (src, src, src, src)
+    layer.mlp_hc = lambda att, res, post, comb: (res, post, comb, att)
+    layer._sync_gather = lambda gather, sh, tok, dependencies=(): torch.cat([sh] * 4, dim=0)
+
+    seen_metadata = []
+    seen_cache_all = []
+
+    class FakePipelinedAttn:
+        def project_shard(self, x):
+            r = x.shape[0]
+            return (torch.zeros((r, 1536), dtype=torch.bfloat16),
+                    torch.zeros((r, 4096), dtype=torch.bfloat16),
+                    torch.zeros((r, 32), dtype=torch.bfloat16),
+                    torch.ones((r, 768), dtype=torch.bfloat16))
+
+        def prepare_query_shard(self, q, weights=None):
+            return torch.zeros((q.shape[0], 64, 576), dtype=torch.bfloat16)
+
+        def start_query_shard(self, q, dependencies=(), weights=None):
+            return None
+
+        def finish_query_shard(self, p, q, dep, weights=None):
+            return self.prepare_query_shard(q, weights=weights)
+
+        def write_and_gather_pools(self, cache_all, metadata):
+            seen_cache_all.append(tuple(cache_all.shape))
+            return local_idx, None
+
+        def start_select_shards(self, *args, **kwargs):
+            return None
+
+        def gather_slab(self, metadata, end):
+            assert end is None
+            return local_kv
+
+        def finish_select_shards(self, p, ia, wa, pa, ib, wb, pb, g_idx, slab, *, metadata=None):
+            seen_metadata.append(metadata)
+            assert metadata is not None
+            r = ia.shape[0]
+            return ((torch.zeros((r, 2051), dtype=torch.int32), torch.zeros(r, dtype=torch.int32)),
+                    (torch.zeros((r, 2051), dtype=torch.int32), torch.zeros(r, dtype=torch.int32)))
+
+        def attend_prepared_shard(self, ab, phys, sel, pos, slab, weights=None):
+            return torch.zeros((ab.shape[0], 4096), dtype=torch.bfloat16)
+
+    layer.attention = FakePipelinedAttn()
+    layer.cr_cache_gather_a = SimpleNamespace(
+        start=lambda sh, tok, dependencies=(): sh,
+        finish=lambda p, dep: torch.cat([p] * 4, dim=0),
+    )
+    layer.cache_gather_b = object()
+    layer.cr_mlp_gather_a = SimpleNamespace(
+        start=lambda sh, tok, dependencies=(): sh,
+        finish=lambda p, dep: torch.cat([p] * 4, dim=0),
+    )
+    layer.mlp_gather_b = object()
+    layer._finish_pipelined_ffn = lambda ffn_a, ffn_b_sh, carries_a, carries_b, **kw: ((ffn_a[:2], ffn_b_sh), None, None)
+
+    src_a = torch.zeros((2, 4096), dtype=torch.bfloat16)
+    src_b = torch.zeros((2, 4096), dtype=torch.bfloat16)
+    pos_a = torch.arange(2, dtype=torch.int32)
+    pos_b = torch.arange(2, 4, dtype=torch.int32)
+    ch_tok = torch.zeros(1, dtype=torch.int32)
+    out, pend = layer._forward_pipelined_row_shard_mla(
+        (src_a, src_b), meta, pos_a=pos_a, pos_b=pos_b, pending_mlp_b=None, channel_token=ch_tok,
+    )
+    assert seen_metadata == [meta]
+    assert seen_cache_all == [(16, 768)]
+    assert len(out) == 2 and pend is None
+
+    # 3. Trace real _forward_pipelined_row_shard_mla + real PreparedGlmMLA.write_and_gather_pools under
+    # make_fx + _lower_storage while reading metadata.positions before and after; zero flare::snapshot allowed.
+    positions_buf = torch.arange(16, dtype=torch.int32)
+    shard_rows_a = torch.arange(2, dtype=torch.int64)
+    shard_rows_b = torch.arange(2, 4, dtype=torch.int64)
+    meta_traced = SimpleNamespace(
+        token_slots=torch.arange(16, dtype=torch.int32),
+        positions=positions_buf,
+    )
+    layer.attention.write_and_gather_pools = mla.write_and_gather_pools
+    layer.attention.gather_slab = mla.gather_slab
+
+    def traced_step():
+        pa = torch.index_select(meta_traced.positions, 0, shard_rows_a)
+        pb = torch.index_select(meta_traced.positions, 0, shard_rows_b)
+        (out_a, out_b), _ = layer._forward_pipelined_row_shard_mla(
+            (src_a, src_b), meta_traced, pos_a=pa, pos_b=pb, pending_mlp_b=None, channel_token=ch_tok,
+        )
+        return out_a, out_b, meta_traced.positions[:2] + pa + pb
+
+    module = make_fx(traced_step, tracing_mode="fake", _allow_non_fake_inputs=True, _disable_torch_fn_metadata_mode=True)()
+    _lower_storage(module)
+    lowered_ops = [
+        node.target._schema.name
+        for node in module.graph.nodes
+        if node.op == "call_function" and isinstance(node.target, torch._ops.OpOverload)
+    ]
+    assert "flare::snapshot" not in lowered_ops
+
+
+def test_bootstrap_pcie_cp1_single_segment_and_dma_downsize():
+    from hyperflare_recipes.recipes.glm53 import bootstrap
+
+    def cfg(*, stream_overlap=True, prompt_logprobs=False, context_parallel=False,
+            row_shard_attention=True, prefill_chunk_size=32768,
+            prefill_capacities=(4096, 8192, 16384, 32768)):
+        return SimpleNamespace(
+            stream_overlap=stream_overlap,
+            prompt_logprobs=prompt_logprobs,
+            context_parallel=context_parallel,
+            row_shard_attention=row_shard_attention,
+            prefill_chunk_size=prefill_chunk_size,
+            prefill_capacities=prefill_capacities,
+        )
+
+    # Single-host PCIe CP=1 with stream_overlap=True and 2*128*W-aligned chunks uses half-sized exchange buffers.
+    assert bootstrap._row_shard_exchange_single_segment(cfg(), 4, spans_hosts=False) is False
+    # Multi-host RoCE, --no-stream-overlap, prompt_logprobs, or 128*W-only chunks (e.g. 12800 at TP4) require full-segment.
+    assert bootstrap._row_shard_exchange_single_segment(cfg(), 4, spans_hosts=True) is True
+    assert bootstrap._row_shard_exchange_single_segment(cfg(stream_overlap=False), 4, spans_hosts=False) is True
+    assert bootstrap._row_shard_exchange_single_segment(cfg(prompt_logprobs=True), 4, spans_hosts=False) is True
+    assert bootstrap._row_shard_exchange_single_segment(
+        cfg(prefill_chunk_size=12800, prefill_capacities=(4096, 8192, 12800)), 4, spans_hosts=False,
+    ) is True
+
+    # Single-host PCIe CP=1 quarter-MLP downsizes DmaAllReduce to 8192 tokens on 32K TP4 chunks.
+    assert bootstrap._pcie_prefill_dma_tokens(cfg(context_parallel=False), 4) == 8192
+    assert bootstrap._pcie_prefill_dma_tokens(cfg(context_parallel=True), 4) == 8192
+    assert bootstrap._pcie_prefill_dma_tokens(cfg(context_parallel=False, stream_overlap=False), 4) == 32768

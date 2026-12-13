@@ -1614,3 +1614,74 @@ def test_prepared_fused_swiglu_down_uses_scratch_arena_and_releases_decl_refs(
         recorded_requests[0].prepare_call(SimpleNamespace(run=lambda *a, **kw: None))
     arena.release_preparation()
     assert arena.nbytes == 0
+
+
+def test_prepared_fused_swiglu_down_provides_benchmark_call_for_multicandidate_racing(
+    monkeypatch,
+):
+    """PreparedFusedSwiGLUDown supplies a representative benchmark_call so multi-candidate plans can race."""
+    from ignition.preparation.scratch import ScratchArena
+
+    rows, width, out_features = 32, 576, 64
+    arena = ScratchArena(torch.device("cpu"), overlap=False)
+    recorded_requests = []
+    session = object()
+    cached_resources = {}
+    monkeypatch.setattr(
+        dense_epilogues,
+        "benchmark_resource",
+        lambda sess, key, factory: cached_resources.setdefault(key, factory()),
+    )
+
+    monkeypatch.setattr(
+        dense_epilogues, "declare", lambda sess, reqs: recorded_requests.extend(reqs)
+    )
+    monkeypatch.setattr(
+        dense_epilogues,
+        "register_finalizer",
+        lambda sess, cb, *, workspace=None: (
+            workspace.register_finalizer(cb)
+            if isinstance(workspace, ScratchArena)
+            else None
+        ),
+    )
+
+    gate_up = torch.zeros((rows, 2 * width), dtype=torch.bfloat16)
+    output = torch.zeros((rows, out_features), dtype=torch.bfloat16)
+    down_w = _fake_mxfp8_linear_weight(out_features, width, padded_in_features=width)
+
+    dense_epilogues.PreparedFusedSwiGLUDown(
+        gate_up,
+        down_w,
+        output,
+        session=session,
+        name="prefill8192.layer0.mlp.down",
+        workspace=arena,
+    )
+    req = recorded_requests[0]
+    assert callable(req.benchmark_call)
+
+    observed = []
+    state = SimpleNamespace(run=lambda *args: observed.append(args))
+    call1 = req.benchmark_call(state)
+    call2 = req.benchmark_call(state)
+    assert call1.produce is not None
+    assert call1.output is not None
+    assert call1.output.shape == output.shape
+    assert call1.output.data_ptr() != output.data_ptr()
+    assert call1.output.data_ptr() == call2.output.data_ptr()
+    assert arena in call1.owners
+
+    call1.produce()
+    call1.run()
+    assert len(observed) == 1
+    trial_gate_up = observed[0][0]
+    assert trial_gate_up.data_ptr() != gate_up.data_ptr()
+    assert torch.all(trial_gate_up == torch.tensor(0.25, dtype=torch.bfloat16))
+    assert observed[0][-1] is call1.output
+
+    arena.finalize()
+    arena.freeze()
+    with pytest.raises(RuntimeError, match="already released"):
+        req.benchmark_call(state)
+    arena.release_preparation()

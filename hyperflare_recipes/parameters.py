@@ -233,10 +233,11 @@ def _compression_help_extra(group: ExpertScaleCompressionParameters, context: Pa
     checkpoint = context.checkpoint
     if checkpoint is None or not checkpoint.scale_compressed_device_bytes:
         return None
+    native_total = checkpoint.device_bytes + checkpoint.expansion_bytes
     notes = []
     for encoding, compressed in checkpoint.scale_compressed_device_bytes.items():
-        if checkpoint.device_bytes > 0 and compressed < checkpoint.device_bytes:
-            saving = 100 * (1 - compressed / checkpoint.device_bytes)
+        if native_total > 0 and compressed < checkpoint.device_bytes:
+            saving = 100 * (checkpoint.device_bytes - compressed) / native_total
             notes.append(f"MODE {encoding}: estimated {saving:.0f}% less resident weight storage; actual savings vary")
         else:
             notes.append(f"MODE: {encoding} (with no MODE selects {encoding}; native disables)")
@@ -264,19 +265,58 @@ class ExpertScaleCompressionParameters(ParameterGroup):
         help_extra=_compression_help_extra,
         status_label=lambda v: f"expert scales {v or 'native'}",
     )
+    # Non-param capability marker: True only for recipe-level defaults that fall back to
+    # native when a checkpoint declares no compressed-scale encoding (e.g. EXL3) or when
+    # offload/shared slabs bypass scale compression.
+    implicit_default: bool = False
+
+    def is_implicit_default(self, context: ParameterContext) -> bool:
+        return self.implicit_default and "--expert-scale-compression" not in context.explicit_flags
+
+    def effective_encoding(self, context: ParameterContext) -> str | None:
+        if self.encoding is None:
+            return None
+        if self.is_implicit_default(context):
+            if not _has_scale_compression(self, context):
+                return None
+            offload = getattr(context.root, "tiered_moe_offload", None)
+            if offload is not None and getattr(offload, "uses_shared_extents", False):
+                return None
+        return self.encoding
+
+    def resolve(self, args: Any, configuration: Any, alias: str,
+                context: ParameterContext) -> ExpertScaleCompressionParameters:
+        resolved = super().resolve(args, configuration, alias, context)
+        if "--expert-scale-compression" in context.explicit_flags:
+            # When enabled_fn is False (e.g. EXL3 replacement parsed against a stock alias),
+            # super().resolve() skips _resolve_fields; honor the explicit CLI value directly
+            # so --expert-scale-compression native resolves to None while explicit csf still
+            # reaches validate() and raises UsageError.
+            raw = getattr(args, "expert_scale_compression", None)
+            if raw == "native":
+                return replace(resolved, encoding=None, implicit_default=False)
+            if raw is not None:
+                return replace(resolved, encoding=raw, implicit_default=False)
+            return replace(resolved, implicit_default=False) if resolved.implicit_default else resolved
+        if (resolved.encoding is not None and resolved.is_implicit_default(context)
+                and not _has_scale_compression(resolved, context)):
+            return replace(resolved, encoding=None, implicit_default=False)
+        return resolved
 
     def validate(self, context: ParameterContext) -> None:
-        if self.encoding is not None:
+        encoding = self.effective_encoding(context)
+        if encoding is not None:
             checkpoint = context.checkpoint
-            if checkpoint is not None and self.encoding not in checkpoint.scale_compressed_device_bytes:
+            if checkpoint is not None and encoding not in checkpoint.scale_compressed_device_bytes:
                 raise UsageError(
-                    f"--expert-scale-compression {self.encoding}: {context.alias} does not prepare this scale encoding"
+                    f"--expert-scale-compression {encoding}: {context.alias} does not prepare this scale encoding"
                 )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        if self.encoding is None or context.recipe is None or context.checkpoint is None or context.world_size is None:
+        encoding = self.effective_encoding(context)
+        if encoding is None or context.recipe is None or context.checkpoint is None or context.world_size is None:
             return weights_bytes
-        compressed_device = context.checkpoint.scale_compressed_device_bytes[self.encoding]
+        compressed_device = context.checkpoint.scale_compressed_device_bytes[encoding]
         spec = None if context.root is None else context.root.speculation
         return context.recipe.base_weights_bytes(
             context.checkpoint, context.world_size, spec, device_bytes=compressed_device,
@@ -581,9 +621,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
         dict_key="offload_predictor",
         scope=ParameterScope.DEPLOYMENT,
         default_label="auto",
-        help="lookahead predictor for tiered MoE offload: auto (use published or provided learned predictor, "
-             "else demand-only), learned (ShadowRecurDepthAttn + Embed-Reshaper), direct (zero-parameter router "
-             "projection), or none (demand-only)",
+        help="lookahead predictor for tiered MoE offload: auto (use recipe default — learned predictor on TP=1 "
+             "when published or provided, or demand-only with published knapsack placement on multi-GPU TrellisMX "
+             "recipes that opt in via default_multi_gpu_predictor='none'), learned (ShadowRecurDepthAttn + "
+             "Embed-Reshaper), direct (zero-parameter router projection), or none (demand-only, no network fetch "
+             "unless --offload-predictor-weights is passed)",
     )
     predictor_weights: str | None = param(
         None,
@@ -609,9 +651,17 @@ class TieredMoeOffloadParameters(ParameterGroup):
     )
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
+    default_multi_gpu_predictor: str | None = None
     default_max_concurrency: int = 4
     default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
+
+    def __post_init__(self) -> None:
+        if self.default_multi_gpu_predictor not in (None, "learned", "direct", "none"):
+            raise ValueError(
+                "default_multi_gpu_predictor must be one of None, 'learned', 'direct', or 'none', "
+                f"got {self.default_multi_gpu_predictor!r}"
+            )
 
     @property
     def uses_shared_extents(self) -> bool:
@@ -619,7 +669,18 @@ class TieredMoeOffloadParameters(ParameterGroup):
         return self.enabled or self.extents_dir is not None
 
     def adjust_resolved(self, root: Any, context: ParameterContext) -> Any:
-        """Apply leaner concurrency and speculative defaults to offload deployments when omitted."""
+        """Apply offload/shared-slab defaults when omitted on resolved deployment parameters."""
+        if self.uses_shared_extents:
+            scale_group = getattr(root, "expert_scale_compression", None)
+            if (
+                isinstance(scale_group, ExpertScaleCompressionParameters)
+                and scale_group.encoding is not None
+                and scale_group.is_implicit_default(context)
+            ):
+                root = replace(
+                    root,
+                    expert_scale_compression=ExpertScaleCompressionParameters(encoding=None),
+                )
         if not self.enabled:
             return root
         if not self.offload_only and context.command == "export":
@@ -653,13 +714,31 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 updates["speculation"] = replace(spec, **spec_updates)
         return replace(root, **updates) if updates else root
 
-    def resolved_predictor_mode(self) -> str:
-        """Resolve ``auto`` to ``learned`` when weights or a published predictor exist, else ``none``."""
+    def resolved_predictor_mode(self, *, world_size: int | None = None) -> str:
+        """Resolve ``auto`` predictor mode for the target tensor-parallel world size.
+
+        When ``world_size > 1`` and the recipe sets ``default_multi_gpu_predictor`` (e.g. ``"none"``
+        for high-residency DeepSeek-V4.1 TrellisMX TP>=2 offload), ``auto`` resolves to that mode
+        while still allowing knapsack priorities from the pinned predictor checkpoint. Otherwise
+        ``auto`` resolves to ``learned`` when weights or a published predictor exist, else ``none``.
+        Explicit ``--offload-predictor`` overrides are always honored.
+        """
         if self.predictor_mode != "auto":
             return self.predictor_mode
+        if world_size is not None and world_size > 1 and self.default_multi_gpu_predictor is not None:
+            return self.default_multi_gpu_predictor
         if self.predictor_weights is not None or self.default_predictor_model is not None:
             return "learned"
         return "none"
+
+    def uses_default_knapsack(self, *, world_size: int | None = None) -> bool:
+        """True when ``auto`` resolved to multi-GPU ``none`` and should still fetch pinned knapsack priorities."""
+        return (
+            self.predictor_mode == "auto"
+            and world_size is not None
+            and world_size > 1
+            and self.default_multi_gpu_predictor == "none"
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -792,7 +871,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
     def status_parts(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
             return ["shared slab extents"] if self.extents_dir is not None else []
-        mode = self.resolved_predictor_mode()
+        mode = self.resolved_predictor_mode(world_size=getattr(context, "world_size", None))
         if not self.offload_only and getattr(context, "command", None) == "export":
             return [f"unified resident + tiered MoE offload ({mode})"]
         return [f"tiered MoE offload ({mode})"]

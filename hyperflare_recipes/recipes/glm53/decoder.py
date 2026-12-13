@@ -192,8 +192,7 @@ class PreparedGlmLayer:
             module.block_type == "indexed_attention"
             and row_shard_attention
             and replicated_attention is not None
-            and context is not None
-            and context.records is not None
+            and (context is None or context.records is not None)
         )
         self.row_shard_kda = (
             module.block_type == "linear_attention"
@@ -389,6 +388,12 @@ class PreparedGlmLayer:
                             pipelined, runtime_weights):
         if row_shard_buffers is None:
             raise ValueError("row-sharded MLA requires shared RowShardExchangeScratch buffers")
+        if (row_shard_buffers.cache_sh.shape[0] < shard_rows
+                or row_shard_buffers.cache_full.shape[0] < full_tokens):
+            raise ValueError(
+                f"RowShardExchangeScratch cache capacity ({row_shard_buffers.cache_sh.shape[0]}, "
+                f"{row_shard_buffers.cache_full.shape[0]}) is smaller than required ({shard_rows}, {full_tokens})"
+            )
         cache_sh = row_shard_buffers.cache_sh[:shard_rows]
         cache_full = row_shard_buffers.cache_full[:full_tokens]
         if pipelined:
@@ -422,8 +427,7 @@ class PreparedGlmLayer:
             and module.block_type == "indexed_attention"
             and row_shard_attention
             and replicated_attention is not None
-            and context is not None
-            and context.records is not None
+            and (context is None or context.records is not None)
         )
         self.row_shard_kda = (
             gathered_input is not None
@@ -651,7 +655,7 @@ class PreparedGlmLayer:
             if p_cur_o is not None and channel_token is not None:
                 order_barrier(idx_query, [channel_token])
             physical, selected_lengths = self.attention.select_shard(
-                idx_query, weight_in, pos_sh, global_index_cache)
+                idx_query, weight_in, pos_sh, global_index_cache, metadata=metadata)
             attach_o = (
                 (lambda dep: weight_gather.attach_o(attn_weights, p_cur_o, dependencies=(physical, dep)))
                 if p_cur_o is not None else None
@@ -982,7 +986,7 @@ class PreparedGlmLayer:
 
         # Shared MLA cache assembly, overlapped QueryChain(B), pool/slab gather, and C4 selection.
         if self.contiguous_shards:
-            w = self.attention.context_ranks
+            w = self.half_tokens // self.shard_tokens
             cache_all = torch.stack(
                 (cache_a_full.view(w, self.shard_tokens, 768),
                  cache_b_full.view(w, self.shard_tokens, 768)), dim=1
@@ -1000,11 +1004,11 @@ class PreparedGlmLayer:
             idxq_a, win_a, pos_a, idxq_b, win_b, pos_b, global_index_cache, dependencies=(absorbed_b,))
         if p_sel is not None:
             order_barrier(end, [absorbed_b, p_sel.outputs[3]])
-        else:
+        elif end is not None:
             order_barrier(end, [global_index_cache])
         slab = self.attention.gather_slab(metadata, end)
         (phys_a, sel_a), (phys_b, sel_b) = self.attention.finish_select_shards(
-            p_sel, idxq_a, win_a, pos_a, idxq_b, win_b, pos_b, global_index_cache, slab)
+            p_sel, idxq_a, win_a, pos_a, idxq_b, win_b, pos_b, global_index_cache, slab, metadata=metadata)
 
         if weight_gather is not None and pending_cur_o is not None:
             attn_weights = weight_gather.attach_o(attn_weights, pending_cur_o, dependencies=(phys_b, slab))

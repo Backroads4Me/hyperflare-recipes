@@ -235,7 +235,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
         resolved_offload = TieredMoeAttachment.resolve_parameters(
-            plan.parameters.tiered_moe_offload, model_tag="glm53", hub_cache=plan.hub_cache,
+            plan.parameters.tiered_moe_offload,
+            model_tag="glm53",
+            hub_cache=plan.hub_cache,
+            world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
@@ -246,8 +249,13 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         # SM103 runs routed experts through trtllm-gen with NVFP4 activations at every size.
         expert_activation="a4" if any(gpu.capability == (10, 3) for gpu in plan.gpus) else "a16",
         # Expanded scales take 2 x 288 x 4096 x 2048 / 16 bytes per routed layer over the ranks: about
-        # 4.9 GB per rank at TP4, which GB10 holds beside its weights, but 9.7 GB at TP2, which it does not.
-        expand_expert_scales=plan.world_size >= 4 or plan.parameters.tiered_moe_offload.uses_shared_extents,
+        # 4.9 GB per rank at TP4 and 9.7 GB at TP2. On SM121 (GB10), keeping inline CSF scales avoids
+        # the 4.9 GB footprint and speeds up higher-concurrency decode (C>=8), trading ~1 ms at 1x4/2x4
+        # and ~1-2% prefill throughput.
+        expand_expert_scales=(
+            (plan.world_size >= 4 and not any(gpu.capability == (12, 1) for gpu in plan.gpus))
+            or plan.parameters.tiered_moe_offload.uses_shared_extents
+        ),
     )
     # A refusal or a failed template download is reported here, before any rank starts, so that its guidance
     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.

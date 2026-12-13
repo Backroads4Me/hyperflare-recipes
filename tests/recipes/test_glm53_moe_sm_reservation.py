@@ -136,15 +136,16 @@ def test_glm53_serial_layer_reserves_sms_for_next_layer_async_roce(
 
 
 @pytest.mark.parametrize(
-    ("kda_fits", "has_context_records"),
+    ("kda_fits", "context_mode"),
     [
-        pytest.param(True, False, id="kda-only"),
-        pytest.param(False, True, id="mla-only"),
-        pytest.param(True, True, id="both"),
+        pytest.param(True, "dcp_no_records", id="kda-only"),
+        pytest.param(False, "dcp", id="mla-only"),
+        pytest.param(True, "dcp", id="both-dcp"),
+        pytest.param(True, "cp1", id="both-cp1"),
     ],
 )
 def test_glm53_stack_passes_next_row_shard_attention_per_layer(
-    monkeypatch, kda_fits, has_context_records,
+    monkeypatch, kda_fits, context_mode,
 ):
     tokens = 4096
     world = 4
@@ -239,10 +240,13 @@ def test_glm53_stack_passes_next_row_shard_attention_per_layer(
         token_ids=torch.arange(tokens), sample_indices=torch.zeros(1, dtype=torch.int64),
         recurrent=recurrent, indexed=None,
     )
-    context = (
-        SimpleNamespace(records=object(), shards=SimpleNamespace(world=world), remote=True)
-        if has_context_records else None
-    )
+    if context_mode == "dcp":
+        context = SimpleNamespace(records=object(), shards=SimpleNamespace(world=world), remote=True)
+    elif context_mode == "dcp_no_records":
+        context = SimpleNamespace(records=None, shards=SimpleNamespace(world=world), remote=True)
+    else:
+        context = None
+    mla_enabled = context_mode in ("dcp", "cp1")
 
     recorded = []
 
@@ -262,7 +266,7 @@ def test_glm53_stack_passes_next_row_shard_attention_per_layer(
     )
 
     expected_cur = [
-        (has_context_records and bt == "indexed_attention") or (kda_fits and bt != "indexed_attention")
+        (mla_enabled and bt == "indexed_attention") or (kda_fits and bt != "indexed_attention")
         for bt in block_types
     ]
     expected_next = [*expected_cur[1:], False]
@@ -270,10 +274,10 @@ def test_glm53_stack_passes_next_row_shard_attention_per_layer(
     assert [nxt for _, nxt in recorded] == expected_next
     # Explicitly verify cross-type boundary (layer 3 is MLA, layer 4 is KDA; layer 2 is KDA, layer 3 is MLA)
     # and final layer (index == n_layers - 1, where next_row_shard_attention is always False).
-    if kda_fits and not has_context_records:
+    if kda_fits and not mla_enabled:
         assert recorded[3] == (False, True)
         assert recorded[-1] == (True, False)
-    elif has_context_records and not kda_fits:
+    elif mla_enabled and not kda_fits:
         assert recorded[2] == (False, True)
         assert recorded[-1] == (False, False)
     else:
