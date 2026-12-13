@@ -904,12 +904,97 @@ __global__ void tiered_moe_init_varrate_kernel(
             }
             slack_fill_ram(1);
         } else {
-            // Disjoint small RAM extension: hold cold experts not in VRAM.
+            // Disjoint small RAM extension: hold cold experts not in VRAM, reserving per-(layer, rate)
+            // clean-ring swap slots when headroom exists so hot cold experts dynamically promote into
+            // persistent VRAM via DEV_TO_HOST demotion without evicting victims to NVMe.
             uint64_t rem_bytes_total = (total_model_bytes > vram_used_bytes) ? (total_model_bytes - vram_used_bytes) : 0ULL;
             int64_t rem_exp_total = total_exp - total_persist_vram_slots;
             if (rem_bytes_total > 0) {
-                if (host_pool_bytes >= rem_bytes_total && rem_exp_total <= max_ram_slots) {
-                    // 100% of non-VRAM cold experts fit in Host RAM: zero NVMe misses in steady state.
+                auto calc_clean = [&](bool minimal, int64_t& out_slots, uint64_t& out_bytes) {
+                    out_slots = 0;
+                    out_bytes = 0;
+                    for (int l = 0; l < L; ++l) {
+                        int64_t rate_tot[MAX_RATES];
+                        for (int r = 0; r < num_rates; ++r) rate_tot[r] = 0;
+                        for (int e = 0; e < E; ++e) rate_tot[expert_rate_all[l * E + e]] += 1;
+                        for (int r = 0; r < num_rates; ++r) {
+                            int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+                            int64_t cl = (rate_tot[r] > vc)
+                                ? (minimal ? ((vc >= 4) ? int64_t{1} : int64_t{0}) : varrate_excl_clean_ring(vc))
+                                : int64_t{0};
+                            out_slots += cl;
+                            out_bytes += static_cast<uint64_t>(cl) * static_cast<uint64_t>(rate_bytes[r]);
+                        }
+                    }
+                };
+                int64_t full_clean_slots = 0;
+                uint64_t full_clean_bytes = 0;
+                calc_clean(false, full_clean_slots, full_clean_bytes);
+                int64_t min_clean_slots = 0;
+                uint64_t min_clean_bytes = 0;
+                calc_clean(true, min_clean_slots, min_clean_bytes);
+
+                const bool fit_full_clean = (full_clean_slots > 0)
+                    && (host_pool_bytes >= rem_bytes_total + 2ULL * full_clean_bytes)
+                    && (rem_exp_total + 2 * full_clean_slots <= max_ram_slots);
+                const bool fit_min_clean = (!fit_full_clean)
+                    && (min_clean_slots > 0)
+                    && (host_pool_bytes >= rem_bytes_total + 2ULL * min_clean_bytes)
+                    && (rem_exp_total + 2 * min_clean_slots <= max_ram_slots);
+
+                if (fit_full_clean || fit_min_clean) {
+                    // Full-fit exclusive 2-level disjoint tier:
+                    // 1) Demote lowest-priority `cl` VRAM experts per active (l, r) so `cl` VRAM slots
+                    //    start empty as DEV_TO_HOST swap targets.
+                    // 2) Pre-warm 100% of non-VRAM experts into Host RAM (zero NVMe misses ever).
+                    // 3) Append `cl` empty Host RAM clean-ring slots per active (l, r) so every
+                    //    DEV_TO_HOST demotion lands in an empty RAM slot without evicting to NVMe.
+                    for (int l = 0; l < L; ++l) {
+                        int64_t rate_tot[MAX_RATES];
+                        int64_t to_demote[MAX_RATES];
+                        for (int r = 0; r < num_rates; ++r) {
+                            rate_tot[r] = 0;
+                            to_demote[r] = 0;
+                        }
+                        for (int e = 0; e < E; ++e) rate_tot[expert_rate_all[l * E + e]] += 1;
+                        for (int r = 0; r < num_rates; ++r) {
+                            int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+                            if (rate_tot[r] > vc) {
+                                to_demote[r] = fit_full_clean
+                                    ? varrate_excl_clean_ring(vc)
+                                    : ((vc >= 4) ? int64_t{1} : int64_t{0});
+                            }
+                        }
+                        for (int i = E - 1; i >= 0; --i) {
+                            int e = priority_order[l * E + i];
+                            int idx = l * E + e;
+                            if ((admit_score[idx] & 2) == 0) continue;
+                            int r = expert_rate_all[idx];
+                            if (to_demote[r] > 0) {
+                                admit_score[idx] &= ~2;
+                                to_demote[r] -= 1;
+                            }
+                        }
+                    }
+                    fill_all_ram(2);
+                    for (int l = 0; l < L; ++l) {
+                        int64_t rate_tot[MAX_RATES];
+                        for (int r = 0; r < num_rates; ++r) rate_tot[r] = 0;
+                        for (int e = 0; e < E; ++e) rate_tot[expert_rate_all[l * E + e]] += 1;
+                        for (int r = 0; r < num_rates; ++r) {
+                            int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+                            int64_t cl = (rate_tot[r] > vc)
+                                ? (fit_full_clean ? varrate_excl_clean_ring(vc) : ((vc >= 4) ? int64_t{1} : int64_t{0}))
+                                : int64_t{0};
+                            if (cl > 0) {
+                                m_r_ram_cap(dir_meta, L, num_rates, l, r) += cl;
+                                total_ram_slots += cl;
+                                ram_used_bytes += static_cast<uint64_t>(cl) * static_cast<uint64_t>(rate_bytes[r]);
+                            }
+                        }
+                    }
+                } else if (host_pool_bytes >= rem_bytes_total && rem_exp_total <= max_ram_slots) {
+                    // Tight full-fit without clean-ring headroom: 100% of non-VRAM cold experts fit in Host RAM.
                     fill_all_ram(2);
                 } else {
                     for (int l = 0; l < L; ++l) {
@@ -940,6 +1025,43 @@ __global__ void tiered_moe_init_varrate_kernel(
                     }
                     // Greedy slack pass so floor() rounding never leaves usable disjoint RAM idle.
                     slack_fill_ram(3);
+                    // Reserve per-(layer, rate) empty VRAM clean-ring swap slots for partial disjoint
+                    // RAM too (re-selecting top `rc` non-VRAM experts into RAM so demoted VRAM experts
+                    // stay in Host RAM rather than inverting priority to NVMe).
+                    for (int l = 0; l < L; ++l) {
+                        int64_t v_dem[MAX_RATES];
+                        int64_t r_want[MAX_RATES];
+                        bool any_dem = false;
+                        for (int r = 0; r < num_rates; ++r) {
+                            int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+                            int64_t rc = m_r_ram_cap(dir_meta, L, num_rates, l, r);
+                            int64_t cl = (vc >= 4 && rc >= 2) ? min(varrate_excl_clean_ring(vc), rc / 2) : int64_t{0};
+                            v_dem[r] = cl;
+                            r_want[r] = (cl > 0) ? rc : int64_t{0};
+                            if (cl > 0) any_dem = true;
+                        }
+                        if (!any_dem) continue;
+                        for (int i = E - 1; i >= 0; --i) {
+                            int e = priority_order[l * E + i];
+                            int idx = l * E + e;
+                            int r = expert_rate_all[idx];
+                            if (r_want[r] > 0) admit_score[idx] &= ~1;
+                            if ((admit_score[idx] & 2) != 0 && v_dem[r] > 0) {
+                                admit_score[idx] &= ~2;
+                                v_dem[r] -= 1;
+                            }
+                        }
+                        for (int i = 0; i < E; ++i) {
+                            int e = priority_order[l * E + i];
+                            int idx = l * E + e;
+                            if ((admit_score[idx] & 2) != 0) continue;
+                            int r = expert_rate_all[idx];
+                            if (r_want[r] > 0) {
+                                admit_score[idx] |= 1;
+                                r_want[r] -= 1;
+                            }
+                        }
+                    }
                 }
             }
         }

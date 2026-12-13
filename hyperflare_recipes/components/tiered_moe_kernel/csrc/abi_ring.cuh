@@ -378,6 +378,30 @@ __device__ __forceinline__ int64_t excl_clean_ring(int64_t vcap) {
     return (vcap >= 16) ? min(int64_t{8}, vcap / 8) : ((vcap >= 8) ? int64_t{2} : int64_t{0});
 }
 
+__device__ __forceinline__ int64_t varrate_excl_clean_ring(int64_t vr_cap) {
+    return (vr_cap >= 64) ? int64_t{4}
+        : ((vr_cap >= 16) ? int64_t{2}
+        : ((vr_cap >= 4) ? int64_t{1} : int64_t{0}));
+}
+
+// Exact zero-ABI detector for variable-rate disjoint RAM mode (`!ram_inclusive`):
+// `tiered_moe_init_varrate_kernel` sets `ram_inclusive = true` iff `host_pool_bytes >= vram_used_bytes`
+// and `max_ram_slots >= bypass_base`, in which case `vram_slot_byte_off[bypass_base] == vram_used_bytes`
+// and `dir_meta[4] >= bypass_base`.
+__device__ __forceinline__ bool is_varrate_disjoint_pool(
+    const ControlHeader* hdr,
+    const int64_t* dir_meta,
+    const int64_t* vram_slot_byte_off
+) {
+    if (vram_slot_byte_off == nullptr || dir_meta[12] != 0) return false;
+    const int64_t bypass_base = dir_meta[5];
+    const int64_t bypass_cap = dir_meta[6];
+    const int64_t total_ram = dir_meta[4];
+    if (bypass_base <= 0 || bypass_cap <= 0 || total_ram <= 0) return false;
+    return (hdr->host_pool_bytes < static_cast<uint64_t>(vram_slot_byte_off[bypass_base]))
+        || (total_ram < bypass_base);
+}
+
 __device__ __forceinline__ bool is_exclusive_ram_layer(int64_t vcap, int64_t rcap, int E) {
     return rcap > 0 && rcap < E && vcap > 0;
 }
@@ -493,6 +517,44 @@ __device__ __forceinline__ uint32_t comp_group_slot(
     }
     const uint32_t bg_len = comp_slots - half;
     return half + ((base - half + k) % bg_len);
+}
+
+// Non-blocking pre-check that `count` contiguous completion slots in `priority`'s partition are
+// free and error-free before committing a paired H2D + D2H exclusive swap.
+__device__ __forceinline__ bool comp_group_ready(
+    const uint64_t* comp,
+    uint32_t comp_slots,
+    bool is_dev,
+    const int64_t* dir_meta,
+    const uint64_t* comp_slot_expected,
+    uint32_t count,
+    uint32_t priority
+) {
+    const uint32_t half = comp_slots >> 1;
+    const uint32_t part_len = (priority == PRIO_DEMAND) ? half : (comp_slots - half);
+    if (count > part_len) return false;
+    if (comp == nullptr) return true;
+    const uint64_t packed = static_cast<uint64_t>(dir_meta[11]);
+    uint32_t cur = (priority == PRIO_DEMAND)
+        ? static_cast<uint32_t>(packed & 0xffffffffULL)
+        : static_cast<uint32_t>(packed >> 32);
+    if (cur >= part_len) cur = 0;
+    const uint32_t base = (priority == PRIO_DEMAND) ? cur : (half + cur);
+    const uint64_t cur_cookie = static_cast<uint64_t>(dir_meta[9]);
+    const uint64_t cur_gen_mask = cur_cookie & 0x7fffff0000000000ULL;
+    for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t slot = comp_group_slot(comp_slots, base, k);
+        const uint64_t val = ld_comp_u64(comp + slot, is_dev);
+        if (comp_is_error(val)) return false;
+        if (comp_slot_expected != nullptr) {
+            const uint64_t prev = comp_slot_expected[slot];
+            if (prev > 0 && ((prev & 0x7fffff0000000000ULL) == cur_gen_mask)
+                && prev <= cur_cookie && val < prev) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Reserve `n_cmds` contiguous completion slots in the priority partition (`[0, half)` for

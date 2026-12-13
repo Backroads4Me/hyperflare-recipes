@@ -412,7 +412,11 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int64_t vbase = s_vbase;
     const int64_t rbase = s_rbase;
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
-    const bool exclusive_ram = (!is_varrate_pool) && is_exclusive_ram_layer(vcap, rcap, E);
+    const bool varrate_disjoint = is_varrate_disjoint_pool(hdr, dir_meta, vram_slot_byte_off);
+    const bool varrate_full_fit = varrate_disjoint && (vcap + rcap > E);
+    const bool exclusive_ram = is_varrate_pool
+        ? (varrate_disjoint && vcap > 0 && rcap > 0)
+        : is_exclusive_ram_layer(vcap, rcap, E);
 
     for (int i = tid; i < vcap; i += 256) {
         int32_t s = static_cast<int32_t>(vbase + i);
@@ -497,7 +501,6 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         const int u = s_miss_u[m];
         const int e = s_active_e[u];
         const int idx = layer * E + e;
-        const bool use_excl_d2h = (exclusive_ram && vcap >= 8 && tile_start < 0);
         const int erate = var_rate ? expert_rate_all[idx] : 0;
         const int64_t vr_base = var_rate ? m_r_vram_base(dir_meta, L_meta, num_rates, layer, erate) : vbase;
         const int vr_cap = var_rate ? static_cast<int>(min(m_r_vram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : vcap;
@@ -505,6 +508,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         const int64_t rr_base = var_rate ? m_r_ram_base(dir_meta, L_meta, num_rates, layer, erate) : rbase;
         const int rr_cap = var_rate ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : rcap;
         const int rr_off = static_cast<int>(rr_base - rbase);
+        const bool use_excl_d2h = (!is_varrate_pool)
+            ? (exclusive_ram && vcap >= 8 && tile_start < 0)
+            : (varrate_disjoint && vr_cap >= 4 && rr_cap >= 2 && tile_start < 0);
 
         if (tid == 0) {
             if (ram_slot[idx] < 0 && ram_inflight_slot[idx] >= 0) {
@@ -562,8 +568,10 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             bool do_excl_d2h_demote = false;
 
             if (use_excl_d2h) {
-                if (rslot_cur >= 0 && best_vi >= 0 && best_vv == 0ULL && vic_vi >= 0 && best_ri >= 0
-                    && vram_owner[vr_base + vic_vi] >= 0) {
+                const bool admit_ok = (!is_varrate_pool) || (admit_score[idx] >= ADMIT_THRESHOLD);
+                const bool ram_slot_ok = (best_ri >= 0) && (!varrate_full_fit || best_rv == 0ULL);
+                if (rslot_cur >= 0 && admit_ok && best_vi >= 0 && best_vv == 0ULL
+                    && vic_vi >= 0 && ram_slot_ok && vram_owner[vr_base + vic_vi] >= 0) {
                     dst_vram = static_cast<int32_t>(vr_base + best_vi);
                     dst_vi = vr_off + best_vi;
                     do_excl_d2h_demote = true;
