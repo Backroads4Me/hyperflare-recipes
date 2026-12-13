@@ -571,10 +571,11 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             } else {
                 const int32_t vic_e = (best_vi >= 0) ? vram_owner[vr_base + best_vi] : -1;
                 const bool vic_has_ram = (vic_e < 0) || (ram_slot[layer * E + vic_e] >= 0);
-                // Cache-preservation invariant: when a disjoint non-exclusive RAM tier and bypass
-                // ring are present, never promote a miss by evicting a VRAM-only expert to NVMe;
-                // stream through bypass instead so VRAM + RAM remain 100% NVMe-free when they fit.
-                const bool can_evict_vram = (rcap == 0) || (bypass_cap == 0) || vic_has_ram;
+                // Cache-preservation invariant (variable-rate pools): when a non-exclusive RAM tier
+                // for this rate bucket and a bypass ring are present, never promote a miss by evicting
+                // a VRAM-only expert to NVMe; stream through bypass instead so VRAM + RAM remain 100%
+                // NVMe-free when they fit. Fixed-rate pools retain their own exclusive/LRU paths.
+                const bool can_evict_vram = (!is_varrate_pool) || (rr_cap == 0) || (bypass_cap == 0) || vic_has_ram;
                 const bool want_promote = (vr_cap > 0) && (tile_start < 0) && can_evict_vram && (
                     (bypass_cap == 0) || (admit_score[idx] >= ADMIT_THRESHOLD)
                 );

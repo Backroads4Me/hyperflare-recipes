@@ -5490,32 +5490,33 @@ def test_trellis_p8_multi_cta_unpack_no_flag_race_cuda(kernel_mod, enable_ram_wr
 
 def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kernel_mod):
     """Disjoint variable-rate RAM (`host_pool_bytes < vram_used_bytes`) places 100% of cold experts
-    in Host RAM when `vram + ram >= model` and never evicts VRAM-only hot experts straight to NVMe
-    on repeated cold misses (routing them through the bypass ring with zero DISK_TO_DEV)."""
+    in Host RAM without floor() leakage when `vram + ram >= model`, fills partial slack cleanly,
+    never evicts VRAM-only hot experts straight to NVMe on misses or speculative prefetch, and
+    preserves 2-tier promotion for any rate sub-bucket with `rr_cap == 0`."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = torch.device("cuda:0")
     mod = kernel_mod
     compute_stream = torch.cuda.Stream(device=device)
 
-    L, E = 2, 16
-    s_active = 4
     rate_list = [4096, 8192]
-    expert_rates = [(l + e) % 2 for l in range(L) for e in range(E)]
     num_rates = len(rate_list)
     max_slab = max(rate_list)
-    gen = torch.Generator().manual_seed(4242)
-    disk_extents = [
-        torch.randint(1, 255, (rate_list[expert_rates[idx]],), dtype=torch.uint8, generator=gen)
-        for idx in range(L * E)
-    ]
-    total_model_bytes = sum(rate_list[r] for r in expert_rates)  # 32 experts -> 16*4K + 16*8K = 192 KiB
 
-    # Case 1: Full-fit disjoint RAM (~65% VRAM + ~35% RAM >= model, host_pool_bytes < vram_used_bytes).
-    # Bypass takes s_active * max_slab = 32 KiB; persistent VRAM = 128 KiB (~67% of 192 KiB);
-    # Host RAM = 80 KiB (< 128 KiB so ram_inclusive=False, yet >= 64 KiB remaining cold bytes).
-    dev_pool_bytes = s_active * max_slab + 128 * 1024
-    host_pool_bytes = 80 * 1024
+    # Case 1: Full-fit disjoint RAM at the exact IEEE-754 floor() boundary (`L=3, E=16`).
+    # Persistent VRAM = 192 KiB (64 KiB/layer -> 11 experts/layer, leaving exact need_l = 32 KiB/layer,
+    # rem_bytes_total = 96 KiB). With host_pool_bytes == 96 KiB (< 192 KiB so ram_inclusive=False),
+    # proportional floor((32768.0/98304.0)*98304.0) == 32767 < 32768 would strand cold experts on disk
+    # without the full-fit fast path.
+    L1, E1, s_active1 = 3, 16, 4
+    expert_rates1 = [(l + e) % 2 for l in range(L1) for e in range(E1)]
+    gen1 = torch.Generator().manual_seed(4242)
+    disk_extents1 = [
+        torch.randint(1, 255, (rate_list[expert_rates1[idx]],), dtype=torch.uint8, generator=gen1)
+        for idx in range(L1 * E1)
+    ]
+    dev_pool_bytes1 = s_active1 * max_slab + 192 * 1024
+    host_pool_bytes1 = 96 * 1024
     (
         control,
         device_pool,
@@ -5529,23 +5530,23 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         active,
     ) = _alloc_varrate_harness(
         device=device,
-        L=L,
-        E=E,
+        L=L1,
+        E=E1,
         num_rates=num_rates,
-        device_pool_bytes=dev_pool_bytes,
-        s_active=s_active,
+        device_pool_bytes=dev_pool_bytes1,
+        s_active=s_active1,
     )
-    expert_rate_all = torch.tensor(expert_rates, dtype=torch.int32, device=device)
+    expert_rate_all1 = torch.tensor(expert_rates1, dtype=torch.int32, device=device)
     rate_bytes_t = torch.tensor(rate_list, dtype=torch.int64, device=device)
-    layer_w13_base = torch.zeros((2 * E,), dtype=torch.int64, device=device)
-    layer_w2_base = torch.zeros((E,), dtype=torch.int64, device=device)
+    layer_w13_base1 = torch.zeros((2 * E1,), dtype=torch.int64, device=device)
+    layer_w2_base1 = torch.zeros((E1,), dtype=torch.int64, device=device)
 
     worker = _VarRateHostTransferWorker(
         control=control,
         device_pool=device_pool,
         device_completions=state[1],
-        disk_extents=disk_extents,
-        host_pool_bytes=host_pool_bytes,
+        disk_extents=disk_extents1,
+        host_pool_bytes=host_pool_bytes1,
     )
     worker.start()
     try:
@@ -5553,11 +5554,11 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
             mod.tiered_moe_init_varrate(
                 state[0], state[1], state[2],
                 layer_weights, priority_order,
-                expert_rate_all, rate_bytes_t,
+                expert_rate_all1, rate_bytes_t,
                 vram_slot_byte_off, ram_slot_byte_off,
                 *state[3:],
                 status_out,
-                L, E, num_rates, L * E, L * E, s_active, s_active,
+                L1, E1, num_rates, L1 * E1, L1 * E1, s_active1, s_active1,
                 *canon_meta,
             )
         compute_stream.synchronize()
@@ -5566,15 +5567,15 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
 
         init_vram = state[3].cpu().tolist()
         init_ram = state[4].cpu().tolist()
-        vram_only_l0 = [e for e in range(E) if init_vram[e] >= 0 and init_ram[e] < 0]
-        ram_only_l0 = [e for e in range(E) if init_vram[e] < 0 and init_ram[e] >= 0]
-        disk_only = [idx for idx in range(L * E) if init_vram[idx] < 0 and init_ram[idx] < 0]
+        vram_only_l0 = [e for e in range(E1) if init_vram[e] >= 0 and init_ram[e] < 0]
+        ram_only_l0 = [e for e in range(E1) if init_vram[e] < 0 and init_ram[e] >= 0]
+        disk_only = [idx for idx in range(L1 * E1) if init_vram[idx] < 0 and init_ram[idx] < 0]
         assert len(vram_only_l0) >= 8, f"expected >=8 hot VRAM-only experts, got {vram_only_l0}"
         assert len(ram_only_l0) >= 2, f"expected >=2 cold RAM-only experts, got {ram_only_l0}"
         assert disk_only == [], f"all non-VRAM experts must fit in disjoint RAM, left on disk: {disk_only}"
 
         # Drive 10 consecutive demand misses on cold RAM-only experts so admit_score exceeds
-        # ADMIT_THRESHOLD (4). Every miss must stream HOST_TO_DEV -> bypass with ZERO DISK_TO_DEV
+        # ADMIT_THRESHOLD (2). Every miss must stream HOST_TO_DEV -> bypass with ZERO DISK_TO_DEV
         # and ZERO eviction of hot VRAM-only experts.
         cmds_before = len(worker.commands_seen)
         disk_misses_before = int(state[2][15].item())
@@ -5589,28 +5590,28 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
                 mod.tiered_moe_demand_and_remap(
                     *state,
                     r_ids, r_wts, None, out_ids, out_wts, *active[:5],
-                    0, E, s_active, -1, -1,
+                    0, E1, s_active1, -1, -1,
                     canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
                     canon_meta[4], canon_meta[5], active[5],
                     0, 0, 0, None,
-                    vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t, num_rates, 1,
+                    vram_slot_byte_off, ram_slot_byte_off, expert_rate_all1, rate_bytes_t, num_rates, 1,
                 )
                 mod.tiered_moe_wait_and_bind_p8(
                     state[0], state[1], state[2],
                     state[3], state[4], state[5], state[6], state[9], state[10],
                     state[13], state[16], state[18], state[20],
                     active[0], active[1], active[2], active[3], active[4],
-                    vram_slot_byte_off, expert_rate_all, rate_bytes_t,
-                    layer_w13_base, layer_w2_base,
-                    0, E,
+                    vram_slot_byte_off, expert_rate_all1, rate_bytes_t,
+                    layer_w13_base1, layer_w2_base1,
+                    0, E1,
                     canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
                     canon_meta[4], canon_meta[5], active[5],
                 )
             compute_stream.synchronize()
             for e in cold_probe:
-                off = int(layer_w13_base[2 * e].item()) * 4
-                nb = rate_list[expert_rates[e]]
-                assert torch.equal(device_pool[off : off + nb].cpu(), disk_extents[e]), (
+                off = int(layer_w13_base1[2 * e].item()) * 4
+                nb = rate_list[expert_rates1[e]]
+                assert torch.equal(device_pool[off : off + nb].cpu(), disk_extents1[e]), (
                     f"step {step} cold expert {e} bytes mismatch in bypass slot"
                 )
         worker.wait_idle()
@@ -5634,20 +5635,20 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
             mod.tiered_moe_demand_and_remap(
                 *state,
                 r_ids, r_wts, None, out_ids, out_wts, *active[:5],
-                0, E, s_active, -1, -1,
+                0, E1, s_active1, -1, -1,
                 canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
                 canon_meta[4], canon_meta[5], active[5],
                 0, 0, 0, None,
-                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t, num_rates, 1,
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all1, rate_bytes_t, num_rates, 1,
             )
             mod.tiered_moe_wait_and_bind_p8(
                 state[0], state[1], state[2],
                 state[3], state[4], state[5], state[6], state[9], state[10],
                 state[13], state[16], state[18], state[20],
                 active[0], active[1], active[2], active[3], active[4],
-                vram_slot_byte_off, expert_rate_all, rate_bytes_t,
-                layer_w13_base, layer_w2_base,
-                0, E,
+                vram_slot_byte_off, expert_rate_all1, rate_bytes_t,
+                layer_w13_base1, layer_w2_base1,
+                0, E1,
                 canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
                 canon_meta[4], canon_meta[5], active[5],
             )
@@ -5658,10 +5659,19 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         worker.stop()
         control.close()
 
-    # Case 2: Partial disjoint RAM (`VRAM + RAM < model`, 128 KiB VRAM + 40 KiB RAM = 168 KiB < 192 KiB).
-    # Verify slack-fill uses leftover RAM bytes cleanly (zero wasted slack >= min rate_bytes)
-    # and misses on RAM-backed cold experts still never evict VRAM-only hot experts to NVMe.
-    host_pool_partial = 40 * 1024
+    # Case 2: Partial disjoint RAM (`L=2, E=16`, 128 KiB VRAM + 44 KiB RAM = 172 KiB < 192 KiB).
+    # Proportional budget_l = 22 KiB packs only 20 KiB/layer (40 KiB total), leaving 4 KiB >= min_disk_rate
+    # stranded unless the greedy slack pass runs. Also verify RAM-backed cold misses stream through bypass
+    # without evicting VRAM-only hot experts.
+    L2, E2, s_active2 = 2, 16, 4
+    expert_rates2 = [(l + e) % 2 for l in range(L2) for e in range(E2)]
+    gen2 = torch.Generator().manual_seed(4243)
+    disk_extents2 = [
+        torch.randint(1, 255, (rate_list[expert_rates2[idx]],), dtype=torch.uint8, generator=gen2)
+        for idx in range(L2 * E2)
+    ]
+    dev_pool_bytes2 = s_active2 * max_slab + 128 * 1024
+    host_pool_partial = 44 * 1024
     (
         control2,
         device_pool2,
@@ -5675,17 +5685,20 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         active2,
     ) = _alloc_varrate_harness(
         device=device,
-        L=L,
-        E=E,
+        L=L2,
+        E=E2,
         num_rates=num_rates,
-        device_pool_bytes=dev_pool_bytes,
-        s_active=s_active,
+        device_pool_bytes=dev_pool_bytes2,
+        s_active=s_active2,
     )
+    expert_rate_all2 = torch.tensor(expert_rates2, dtype=torch.int32, device=device)
+    layer_w13_base2 = torch.zeros((2 * E2,), dtype=torch.int64, device=device)
+    layer_w2_base2 = torch.zeros((E2,), dtype=torch.int64, device=device)
     worker2 = _VarRateHostTransferWorker(
         control=control2,
         device_pool=device_pool2,
         device_completions=state2[1],
-        disk_extents=disk_extents,
+        disk_extents=disk_extents2,
         host_pool_bytes=host_pool_partial,
     )
     worker2.start()
@@ -5694,11 +5707,11 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
             mod.tiered_moe_init_varrate(
                 state2[0], state2[1], state2[2],
                 layer_weights2, priority_order2,
-                expert_rate_all, rate_bytes_t,
+                expert_rate_all2, rate_bytes_t,
                 vram_slot_byte_off2, ram_slot_byte_off2,
                 *state2[3:],
                 status_out2,
-                L, E, num_rates, L * E, L * E, s_active, s_active,
+                L2, E2, num_rates, L2 * E2, L2 * E2, s_active2, s_active2,
                 *canon_meta2,
             )
         compute_stream.synchronize()
@@ -5707,16 +5720,326 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
 
         vram2 = state2[3].cpu().tolist()
         ram2 = state2[4].cpu().tolist()
-        ram_bytes_used = sum(rate_list[expert_rates[idx]] for idx in range(L * E) if ram2[idx] >= 0)
+        ram_bytes_used = sum(rate_list[expert_rates2[idx]] for idx in range(L2 * E2) if ram2[idx] >= 0)
         min_disk_rate = min(
-            rate_list[expert_rates[idx]] for idx in range(L * E) if vram2[idx] < 0 and ram2[idx] < 0
+            rate_list[expert_rates2[idx]] for idx in range(L2 * E2) if vram2[idx] < 0 and ram2[idx] < 0
         )
-        assert ram_bytes_used <= host_pool_partial
-        assert host_pool_partial - ram_bytes_used < min_disk_rate, (
-            f"slack-fill left unused RAM {host_pool_partial - ram_bytes_used} >= min_disk_rate {min_disk_rate}"
+        assert ram_bytes_used == host_pool_partial, (
+            f"slack-fill must pack all 44 KiB (pre-PR packed 40 KiB), got {ram_bytes_used}"
         )
-        # Disjoint property: no expert occupies both VRAM and RAM.
-        assert all(not (vram2[idx] >= 0 and ram2[idx] >= 0) for idx in range(L * E))
+        assert host_pool_partial - ram_bytes_used < min_disk_rate
+        assert all(not (vram2[idx] >= 0 and ram2[idx] >= 0) for idx in range(L2 * E2))
+
+        vram_only2 = [e for e in range(E2) if vram2[e] >= 0 and ram2[e] < 0]
+        ram_only2 = [e for e in range(E2) if vram2[e] < 0 and ram2[e] >= 0]
+        assert ram_only2
+        cmds2 = len(worker2.commands_seen)
+        for _ in range(5):
+            r_ids = torch.tensor([[ram_only2[0]]], dtype=torch.int32, device=device)
+            r_wts = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+            out_ids = torch.full_like(r_ids, -1)
+            out_wts = torch.zeros_like(r_wts)
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_demand_and_remap(
+                    *state2,
+                    r_ids, r_wts, None, out_ids, out_wts, *active2[:5],
+                    0, E2, s_active2, -1, -1,
+                    canon_meta2[0], canon_meta2[1], canon_meta2[2], canon_meta2[3],
+                    canon_meta2[4], canon_meta2[5], active2[5],
+                    0, 0, 0, None,
+                    vram_slot_byte_off2, ram_slot_byte_off2, expert_rate_all2, rate_bytes_t, num_rates, 1,
+                )
+                mod.tiered_moe_wait_and_bind_p8(
+                    state2[0], state2[1], state2[2],
+                    state2[3], state2[4], state2[5], state2[6], state2[9], state2[10],
+                    state2[13], state2[16], state2[18], state2[20],
+                    active2[0], active2[1], active2[2], active2[3], active2[4],
+                    vram_slot_byte_off2, expert_rate_all2, rate_bytes_t,
+                    layer_w13_base2, layer_w2_base2,
+                    0, E2,
+                    canon_meta2[0], canon_meta2[1], canon_meta2[2], canon_meta2[3],
+                    canon_meta2[4], canon_meta2[5], active2[5],
+                )
+            compute_stream.synchronize()
+        worker2.wait_idle()
+        assert all(cmd[0] == OPCODE_HOST_TO_DEV for cmd in worker2.commands_seen[cmds2:])
+        vram2_after = state2[3].cpu().tolist()
+        for e in vram_only2:
+            assert vram2_after[e] >= 0, f"partial disjoint miss evicted VRAM-only expert {e}"
     finally:
         worker2.stop()
         control2.close()
+
+    # Case 3: Per-rate RAM emptiness (`rr_cap == 0` for rate 1 while rate 0 has `rr_cap > 0`).
+    # Verify `can_evict_vram` checks per-rate `rr_cap == 0` so a hot disk-only rate-1 expert
+    # can still promote into its rate-1 VRAM sub-bucket instead of hitting NVMe every step.
+    L3, E3, s_active3 = 1, 10, 2
+    # Total model = 5*4K + 5*8K = 60 KiB (> 48 KiB dev_pool -> not full_resident).
+    # Persistent VRAM = 32 KiB packs e0..e5 (e0..e3 rate 0, e4..e5 rate 1).
+    # Cold experts: e6 (rate 0, 4 KiB) + e7..e9 (rate 1, 8 KiB each).
+    # With 4 KiB host RAM, only e6 fits in RAM -> rate 0 has rr_cap=1, rate 1 has rr_cap=0 and e7 is disk-only.
+    expert_rates3 = [0, 0, 0, 0, 1, 1, 0, 1, 1, 1]
+    gen3 = torch.Generator().manual_seed(4244)
+    disk_extents3 = [
+        torch.randint(1, 255, (rate_list[expert_rates3[idx]],), dtype=torch.uint8, generator=gen3)
+        for idx in range(L3 * E3)
+    ]
+    dev_pool_bytes3 = s_active3 * max_slab + 32 * 1024
+    host_pool_bytes3 = 4 * 1024
+    (
+        control3,
+        device_pool3,
+        status_out3,
+        layer_weights3,
+        priority_order3,
+        vram_slot_byte_off3,
+        ram_slot_byte_off3,
+        state3,
+        canon_meta3,
+        active3,
+    ) = _alloc_varrate_harness(
+        device=device,
+        L=L3,
+        E=E3,
+        num_rates=num_rates,
+        device_pool_bytes=dev_pool_bytes3,
+        s_active=s_active3,
+    )
+    expert_rate_all3 = torch.tensor(expert_rates3, dtype=torch.int32, device=device)
+    layer_w13_base3 = torch.zeros((2 * E3,), dtype=torch.int64, device=device)
+    layer_w2_base3 = torch.zeros((E3,), dtype=torch.int64, device=device)
+    worker3 = _VarRateHostTransferWorker(
+        control=control3,
+        device_pool=device_pool3,
+        device_completions=state3[1],
+        disk_extents=disk_extents3,
+        host_pool_bytes=host_pool_bytes3,
+    )
+    worker3.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                state3[0], state3[1], state3[2],
+                layer_weights3, priority_order3,
+                expert_rate_all3, rate_bytes_t,
+                vram_slot_byte_off3, ram_slot_byte_off3,
+                *state3[3:],
+                status_out3,
+                L3, E3, num_rates, L3 * E3, L3 * E3, s_active3, s_active3,
+                *canon_meta3,
+            )
+        compute_stream.synchronize()
+        worker3.wait_idle()
+        assert status_out3.item() == 0
+        # Confirm e6 is in RAM (rate 0 rr_cap=1) while e7 is disk-only (rate 1 rr_cap=0).
+        assert int(state3[4][6].item()) >= 0
+        assert int(state3[3][7].item()) < 0 and int(state3[4][7].item()) < 0
+
+        for _ in range(4):
+            r_ids = torch.tensor([[7]], dtype=torch.int32, device=device)
+            r_wts = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+            out_ids = torch.full_like(r_ids, -1)
+            out_wts = torch.zeros_like(r_wts)
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_demand_and_remap(
+                    *state3,
+                    r_ids, r_wts, None, out_ids, out_wts, *active3[:5],
+                    0, E3, s_active3, -1, -1,
+                    canon_meta3[0], canon_meta3[1], canon_meta3[2], canon_meta3[3],
+                    canon_meta3[4], canon_meta3[5], active3[5],
+                    0, 0, 0, None,
+                    vram_slot_byte_off3, ram_slot_byte_off3, expert_rate_all3, rate_bytes_t, num_rates, 1,
+                )
+                mod.tiered_moe_wait_and_bind_p8(
+                    state3[0], state3[1], state3[2],
+                    state3[3], state3[4], state3[5], state3[6], state3[9], state3[10],
+                    state3[13], state3[16], state3[18], state3[20],
+                    active3[0], active3[1], active3[2], active3[3], active3[4],
+                    vram_slot_byte_off3, expert_rate_all3, rate_bytes_t,
+                    layer_w13_base3, layer_w2_base3,
+                    0, E3,
+                    canon_meta3[0], canon_meta3[1], canon_meta3[2], canon_meta3[3],
+                    canon_meta3[4], canon_meta3[5], active3[5],
+                )
+            compute_stream.synchronize()
+        worker3.wait_idle()
+        assert int(state3[3][7].item()) >= 0, (
+            "rate-1 disk-only expert with rr_cap==0 must promote into rate-1 VRAM bucket"
+        )
+    finally:
+        worker3.stop()
+        control3.close()
+
+    # Case 4: Speculative prefetch (`tiered_moe_direct_prefetch`) on disjoint varrate pool.
+    # Sub-case 4a (`bypass_cap >= 64`): routes through `use_bypass_prefetch` with exact varrate
+    # offsets/sizes, zero hot VRAM evictions, and zero-transfer bit-exact demand hit.
+    # Sub-case 4b (`bypass_cap < 64`): `sc = UINT64_MAX` fallback skips eviction (0 transfers, 0 evictions).
+    H_pref = 16
+    for s_active_p, expect_bypass_prefetch in ((64, True), (4, False)):
+        Lp, Ep = 4, 64
+        expert_rates_p = [(l + e) % 2 for l in range(Lp) for e in range(Ep)]
+        gen_p = torch.Generator().manual_seed(4245 + s_active_p)
+        disk_extents_p = [
+            torch.randint(1, 255, (rate_list[expert_rates_p[idx]],), dtype=torch.uint8, generator=gen_p)
+            for idx in range(Lp * Ep)
+        ]
+        # Total model = 256 experts = 128*4K + 128*8K = 1536 KiB (> dev_pool_p even at s_active_p=64).
+        # Reserve s_active_p*8K bypass + 960 KiB persistent VRAM (240 KiB/layer -> 40 experts/layer)
+        # + 576 KiB disjoint Host RAM (< 960 KiB, holds 100% of remaining 24 cold experts/layer).
+        dev_pool_p = s_active_p * max_slab + 960 * 1024
+        host_pool_p = 576 * 1024
+        (
+            control_p,
+            device_pool_p,
+            status_out_p,
+            layer_weights_p,
+            priority_order_p,
+            vram_slot_byte_off_p,
+            ram_slot_byte_off_p,
+            state_p,
+            canon_meta_p,
+            active_p,
+        ) = _alloc_varrate_harness(
+            device=device,
+            L=Lp,
+            E=Ep,
+            num_rates=num_rates,
+            device_pool_bytes=dev_pool_p,
+            s_active=s_active_p,
+            ring_capacity=256,
+            completion_slots=1024,
+        )
+        # Expand slot-indexed arrays when persistent + bypass > L * E (needed for s_active_p=64).
+        max_vslots_p = Lp * Ep + s_active_p
+        vram_slot_byte_off_p = torch.zeros((max_vslots_p,), dtype=torch.int64, device=device)
+        for s_idx, fill_val, dt in (
+            (13, -1, torch.int32),
+            (14, 0, torch.int64),
+            (15, 0, torch.int64),
+            (16, -1, torch.int32),
+            (17, 0, torch.int64),
+        ):
+            state_p[s_idx] = torch.full((max_vslots_p,), fill_val, dtype=dt, device=device)
+        canon_meta_p = (
+            torch.zeros((max_vslots_p,), dtype=torch.uint8, device=device),
+            canon_meta_p[1],
+            canon_meta_p[2],
+            canon_meta_p[3],
+            canon_meta_p[4],
+            torch.zeros((max_vslots_p,), dtype=torch.uint8, device=device),
+        )
+        expert_rate_all_p = torch.tensor(expert_rates_p, dtype=torch.int32, device=device)
+        layer_w13_base_p = torch.zeros((2 * Ep,), dtype=torch.int64, device=device)
+        layer_w2_base_p = torch.zeros((Ep,), dtype=torch.int64, device=device)
+        worker_p = _VarRateHostTransferWorker(
+            control=control_p,
+            device_pool=device_pool_p,
+            device_completions=state_p[1],
+            disk_extents=disk_extents_p,
+            host_pool_bytes=host_pool_p,
+        )
+        worker_p.start()
+        try:
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_init_varrate(
+                    state_p[0], state_p[1], state_p[2],
+                    layer_weights_p, priority_order_p,
+                    expert_rate_all_p, rate_bytes_t,
+                    vram_slot_byte_off_p, ram_slot_byte_off_p,
+                    *state_p[3:],
+                    status_out_p,
+                    Lp, Ep, num_rates, max_vslots_p, Lp * Ep, s_active_p, s_active_p,
+                    *canon_meta_p,
+                )
+            compute_stream.synchronize()
+            worker_p.wait_idle()
+            assert status_out_p.item() == 0
+
+            vram_p = state_p[3].cpu().tolist()
+            ram_p = state_p[4].cpu().tolist()
+            vram_only_l1 = [e for e in range(Ep) if vram_p[Ep + e] >= 0 and ram_p[Ep + e] < 0]
+            ram_only_l1 = [e for e in range(Ep) if vram_p[Ep + e] < 0 and ram_p[Ep + e] >= 0]
+            assert vram_only_l1 and ram_only_l1
+            # Pick a rate-1 (8 KiB) RAM-only cold expert on layer 1 so exact varrate size/offset is exercised.
+            target_e = next((e for e in ram_only_l1 if expert_rates_p[Ep + e] == 1), ram_only_l1[0])
+            target_idx = Ep + target_e
+
+            h_in = torch.ones((1, H_pref), dtype=torch.bfloat16, device=device)
+            nv = torch.tensor([1], dtype=torch.int32, device=device)
+            logits_scratch = torch.zeros((2 * 8 * Ep,), dtype=torch.float32, device=device)
+            w_router = torch.full((Ep, H_pref), -2.0, dtype=torch.bfloat16, device=device)
+            w_router[target_e, :] = 10.0
+
+            cmds_before_p = len(worker_p.commands_seen)
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_direct_prefetch(
+                    *state_p,
+                    h_in, nv, logits_scratch,
+                    w_router, None, 1, 2,
+                    None, None, -1, 0,
+                    2, 0, 48,
+                    canon_meta_p[0], canon_meta_p[1], canon_meta_p[2], canon_meta_p[3],
+                    canon_meta_p[4], canon_meta_p[5],
+                    0, 0, 0, None,
+                    vram_slot_byte_off_p, ram_slot_byte_off_p, expert_rate_all_p, rate_bytes_t, num_rates,
+                )
+            compute_stream.synchronize()
+            worker_p.wait_idle()
+
+            pref_cmds = worker_p.commands_seen[cmds_before_p:]
+            vram_p_after = state_p[3].cpu().tolist()
+            for e in vram_only_l1:
+                assert vram_p_after[Ep + e] >= 0, (
+                    f"speculative prefetch (s_active={s_active_p}) evicted VRAM-only expert {e}"
+                )
+            if expect_bypass_prefetch:
+                bypass_base_p = int(state_p[2][5].item())
+                assert any(cmd[0] == OPCODE_HOST_TO_DEV and cmd[1] == target_idx for cmd in pref_cmds), (
+                    f"expected bypass HOST_TO_DEV prefetch for idx={target_idx}, saw {pref_cmds}"
+                )
+                assert int(state_p[5][target_idx].item()) >= bypass_base_p
+                assert int(state_p[6][target_idx].item()) == 1
+
+                # Demand step for the prefetched expert must hit the completed bypass slot with 0 new transfers
+                # and bind bit-exact varrate bytes.
+                cmds_dem_p = len(worker_p.commands_seen)
+                r_ids = torch.tensor([[target_e]], dtype=torch.int32, device=device)
+                r_wts = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+                out_ids = torch.full_like(r_ids, -1)
+                out_wts = torch.zeros_like(r_wts)
+                with torch.cuda.stream(compute_stream):
+                    mod.tiered_moe_demand_and_remap(
+                        *state_p,
+                        r_ids, r_wts, None, out_ids, out_wts, *active_p[:5],
+                        1, Ep, s_active_p, -1, -1,
+                        canon_meta_p[0], canon_meta_p[1], canon_meta_p[2], canon_meta_p[3],
+                        canon_meta_p[4], canon_meta_p[5], active_p[5],
+                        0, 0, 0, None,
+                        vram_slot_byte_off_p, ram_slot_byte_off_p, expert_rate_all_p, rate_bytes_t, num_rates, 1,
+                    )
+                    mod.tiered_moe_wait_and_bind_p8(
+                        state_p[0], state_p[1], state_p[2],
+                        state_p[3], state_p[4], state_p[5], state_p[6], state_p[9], state_p[10],
+                        state_p[13], state_p[16], state_p[18], state_p[20],
+                        active_p[0], active_p[1], active_p[2], active_p[3], active_p[4],
+                        vram_slot_byte_off_p, expert_rate_all_p, rate_bytes_t,
+                        layer_w13_base_p, layer_w2_base_p,
+                        1, Ep,
+                        canon_meta_p[0], canon_meta_p[1], canon_meta_p[2], canon_meta_p[3],
+                        canon_meta_p[4], canon_meta_p[5], active_p[5],
+                    )
+                compute_stream.synchronize()
+                worker_p.wait_idle()
+                assert len(worker_p.commands_seen) == cmds_dem_p, (
+                    "completed varrate bypass prefetch must satisfy demand with zero new transfers"
+                )
+                off_p = int(layer_w13_base_p[2 * target_e].item()) * 4
+                nb_p = rate_list[expert_rates_p[target_idx]]
+                assert torch.equal(device_pool_p[off_p : off_p + nb_p].cpu(), disk_extents_p[target_idx])
+            else:
+                assert pref_cmds == [], (
+                    f"non-bypass fallback (bypass_cap<64) must skip VRAM-only eviction, saw {pref_cmds}"
+                )
+        finally:
+            worker_p.stop()
+            control_p.close()

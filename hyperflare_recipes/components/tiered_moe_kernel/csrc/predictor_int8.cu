@@ -2733,9 +2733,9 @@ __global__ void issue_prefetch_kernel(
     const bool exclusive_ram = (!is_varrate_pool) && is_exclusive_ram_layer(s_vcap, s_rcap, E);
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
-    const bool disjoint_varrate_ram = is_varrate_pool && has_ram_tier && (s_rcap < static_cast<int64_t>(E));
+    const bool partial_varrate_ram = is_varrate_pool && has_ram_tier && (s_rcap < static_cast<int64_t>(E));
     const bool use_bypass_prefetch = (!do_nvme_to_ram) && (!ram_far_dma) && (bypass_cap >= 64)
-        && ((!is_varrate_pool && (exclusive_ram || !has_ram_tier)) || disjoint_varrate_ram);
+        && ((!is_varrate_pool && (exclusive_ram || !has_ram_tier)) || partial_varrate_ram);
     const uint64_t total_pending = do_nvme_to_ram
         ? s_active_inflight
         : (s_active_inflight + s_ring_queued);
@@ -2752,7 +2752,10 @@ __global__ void issue_prefetch_kernel(
     // and, on the H2D/2-tier branch, fresh ring-queued demand misses so speculative prefetch backs
     // off before saturating NVMe or PCIe behind demand reads without H2D bursts starving NVMe warm.
     if (do_nvme_to_ram) {
-        if (layer_no_nvme_needed(s_vcap, s_rcap, E)) return;
+        const bool no_nvme = is_varrate_pool
+            ? (s_vcap + s_rcap >= static_cast<int64_t>(E))
+            : layer_no_nvme_needed(s_vcap, s_rcap, E);
+        if (no_nvme) return;
         if (total_pending >= static_cast<uint64_t>(nvme_cap)) return;
     } else {
         if (s_vcap >= static_cast<int64_t>(E) && !exclusive_ram) return;

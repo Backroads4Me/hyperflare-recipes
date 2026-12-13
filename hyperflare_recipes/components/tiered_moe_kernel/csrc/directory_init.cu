@@ -824,11 +824,11 @@ __global__ void tiered_moe_init_varrate_kernel(
         && max_ram_slots >= bypass_base
     );
     if (!full_resident && host_pool_bytes > 0) {
-        if (host_pool_bytes >= total_model_bytes && total_exp <= max_ram_slots) {
-            // 100% RAM-resident backing tier: zero NVMe misses ever!
+        auto fill_all_ram = [&](int skip_mask) {
             for (int l = 0; l < L; ++l) {
                 for (int e = 0; e < E; ++e) {
                     int idx = l * E + e;
+                    if (skip_mask != 0 && (admit_score[idx] & skip_mask) != 0) continue;
                     int r = expert_rate_all[idx];
                     admit_score[idx] |= 1;
                     m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
@@ -836,6 +836,35 @@ __global__ void tiered_moe_init_varrate_kernel(
                     ram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
                 }
             }
+        };
+        auto slack_fill_ram = [&](int skip_mask) {
+            for (int pass = 0; pass < 4; ++pass) {
+                bool added = false;
+                for (int l = 0; l < L; ++l) {
+                    if (total_ram_slots >= max_ram_slots) break;
+                    for (int i = 0; i < E; ++i) {
+                        int e = priority_order[l * E + i];
+                        int idx = l * E + e;
+                        if ((admit_score[idx] & skip_mask) != 0) continue;
+                        int r = expert_rate_all[idx];
+                        uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                        if (ram_used_bytes + sz <= host_pool_bytes) {
+                            ram_used_bytes += sz;
+                            admit_score[idx] |= 1;
+                            m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                            total_ram_slots += 1;
+                            added = true;
+                            break;
+                        }
+                    }
+                }
+                if (!added) break;
+            }
+        };
+
+        if (host_pool_bytes >= total_model_bytes && total_exp <= max_ram_slots) {
+            // 100% RAM-resident backing tier: zero NVMe misses ever!
+            fill_all_ram(0);
         } else if (ram_inclusive) {
             // Inclusive partial RAM tier: back all VRAM experts first so hot VRAM victims never drop to NVMe,
             // then fill remaining RAM proportionally by layer_weights in priority_order.
@@ -873,28 +902,7 @@ __global__ void tiered_moe_init_varrate_kernel(
                     }
                 }
             }
-            for (int pass = 0; pass < 4; ++pass) {
-                bool added = false;
-                for (int l = 0; l < L; ++l) {
-                    if (total_ram_slots >= max_ram_slots) break;
-                    for (int i = 0; i < E; ++i) {
-                        int e = priority_order[l * E + i];
-                        int idx = l * E + e;
-                        if ((admit_score[idx] & 1) != 0) continue;
-                        int r = expert_rate_all[idx];
-                        uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
-                        if (ram_used_bytes + sz <= host_pool_bytes) {
-                            ram_used_bytes += sz;
-                            admit_score[idx] |= 1;
-                            m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
-                            total_ram_slots += 1;
-                            added = true;
-                            break;
-                        }
-                    }
-                }
-                if (!added) break;
-            }
+            slack_fill_ram(1);
         } else {
             // Disjoint small RAM extension: hold cold experts not in VRAM.
             uint64_t rem_bytes_total = (total_model_bytes > vram_used_bytes) ? (total_model_bytes - vram_used_bytes) : 0ULL;
@@ -902,17 +910,7 @@ __global__ void tiered_moe_init_varrate_kernel(
             if (rem_bytes_total > 0) {
                 if (host_pool_bytes >= rem_bytes_total && rem_exp_total <= max_ram_slots) {
                     // 100% of non-VRAM cold experts fit in Host RAM: zero NVMe misses in steady state.
-                    for (int l = 0; l < L; ++l) {
-                        for (int e = 0; e < E; ++e) {
-                            int idx = l * E + e;
-                            if ((admit_score[idx] & 2) != 0) continue;
-                            int r = expert_rate_all[idx];
-                            admit_score[idx] |= 1;
-                            m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
-                            total_ram_slots += 1;
-                            ram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
-                        }
-                    }
+                    fill_all_ram(2);
                 } else {
                     for (int l = 0; l < L; ++l) {
                         uint64_t need_l = 0;
@@ -941,28 +939,7 @@ __global__ void tiered_moe_init_varrate_kernel(
                         }
                     }
                     // Greedy slack pass so floor() rounding never leaves usable disjoint RAM idle.
-                    for (int pass = 0; pass < 4; ++pass) {
-                        bool added = false;
-                        for (int l = 0; l < L; ++l) {
-                            if (total_ram_slots >= max_ram_slots) break;
-                            for (int i = 0; i < E; ++i) {
-                                int e = priority_order[l * E + i];
-                                int idx = l * E + e;
-                                if ((admit_score[idx] & 3) != 0) continue;
-                                int r = expert_rate_all[idx];
-                                uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
-                                if (ram_used_bytes + sz <= host_pool_bytes) {
-                                    ram_used_bytes += sz;
-                                    admit_score[idx] |= 1;
-                                    m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
-                                    total_ram_slots += 1;
-                                    added = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!added) break;
-                    }
+                    slack_fill_ram(3);
                 }
             }
         }
