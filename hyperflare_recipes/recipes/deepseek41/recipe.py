@@ -417,7 +417,7 @@ class DeepSeek41Parameters(RecipeParameters):
             if self.tiered_moe_offload.extents_dir is not None and (lcm_shards is None or int(lcm_shards) <= 1):
                 raise UsageError("--offload-extents-dir is not supported for pre-encoded MXFP4 CSF checkpoints")
         if self.persistent_moe_decode:
-            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--persistent-moe-decode is supported only on SM120 or SM121 GPUs")
             if self.steering_sidecar is not None:
                 raise UsageError("--persistent-moe-decode cannot accompany --steering-sidecar")
