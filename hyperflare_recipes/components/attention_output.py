@@ -1,16 +1,49 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
 """Prepared grouped low-rank attention output projection through b12x."""
+
+from __future__ import annotations
 
 import torch
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 
-from hyperflare_recipes.fixtures.resources import candidate_inputs
+from hyperflare_recipes.fixtures.resources import restore_seed
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
+
+_WO_MICRO_CHUNK_MIN_ROWS = 3072
+
+
+class _WOBenchmarkInputs:
+    """Shared benchmark fixture for grouped WO tuning (pinned CPU seed avoids GPU OOM)."""
+
+    def __init__(self, source_like, out_like, *, positions=None, cos_sin_cache=None, rope_dim: int = 0):
+        generator = torch.Generator(device=source_like.device).manual_seed(4121)
+        self.values = torch.empty_like(source_like)
+        self.values.normal_(generator=generator).mul_(0.125)
+        self.seed = torch.empty_strided(
+            source_like.shape,
+            source_like.stride(),
+            dtype=source_like.dtype,
+            device="cpu",
+            pin_memory=source_like.is_cuda,
+        )
+        self.seed.copy_(self.values)
+        self.out = torch.empty_like(out_like)
+        if positions is not None and cos_sin_cache is not None:
+            self.pos = torch.arange(source_like.shape[0], dtype=positions.dtype, device=source_like.device)
+            self.cs = torch.zeros(cos_sin_cache.shape, dtype=cos_sin_cache.dtype, device=source_like.device)
+            self.cs[:, : rope_dim // 2].fill_(1.0)
+        else:
+            self.pos = None
+            self.cs = None
+
+    def produce(self):
+        restore_seed(self.values, self.seed)
 
 
 class _BenchmarkFixture:
@@ -21,9 +54,24 @@ class _BenchmarkFixture:
 
 
 class PreparedGroupedOutputProjection:
-    def __init__(self, source, weights, output, *, session, name, workspace,
-                 inv_rope=False, heads_per_group=None, nope_dim=448, rope_dim=64,
-                 positions=None, cos_sin_cache=None, prequantized=False):
+    def __init__(
+        self,
+        source,
+        weights,
+        output,
+        *,
+        session,
+        name,
+        workspace,
+        inv_rope=False,
+        heads_per_group=None,
+        nope_dim=448,
+        rope_dim=64,
+        positions=None,
+        cos_sin_cache=None,
+        prequantized=False,
+        wo_micro_chunk: bool = False,
+    ):
         self.weights, self.output, self.workspace = weights, output, workspace
         self.prequantized = bool(prequantized)
         self.inv_rope = bool(inv_rope)
@@ -49,10 +97,14 @@ class PreparedGroupedOutputProjection:
                 raise ValueError("prequantized attention output geometry does not match packed WO weights")
             invocation = {"operation": "prequantized"}
         elif self.inv_rope:
-            if (heads_per_group is None or positions is None or cos_sin_cache is None
-                    or source.ndim != 3
-                    or source.shape[1:] != (weights.groups * heads_per_group, nope_dim + rope_dim)
-                    or heads_per_group * (nope_dim + rope_dim) != weights.group_width):
+            if (
+                heads_per_group is None
+                or positions is None
+                or cos_sin_cache is None
+                or source.ndim != 3
+                or source.shape[1:] != (weights.groups * heads_per_group, nope_dim + rope_dim)
+                or heads_per_group * (nope_dim + rope_dim) != weights.group_width
+            ):
                 raise ValueError("inverse-RoPE attention output geometry does not match packed WO weights")
             tokens, device = source.shape[0], source.device
             self.positions = positions
@@ -78,17 +130,42 @@ class PreparedGroupedOutputProjection:
                 raise ValueError("attention output must match the packed projection groups and head width")
             tokens, device = source.shape[0], source.device
             invocation = {}
+        self.device = device
+        self.micro_chunks = (
+            2
+            if (
+                not self.prequantized
+                and bool(wo_micro_chunk)
+                and tokens >= _WO_MICRO_CHUNK_MIN_ROWS
+                and tokens % 2 == 0
+                and (self._fused_inv_rope or not self.inv_rope)
+            )
+            else 1
+        )
+        self.micro_rows = tokens // self.micro_chunks
+        plan_source = source[: self.micro_rows] if self.micro_chunks > 1 else source
+        plan_output = output[: self.micro_rows] if self.micro_chunks > 1 else output
+        plan_positions = positions[: self.micro_rows] if (self.inv_rope and self.micro_chunks > 1) else positions
         self.plan = wo_projection.plan(
-            wo_projection.Caps(device=device, max_tokens=tokens,
-                groups=weights.groups, group_width=weights.group_width, rank=weights.rank, hidden=weights.hidden),
+            wo_projection.Caps(
+                device=device,
+                max_tokens=self.micro_rows,
+                groups=weights.groups,
+                group_width=weights.group_width,
+                rank=weights.rank,
+                hidden=weights.hidden,
+            ),
             invocation=invocation,
         )
-        self.operands = [tensor for packed in (weights.wo_a, weights.wo_b)
-                         for tensor in (
-                             packed.values,
-                             *((packed.scale_rows.view(torch.uint8),) if packed.scale_rows is not None else ()),
-                             packed.scale_mma.view(torch.uint8),
-                         )]
+        self.operands = [
+            tensor
+            for packed in (weights.wo_a, weights.wo_b)
+            for tensor in (
+                packed.values,
+                *((packed.scale_rows.view(torch.uint8),) if packed.scale_rows is not None else ()),
+                packed.scale_mma.view(torch.uint8),
+            )
+        ]
         for tensor in self.operands:
             record_numeric_tensor(tensor)
 
@@ -128,64 +205,124 @@ class PreparedGroupedOutputProjection:
         elif self._fused_inv_rope:
             def call(state, values, pos, cs, out, *, produce=None, owners=()):
                 scratch = planned_scratch(state.scratch_specs(), workspace)
-                binding = state.bind_inv_rope(o=values, positions=pos, cos_sin_cache=cs,
-                    weights=weights, heads_per_group=self.heads_per_group,
-                    nope_dim=self.nope_dim, rope_dim=self.rope_dim, scratch=scratch, out=out)
-                return PreparedCall(run=lambda: state.run_inv_rope(binding), output=out, produce=produce,
-                    owners=(*owners, weights, *prime_owners(workspace, scratch, binding)))
+                binding = state.bind_inv_rope(
+                    o=values,
+                    positions=pos,
+                    cos_sin_cache=cs,
+                    weights=weights,
+                    heads_per_group=self.heads_per_group,
+                    nope_dim=self.nope_dim,
+                    rope_dim=self.rope_dim,
+                    scratch=scratch,
+                    out=out,
+                )
+                return PreparedCall(
+                    run=lambda: state.run_inv_rope(binding),
+                    output=out,
+                    produce=produce,
+                    owners=(*owners, weights, *prime_owners(workspace, scratch, binding)),
+                )
 
-            def _make_inv_rope_fixture():
-                generator = torch.Generator(device=source.device).manual_seed(4121)
-                seed = torch.randn(source.shape, dtype=source.dtype, device=source.device, generator=generator) * .125
-                values, out = torch.empty_like(source), torch.empty_like(output)
-                pos = torch.arange(source.shape[0], dtype=positions.dtype, device=source.device)
-                cs = torch.zeros(cos_sin_cache.shape, dtype=cos_sin_cache.dtype, device=source.device)
-                cs[:, :self.rope_dim // 2].fill_(1.0)
-                return _BenchmarkFixture(values, out, seed, pos, cs)
-
-            inv_rope_fixture = candidate_inputs(_make_inv_rope_fixture, session=session)
+            def _acquire_benchmark_inputs():
+                key = (
+                    "wo_projection",
+                    tuple(plan_source.shape),
+                    tuple(plan_source.stride()),
+                    plan_source.dtype,
+                    plan_source.device,
+                    tuple(plan_output.shape),
+                    tuple(plan_output.stride()),
+                    plan_output.dtype,
+                    None if positions is None else positions.dtype,
+                    None if cos_sin_cache is None else (tuple(cos_sin_cache.shape), cos_sin_cache.dtype),
+                    int(self.rope_dim),
+                )
+                return benchmark_resource(
+                    session,
+                    key,
+                    lambda: _WOBenchmarkInputs(
+                        plan_source,
+                        plan_output,
+                        positions=positions,
+                        cos_sin_cache=cos_sin_cache,
+                        rope_dim=self.rope_dim,
+                    ),
+                )
 
             def benchmark(state):
-                holder = inv_rope_fixture()
-                values, out, seed, pos, cs = holder.items
-                return call(state, values, pos, cs, out, produce=lambda: values.copy_(seed),
-                    owners=(holder,))
+                inputs = _acquire_benchmark_inputs()
+                return call(
+                    state, inputs.values, inputs.pos, inputs.cs, inputs.out, produce=inputs.produce, owners=(inputs,)
+                )
 
-            declare(session, (self.plan.request(name=name,
-                prepare_call=lambda state: call(state, source, positions, cos_sin_cache, output),
-                benchmark_call=benchmark),))
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=name,
+                        prepare_call=lambda state: call(state, plan_source, plan_positions, cos_sin_cache, plan_output),
+                        benchmark_call=benchmark,
+                    ),
+                ),
+            )
         else:
-            plain_source = (source.view(source.shape[0], weights.groups, weights.group_width)
-                            if self.inv_rope else source)
+            plain_source = (
+                plan_source.view(plan_source.shape[0], weights.groups, weights.group_width)
+                if self.inv_rope
+                else plan_source
+            )
 
             def call(state, values, out, *, produce=None, owners=()):
                 scratch = planned_scratch(state.scratch_specs(), workspace)
                 binding = state.bind(source_tgd=values, weights=weights, scratch=scratch, out=out)
-                return PreparedCall(run=lambda: state.run(binding), output=out, produce=produce,
-                    owners=(*owners, weights, *prime_owners(workspace, scratch, binding)))
+                return PreparedCall(
+                    run=lambda: state.run(binding),
+                    output=out,
+                    produce=produce,
+                    owners=(*owners, weights, *prime_owners(workspace, scratch, binding)),
+                )
 
-            def _make_plain_fixture():
-                generator = torch.Generator(device=plain_source.device).manual_seed(4121)
-                seed = torch.randn(plain_source.shape, dtype=plain_source.dtype,
-                                   device=plain_source.device, generator=generator) * .125
-                values, out = torch.empty_like(plain_source), torch.empty_like(output)
-                return _BenchmarkFixture(values, out, seed)
-
-            plain_fixture = candidate_inputs(_make_plain_fixture, session=session)
+            def _acquire_benchmark_inputs():
+                key = (
+                    "wo_projection",
+                    tuple(plain_source.shape),
+                    tuple(plain_source.stride()),
+                    plain_source.dtype,
+                    plain_source.device,
+                    tuple(plan_output.shape),
+                    tuple(plan_output.stride()),
+                    plan_output.dtype,
+                    None,
+                    None,
+                    0,
+                )
+                return benchmark_resource(
+                    session,
+                    key,
+                    lambda: _WOBenchmarkInputs(plain_source, plan_output),
+                )
 
             def benchmark(state):
-                holder = plain_fixture()
-                values, out, seed = holder.items
-                return call(state, values, out, produce=lambda: values.copy_(seed), owners=(holder,))
+                inputs = _acquire_benchmark_inputs()
+                return call(state, inputs.values, inputs.out, produce=inputs.produce, owners=(inputs,))
 
-            declare(session, (self.plan.request(name=name,
-                prepare_call=lambda state: call(state, plain_source, output), benchmark_call=benchmark),))
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=name,
+                        prepare_call=lambda state: call(state, plain_source, plan_output),
+                        benchmark_call=benchmark,
+                    ),
+                ),
+            )
         register_finalizer(session, self.rebind, workspace=workspace)
 
     def rebind(self):
         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
 
-    def functional(self, *, session):
+    def functional(self, *, session, release_weight=False):
+        self._release_weight = bool(release_weight)
         self.output_layout = (tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype)
         register_finalizer(session, self._finalize_functional)
         return self
@@ -195,8 +332,12 @@ class PreparedGroupedOutputProjection:
         self.output = self.workspace = self.scratch = None
         if self.inv_rope:
             self.positions = self.cos_sin_cache = None
+        if getattr(self, "_release_weight", False):
+            self.weights = None
+            self.operands = None
 
-    def __call__(self, source, *, positions=None, cos_sin_cache=None):
+    def __call__(self, source, *, positions=None, cos_sin_cache=None, weights=None):
+        w = self.weights if weights is None else weights
         output, scratch = self.output, self.scratch
         if output is None:
             device = (
@@ -208,11 +349,52 @@ class PreparedGroupedOutputProjection:
             output = torch.empty_strided(shape, stride, dtype=dtype, device=device)
             scratch, = (torch.empty(shape, dtype=dtype, device=device) for shape, dtype in self.scratch_layout)
         if self.prequantized:
-            wo_projection.run_prequantized_out(source, self.weights, out=output, scratch=scratch, plan=self.plan)
-        elif self._fused_inv_rope:
+            wo_projection.run_prequantized_out(source, w, out=output, scratch=scratch, plan=self.plan)
+            return output
+        chunks = getattr(self, "micro_chunks", 1)
+        if chunks > 1:
+            if source.shape[0] % chunks == 0:
+                step = source.shape[0] // chunks
+                if step > self.micro_rows:
+                    raise ValueError(
+                        f"micro-chunked WO projection chunk rows ({step}) exceed planned micro_rows ({self.micro_rows})"
+                    )
+                if self._fused_inv_rope:
+                    pos = self.positions if positions is None else positions
+                    cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
+                    for chunk_idx in range(chunks):
+                        begin = chunk_idx * step
+                        end = begin + step
+                        wo_projection.run_inv_rope_out(
+                            source[begin:end],
+                            pos[begin:end],
+                            cs,
+                            w,
+                            out=output[begin:end],
+                            scratch=scratch,
+                            plan=self.plan,
+                        )
+                else:
+                    for chunk_idx in range(chunks):
+                        begin = chunk_idx * step
+                        end = begin + step
+                        wo_projection.run_out(
+                            source[begin:end],
+                            w,
+                            out=output[begin:end],
+                            scratch=scratch,
+                            plan=self.plan,
+                        )
+                return output
+            if source.shape[0] > self.micro_rows:
+                raise ValueError(
+                    f"micro-chunked WO projection (micro_chunks={chunks}, micro_rows={self.micro_rows}) "
+                    f"cannot execute {source.shape[0]} rows without divisibility by {chunks}"
+                )
+        if self._fused_inv_rope:
             pos = self.positions if positions is None else positions
             cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
-            wo_projection.run_inv_rope_out(source, pos, cs, self.weights, out=output, scratch=scratch, plan=self.plan)
+            wo_projection.run_inv_rope_out(source, pos, cs, w, out=output, scratch=scratch, plan=self.plan)
         elif self.inv_rope:
             from hyperflare_recipes.components.rotary import _rotate_grouped
 
@@ -223,11 +405,24 @@ class PreparedGroupedOutputProjection:
             heads = rotated.shape[1]
             per_cta = 8 if heads % 8 == 0 else 4
             torch.library.wrap_triton(_rotate_grouped)[(rotated.shape[0], (heads + per_cta - 1) // per_cta)](
-                rotated, angles, rotated.stride(0), rotated.stride(1), self.nope_dim, heads,
-                -1, angles.ndim == 2, per_cta, num_warps=1)
+                rotated,
+                angles,
+                rotated.stride(0),
+                rotated.stride(1),
+                self.nope_dim,
+                heads,
+                -1,
+                angles.ndim == 2,
+                per_cta,
+                num_warps=1,
+            )
             wo_projection.run_out(
-                rotated.view(rotated.shape[0], self.weights.groups, self.weights.group_width),
-                self.weights, out=output, scratch=scratch, plan=self.plan)
+                rotated.view(rotated.shape[0], w.groups, w.group_width),
+                w,
+                out=output,
+                scratch=scratch,
+                plan=self.plan,
+            )
         else:
-            wo_projection.run_out(source, self.weights, out=output, scratch=scratch, plan=self.plan)
+            wo_projection.run_out(source, w, out=output, scratch=scratch, plan=self.plan)
         return output
