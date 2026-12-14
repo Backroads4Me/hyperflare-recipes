@@ -6342,6 +6342,140 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         assert any(cmd[0] == OPCODE_DISK_TO_HOST and cmd[1] == target5_idx for cmd in nvme_cmds5), (
             f"inclusive partial varrate (vcap+rcap>=E, rcap<E) must still issue DISK_TO_HOST, saw {nvme_cmds5}"
         )
+
+        # Case 5b: Inclusive partial varrate pool (`ram_inclusive == true`, `s_rcap < E`) must
+        # NOT invert LRU, ossify VRAM slots, or force bypass-only prefetch after RAM LRU evicts
+        # a VRAM expert. First verify normal LRU order when a cold VRAM expert has `ram_slot < 0`
+        # while a hotter VRAM expert still has `ram_slot >= 0`; then evict EVERY VRAM expert from
+        # RAM and verify both demand promotion and speculative prefetch (`bypass_cap>=64`) still
+        # promote RAM-only experts into persistent VRAM (`vram_slot >= 0`).
+        vram5_res = [e for e in range(E5) if vram5[E5 + e] >= 0]
+        ram5_only = [e for e in range(E5) if vram5[E5 + e] < 0 and ram5[E5 + e] >= 0]
+        assert len(vram5_res) >= 2 and len(ram5_only) >= 3
+        target_rate5 = expert_rates5[E5 + ram5_only[0]]
+        same_rate_vram5 = [e for e in vram5_res if expert_rates5[E5 + e] == target_rate5]
+        same_rate_ram5 = [e for e in ram5_only if expert_rates5[E5 + e] == target_rate5]
+        assert len(same_rate_vram5) >= 2 and len(same_rate_ram5) >= 3
+        cold_e5 = same_rate_vram5[0]
+        hot_e5 = same_rate_vram5[1]
+        for e in same_rate_vram5:
+            vs = int(state5[3][E5 + e].item())
+            state5[14][vs] = 100  # hot vram_last_use
+        state5[14][int(state5[3][E5 + cold_e5].item())] = 1  # strictly coldest LRU victim
+        rs_cold = int(state5[4][E5 + cold_e5].item())
+        if rs_cold >= 0:
+            state5[17][rs_cold] = -1
+            state5[4][E5 + cold_e5] = -1
+        lru_promo5 = same_rate_ram5[0]
+        state5[12][E5 + lru_promo5] = 4
+        layer_w13_base5 = torch.zeros((2 * E5,), dtype=torch.int64, device=device)
+        layer_w2_base5 = torch.zeros((E5,), dtype=torch.int64, device=device)
+        r_ids5 = torch.tensor([[lru_promo5]], dtype=torch.int32, device=device)
+        r_wts5 = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+        out_ids5 = torch.full_like(r_ids5, -1)
+        out_wts5 = torch.zeros_like(r_wts5)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                *state5,
+                r_ids5, r_wts5, None, out_ids5, out_wts5, *_active5[:5],
+                1, E5, s_active5, -1, -1,
+                canon_meta5[0], canon_meta5[1], canon_meta5[2], canon_meta5[3],
+                canon_meta5[4], canon_meta5[5], _active5[5],
+                0, 0, 0, None,
+                vram_slot_byte_off5, ram_slot_byte_off5, expert_rate_all5, rate_bytes_t, num_rates, 1,
+            )
+            mod.tiered_moe_wait_and_bind_p8(
+                state5[0], state5[1], state5[2],
+                state5[3], state5[4], state5[5], state5[6], state5[9], state5[10],
+                state5[13], state5[16], state5[18], state5[20],
+                _active5[0], _active5[1], _active5[2], _active5[3], _active5[4],
+                vram_slot_byte_off5, expert_rate_all5, rate_bytes_t,
+                layer_w13_base5, layer_w2_base5,
+                1, E5,
+                canon_meta5[0], canon_meta5[1], canon_meta5[2], canon_meta5[3],
+                canon_meta5[4], canon_meta5[5], _active5[5],
+            )
+        compute_stream.synchronize()
+        worker5.wait_idle()
+        assert int(state5[3][E5 + lru_promo5].item()) >= 0
+        assert int(state5[3][E5 + cold_e5].item()) < 0 and int(state5[3][E5 + hot_e5].item()) >= 0, (
+            "inclusive partial varrate LRU must evict cold ram_slot<0 expert before hotter ram_slot>=0 expert"
+        )
+
+        # Now evict ALL VRAM-resident experts in layer 1 from RAM (`ram_slot < 0`) so every
+        # VRAM slot is VRAM-only, then verify demand promotion and prefetch (`bypass_cap>=64`).
+        for e in range(E5):
+            if int(state5[3][E5 + e].item()) >= 0:
+                rs = int(state5[4][E5 + e].item())
+                if rs >= 0:
+                    state5[17][rs] = -1
+                    state5[4][E5 + e] = -1
+        promo5_e = same_rate_ram5[1]
+        pref5_e = same_rate_ram5[2]
+        state5[12][E5 + promo5_e] = 4
+        r_ids5 = torch.tensor([[promo5_e]], dtype=torch.int32, device=device)
+        out_ids5 = torch.full_like(r_ids5, -1)
+        out_wts5 = torch.zeros_like(r_wts5)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                *state5,
+                r_ids5, r_wts5, None, out_ids5, out_wts5, *_active5[:5],
+                1, E5, s_active5, -1, -1,
+                canon_meta5[0], canon_meta5[1], canon_meta5[2], canon_meta5[3],
+                canon_meta5[4], canon_meta5[5], _active5[5],
+                0, 0, 0, None,
+                vram_slot_byte_off5, ram_slot_byte_off5, expert_rate_all5, rate_bytes_t, num_rates, 1,
+            )
+            mod.tiered_moe_wait_and_bind_p8(
+                state5[0], state5[1], state5[2],
+                state5[3], state5[4], state5[5], state5[6], state5[9], state5[10],
+                state5[13], state5[16], state5[18], state5[20],
+                _active5[0], _active5[1], _active5[2], _active5[3], _active5[4],
+                vram_slot_byte_off5, expert_rate_all5, rate_bytes_t,
+                layer_w13_base5, layer_w2_base5,
+                1, E5,
+                canon_meta5[0], canon_meta5[1], canon_meta5[2], canon_meta5[3],
+                canon_meta5[4], canon_meta5[5], _active5[5],
+            )
+        compute_stream.synchronize()
+        worker5.wait_idle()
+        assert int(state5[3][E5 + promo5_e].item()) >= 0, (
+            f"inclusive partial varrate demand must promote {promo5_e} into persistent VRAM after RAM LRU eviction"
+        )
+        # Clear promo5_e's ram_slot too so EVERY VRAM slot in layer 1 has ram_slot < 0 before prefetch.
+        rs_p = int(state5[4][E5 + promo5_e].item())
+        if rs_p >= 0:
+            state5[17][rs_p] = -1
+            state5[4][E5 + promo5_e] = -1
+
+        # Verify speculative prefetch (even with bypass_cap >= 64) promotes into persistent VRAM
+        # rather than hijacking into bypass-only or setting sc=UINT64_MAX on inclusive partial pools.
+        saved_bypass_cap5 = int(state5[2][6].item())
+        state5[2][6] = 64  # simulate bypass_cap >= 64 (must NOT trigger partial_varrate_ram bypass)
+        w_router5_pref = torch.full((E5, H_pref), -2.0, dtype=torch.bfloat16, device=device)
+        w_router5_pref[pref5_e, :] = 10.0
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_direct_prefetch(
+                *state5,
+                h_in5, nv5, logits5,
+                w_router5_pref, None, 1, 1,
+                w_router5_pref, None, -1, 0,
+                2, 0, 48,
+                canon_meta5[0], canon_meta5[1], canon_meta5[2], canon_meta5[3],
+                canon_meta5[4], canon_meta5[5],
+                0, 0, 0, None,
+                vram_slot_byte_off5, ram_slot_byte_off5, expert_rate_all5, rate_bytes_t, num_rates,
+            )
+        compute_stream.synchronize()
+        worker5.wait_idle()
+        state5[2][6] = saved_bypass_cap5
+        bypass_base5 = int(state5[2][5].item())
+        inflight_pref5 = int(state5[5][E5 + pref5_e].item())
+        inflight_bypass5 = int(state5[6][E5 + pref5_e].item())
+        assert 0 <= inflight_pref5 < bypass_base5 and inflight_bypass5 == 0, (
+            f"inclusive partial varrate prefetch (bypass_cap>=64) must stage {pref5_e} into persistent VRAM "
+            f"(slot={inflight_pref5}, bypass_base={bypass_base5}, is_bypass={inflight_bypass5})"
+        )
     finally:
         worker5.stop()
         control5.close()

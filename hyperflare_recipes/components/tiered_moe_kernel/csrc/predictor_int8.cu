@@ -2737,7 +2737,7 @@ __global__ void issue_prefetch_kernel(
     const bool exclusive_ram = vr_flags.exclusive_ram;
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
-    const bool partial_varrate_ram = is_varrate_pool && has_ram_tier && (s_rcap < static_cast<int64_t>(E));
+    const bool partial_varrate_ram = varrate_disjoint && has_ram_tier && (s_rcap < static_cast<int64_t>(E));
     const bool use_bypass_prefetch = (!do_nvme_to_ram) && (!ram_far_dma) && (bypass_cap >= 64)
         && ((!is_varrate_pool && (exclusive_ram || !has_ram_tier)) || partial_varrate_ram);
     const uint64_t total_pending = do_nvme_to_ram
@@ -3618,7 +3618,7 @@ __global__ void issue_prefetch_kernel(
                     // Cache-preservation invariant: speculative prefetch in the non-D2H path must
                     // never evict a VRAM-only hot expert straight to NVMe (or consume a clean-ring
                     // slot without paired DEV_TO_HOST demotion) when a disjoint RAM tier exists.
-                    if (varrate_disjoint || (has_ram_tier && !exclusive_ram && own >= 0 && ram_slot[target_layer * E + own] < 0)) {
+                    if (varrate_disjoint) {
                         sc = UINT64_MAX;
                     } else {
                         int32_t adm = (own >= 0) ? admit_score[target_layer * E + own] : 0;

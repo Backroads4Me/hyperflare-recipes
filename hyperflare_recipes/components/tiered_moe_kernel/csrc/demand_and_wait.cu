@@ -436,9 +436,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 int32_t own = vram_owner[s];
                 int32_t adm = (own >= 0) ? admit_score[layer * E + own] : 0;
                 sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
-                // When a non-exclusive RAM tier is present, prefer evicting RAM-backed VRAM
-                // slots over VRAM-only slots so hot experts are not dropped straight to NVMe.
-                if (!exclusive_ram && rcap > 0 && own >= 0 && ram_slot[layer * E + own] < 0) {
+                // When a disjoint non-exclusive RAM tier is present, prefer evicting RAM-backed
+                // VRAM slots over VRAM-only slots so hot experts are not dropped straight to NVMe.
+                if (varrate_disjoint && !exclusive_ram && rcap > 0 && own >= 0 && ram_slot[layer * E + own] < 0) {
                     sc |= (1ULL << 62);
                 }
             }
@@ -581,11 +581,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             } else {
                 const int32_t vic_e = (best_vi >= 0) ? vram_owner[vr_base + best_vi] : -1;
                 const bool vic_has_ram = (vic_e < 0) || (ram_slot[layer * E + vic_e] >= 0);
-                // Cache-preservation invariant (variable-rate pools): when a non-exclusive RAM tier
-                // for this rate bucket and a bypass ring are present, never promote a miss by evicting
-                // a VRAM-only expert to NVMe; stream through bypass instead so VRAM + RAM remain 100%
-                // NVMe-free when they fit. Fixed-rate pools retain their own exclusive/LRU paths.
-                const bool can_evict_vram = (!is_varrate_pool) || (rr_cap == 0) || (bypass_cap == 0) || vic_has_ram;
+                // Cache-preservation invariant (disjoint variable-rate pools): when a disjoint
+                // non-exclusive RAM tier for this rate bucket and a bypass ring are present, never
+                // promote a miss by evicting a VRAM-only expert to NVMe; stream through bypass
+                // instead so VRAM + RAM remain 100% NVMe-free when they fit. Inclusive and
+                // fixed-rate pools retain their own exclusive/LRU paths.
+                const bool can_evict_vram = (!varrate_disjoint) || (rr_cap == 0) || (bypass_cap == 0) || vic_has_ram;
                 const bool want_promote = (vr_cap > 0) && (tile_start < 0) && can_evict_vram && (
                     (bypass_cap == 0) || (admit_score[idx] >= ADMIT_THRESHOLD)
                 );
