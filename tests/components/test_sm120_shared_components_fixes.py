@@ -303,7 +303,7 @@ def test_mhc_emit_mxfp8_fails_fast_when_unsupported_or_unprepared(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_vocabulary_sampling_markov_opts_and_fused_summary_contracts():
+def test_vocabulary_sampling_markov_opts_and_fused_summary_contracts(monkeypatch):
     """Behavioral checks: opt4 op is absent, markov_batched_opt=4 is rejected, fused_summary defaults False."""
     assert vocabulary_sampling.ALLOWED_MARKOV_BATCHED_OPTS == (0, 1, 2, 3)
     assert not hasattr(torch.ops.flare, "markov_score_opt4")
@@ -323,6 +323,8 @@ def test_vocabulary_sampling_markov_opts_and_fused_summary_contracts():
         parameters=torch.zeros((4, 6), dtype=torch.float32),
         top_k=torch.zeros(4, dtype=torch.int32),
         histogram=torch.zeros((4, 8), dtype=torch.int32),
+        grammar_mask=torch.zeros((4, 1), dtype=torch.int32),
+        grammar_enabled=torch.zeros(4, dtype=torch.int32),
     )
     slots = torch.zeros(2, dtype=torch.int32)
     gens = torch.zeros(2, dtype=torch.int64)
@@ -340,6 +342,18 @@ def test_vocabulary_sampling_markov_opts_and_fused_summary_contracts():
             start=0, runtime=None, session=None, coordinator=None, name="bad.fs",
             fused_summary=1,
         )
+    monkeypatch.setattr(
+        vocabulary_sampling,
+        "prepare_triton",
+        lambda kernel, args, grid, **options: SimpleNamespace(kernel=kernel, args=args, grid=grid, options=options),
+    )
+    filtered = vocabulary_sampling.PreparedVocabularySoftmax(
+        logits, probs, valid, req, slots, gens, live, candidates,
+        start=0, runtime=None, session=None, coordinator=None, name="filtered.fs",
+        apply_filters=True, fused_summary=True,
+    )
+    filtered.prepare()
+    assert filtered.fused_summary is False and filtered.steps[0][1] is not None
 
 
 # ---------------------------------------------------------------------------
@@ -939,6 +953,10 @@ def test_attention_output_benchmark_inputs_shared_via_candidate_inputs(monkeypat
     c1 = captured_requests[0].benchmark_call(fake_state)
     assert isinstance(c0.owners[0], attention_output._BenchmarkFixture)
     assert c0.owners[0] is c1.owners[0]
+    fixture_ref = weakref.ref(c0.owners[0])
+    del c0, c1
+    gc.collect()
+    assert fixture_ref() is None
 
 
 def test_expert_overlap_missing_activation_plan_raises(monkeypatch):

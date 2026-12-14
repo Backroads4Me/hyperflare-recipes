@@ -10,7 +10,7 @@ import torch
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 
-from hyperflare_recipes.fixtures.resources import candidate_inputs
+from hyperflare_recipes.fixtures.resources import candidate_inputs, restore_seed
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
@@ -23,6 +23,23 @@ class _BenchmarkFixture:
 
     def __init__(self, *items):
         self.items = items
+
+
+def _make_seeded_operand(source_like):
+    generator = torch.Generator(device=source_like.device).manual_seed(4121)
+    raw = torch.randn(
+        source_like.shape, dtype=source_like.dtype, device=source_like.device, generator=generator
+    ).mul_(0.125)
+    values = raw if source_like.is_contiguous() else torch.empty_like(source_like).copy_(raw)
+    seed = torch.empty_strided(
+        values.shape,
+        values.stride(),
+        dtype=values.dtype,
+        device="cpu",
+        pin_memory=values.is_cuda,
+    )
+    seed.copy_(values)
+    return values, seed
 
 
 class PreparedGroupedOutputProjection:
@@ -196,14 +213,8 @@ class PreparedGroupedOutputProjection:
                 )
 
             def _make_inv_rope_fixture():
-                generator = torch.Generator(device=plan_source.device).manual_seed(4121)
-                seed = (
-                    torch.randn(
-                        plan_source.shape, dtype=plan_source.dtype, device=plan_source.device, generator=generator
-                    )
-                    * 0.125
-                )
-                values, out = torch.empty_like(plan_source), torch.empty_like(plan_output)
+                values, seed = _make_seeded_operand(plan_source)
+                out = torch.empty_like(plan_output)
                 pos = torch.arange(plan_source.shape[0], dtype=positions.dtype, device=plan_source.device)
                 cs = torch.zeros(cos_sin_cache.shape, dtype=cos_sin_cache.dtype, device=plan_source.device)
                 cs[:, : self.rope_dim // 2].fill_(1.0)
@@ -214,7 +225,7 @@ class PreparedGroupedOutputProjection:
             def benchmark(state):
                 holder = inv_rope_fixture()
                 values, out, seed, pos, cs = holder.items
-                return call(state, values, pos, cs, out, produce=lambda: values.copy_(seed), owners=(holder,))
+                return call(state, values, pos, cs, out, produce=lambda: restore_seed(values, seed), owners=(holder,))
 
             declare(
                 session,
@@ -244,14 +255,8 @@ class PreparedGroupedOutputProjection:
                 )
 
             def _make_plain_fixture():
-                generator = torch.Generator(device=plain_source.device).manual_seed(4121)
-                seed = (
-                    torch.randn(
-                        plain_source.shape, dtype=plain_source.dtype, device=plain_source.device, generator=generator
-                    )
-                    * 0.125
-                )
-                values, out = torch.empty_like(plain_source), torch.empty_like(plan_output)
+                values, seed = _make_seeded_operand(plain_source)
+                out = torch.empty_like(plan_output)
                 return _BenchmarkFixture(values, out, seed)
 
             plain_fixture = candidate_inputs(_make_plain_fixture, session=session)
@@ -259,7 +264,7 @@ class PreparedGroupedOutputProjection:
             def benchmark(state):
                 holder = plain_fixture()
                 values, out, seed = holder.items
-                return call(state, values, out, produce=lambda: values.copy_(seed), owners=(holder,))
+                return call(state, values, out, produce=lambda: restore_seed(values, seed), owners=(holder,))
 
             declare(
                 session,
