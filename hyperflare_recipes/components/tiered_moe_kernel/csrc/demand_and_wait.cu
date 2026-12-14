@@ -436,11 +436,6 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 int32_t own = vram_owner[s];
                 int32_t adm = (own >= 0) ? admit_score[layer * E + own] : 0;
                 sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
-                // When a disjoint non-exclusive RAM tier is present, prefer evicting RAM-backed
-                // VRAM slots over VRAM-only slots so hot experts are not dropped straight to NVMe.
-                if (varrate_disjoint && !exclusive_ram && rcap > 0 && own >= 0 && ram_slot[layer * E + own] < 0) {
-                    sc |= (1ULL << 62);
-                }
             }
         }
         s_vscore[i] = sc;

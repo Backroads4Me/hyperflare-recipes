@@ -6364,7 +6364,7 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         state5[14][int(state5[3][E5 + cold_e5].item())] = 1  # strictly coldest LRU victim
         rs_cold = int(state5[4][E5 + cold_e5].item())
         if rs_cold >= 0:
-            state5[17][rs_cold] = -1
+            state5[18][rs_cold] = -1  # ram_owner[rs_cold] = -1
             state5[4][E5 + cold_e5] = -1
         lru_promo5 = same_rate_ram5[0]
         state5[12][E5 + lru_promo5] = 4
@@ -6408,7 +6408,7 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
             if int(state5[3][E5 + e].item()) >= 0:
                 rs = int(state5[4][E5 + e].item())
                 if rs >= 0:
-                    state5[17][rs] = -1
+                    state5[18][rs] = -1  # ram_owner[rs] = -1
                     state5[4][E5 + e] = -1
         promo5_e = same_rate_ram5[1]
         pref5_e = same_rate_ram5[2]
@@ -6445,7 +6445,7 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         # Clear promo5_e's ram_slot too so EVERY VRAM slot in layer 1 has ram_slot < 0 before prefetch.
         rs_p = int(state5[4][E5 + promo5_e].item())
         if rs_p >= 0:
-            state5[17][rs_p] = -1
+            state5[18][rs_p] = -1  # ram_owner[rs_p] = -1
             state5[4][E5 + promo5_e] = -1
 
         # Verify speculative prefetch (even with bypass_cap >= 64) promotes into persistent VRAM
