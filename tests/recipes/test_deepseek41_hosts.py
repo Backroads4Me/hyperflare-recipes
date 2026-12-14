@@ -281,3 +281,60 @@ def test_deepseek41_prepare_rank_resolves_peer_dfly2_checkpoint(tmp_path, monkey
     else:
         assert inspected[1] == rank0_real.resolve()
         assert downloads == []
+
+
+def test_deepseek41_flash_1214_checkpoint_registration_and_resolution(tmp_path):
+    """DeepSeek-V4.1-Flash-1214 resolves by alias or repository and inherits the deepseek41 recipe."""
+    from dataclasses import replace
+
+    from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
+    from hyperflare_recipes.recipes import aliases, resolve
+
+    alias = "deepseek-v4.1-flash-1214"
+    repository = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    revision = "8108c1f477ea07125394e8be834696f6f9b13cfe"
+
+    assert alias in aliases()
+
+    baseline = resolve("deepseek-v4.1-flash")
+    resolved = resolve(alias)
+
+    assert resolved.directory is None
+    assert resolved.recipe is recipe.RECIPE
+    assert resolved.recipe is baseline.recipe
+    assert resolve(repository).checkpoint is resolved.checkpoint
+    assert resolve(f"{repository}@{revision}").checkpoint is resolved.checkpoint
+    assert resolved.model_id == repository
+    assert resolved.source == revision[:8]
+    assert resolved.snapshot(tmp_path) == (
+        tmp_path / "models--deepseek-ai--DeepSeek-V4.1-Flash-1214" / "snapshots" / revision
+    )
+
+    checkpoint = resolved.checkpoint
+    assert checkpoint.alias == alias
+    assert checkpoint.repository == repository
+    assert checkpoint.revision == revision
+    assert checkpoint.architecture == "DeepseekV41ForCausalLM"
+    assert checkpoint.stored_bytes == baseline.checkpoint.stored_bytes == 510_286_023_000
+    assert checkpoint.device_bytes == baseline.checkpoint.device_bytes == 306_557_453_640
+    assert checkpoint.draft_bytes == baseline.checkpoint.draft_bytes == 7_932_874_632
+    assert checkpoint.scale_compressed_device_bytes == {"csf": 298_063_988_040}
+    assert resolved.recipe.served_model_name == "DeepSeek-V4.1-Flash"
+    assert resolved.recipe.context == 1048576
+    assert resolved.recipe.page_tokens == 128
+    assert resolved.recipe.parameters == baseline.recipe.parameters
+
+    gpus = tuple(
+        planning.Gpu(index, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{index}", 96 << 30, 95 << 30, (12, 0))
+        for index in range(4)
+    )
+    baseline_plan = planning.fit(baseline.recipe, baseline.checkpoint, gpus, parameters=baseline.recipe.parameters)
+    csf_plan = planning.fit(resolved.recipe, checkpoint, gpus, parameters=resolved.recipe.parameters)
+    native_params = replace(
+        resolved.recipe.parameters,
+        expert_scale_compression=ExpertScaleCompressionParameters(encoding=None),
+    )
+    native_plan = planning.fit(resolved.recipe, checkpoint, gpus, parameters=native_params)
+    assert csf_plan.weights_bytes == baseline_plan.weights_bytes
+    assert csf_plan.weights_bytes < native_plan.weights_bytes
+    assert csf_plan.parameters == baseline_plan.parameters

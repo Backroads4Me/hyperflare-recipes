@@ -49,7 +49,12 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime,
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
-from ignition.preparation.host_memory import virtual_device_memory, release_unused
+from ignition.preparation.host_memory import (
+    device_memory_info,
+    release_unused,
+    tuning_growth_bytes_override,
+    virtual_device_memory,
+)
 from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
@@ -69,6 +74,7 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_shapes as _packed_prefill_shapes,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
@@ -168,6 +174,7 @@ class PreparationConfig(BasePreparationConfig):
     lcm_shards: int | None = None
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
+    is_exl3: bool = False
 
     @property
     def native_dense_activations(self) -> bool:
@@ -338,11 +345,23 @@ class PreparationConfig(BasePreparationConfig):
 
             if isinstance(self.devices, tuple) and len(self.devices) > 0:
                 EmbeddingHeadPartition.resolve_lcm_shards(24, len(self.devices), self.lcm_shards)
+        if self.is_exl3:
+            if self.tiered_moe_offload.uses_shared_extents:
+                raise ValueError(
+                    "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
+                )
+            if self.sm103 is not None:
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support SM103 preparation")
+            if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support TrellisMX sidecars")
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
-                else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                (1, 2, 3, 6) if self.is_exl3
+                else (
+                    (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                    else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                )
             )
         )
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
@@ -351,7 +370,8 @@ class PreparationConfig(BasePreparationConfig):
                 or any(type(d) is not int or d < 0 for d in self.devices)):
             raise ValueError(
                 "DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, "
-                "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, or explicit SM103 TP1 preparation"
+                "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, TP1/TP2/TP3/TP6 with EXL3, "
+                "or explicit SM103 TP1 preparation"
             )
         if self.is_dfly2 and len(self.devices) < 2:
             raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")
@@ -1583,13 +1603,33 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         and max(config.prefill_capacities, default=0) >= 512
         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
+    from hyperflare_recipes.components.sm103 import is_sm103
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from .exl3 import is_exl3_quantization
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
 
+    is_exl3 = config.is_exl3
+    if not is_exl3:
+        cfg_file = metadata_path / "config.json"
+        if cfg_file.is_file():
+            is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+    if is_exl3:
+        if is_sm103(device):
+            raise ValueError(
+                "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+            )
+        if config.tiered_moe_offload.uses_shared_extents:
+            raise ValueError(
+                "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
+            )
     tmx_source = (
-        config.trellismx_source
-        if config.trellismx_source is not None
-        else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+        None
+        if is_exl3
+        else (
+            config.trellismx_source
+            if config.trellismx_source is not None
+            else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+        )
     )
     model_tag = trellismx_predictor_model_tag(tmx_source)
     offload_params = config.tiered_moe_offload
@@ -1831,6 +1871,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 markov_runtime=None, coordinator=coordinator, result_runtime=result_collective,
                 block_proposal_broadcast=True,
                 vocabulary_parallel_sampling=use_vp_sampling,
+                vocabulary_filter_targets=sampling_policy_uses_filters(RECIPE.sampling_defaults),
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 forwards=DSparkForwards(
                     decoder_factory, DraftScratch,
@@ -2015,7 +2056,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if progress is not None:
         progress(f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
                  f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
-                 f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
+                 f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free, "
+                 f"{device_memory_info(device)[0] >> 20} MiB available")
         progress(f"Graph operand allocation by operation: {catalog_bytes}")
     def materialize():
         if feature_pool is not None:
@@ -2025,7 +2067,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+        growth_scope = (
+            tuning_growth_bytes_override(0)
+            if (
+                weights.config.is_exl3
+                and torch.cuda.get_device_properties(device).is_integrated
+            )
+            else contextlib.nullcontext()
+        )
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(), growth_scope:
             tuning = session.tune(show_progress=progress is not None and rank == 0,
                                   console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
@@ -2147,6 +2197,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
     weight_components = ("embedding", "norm", "head", "vision", "draft")
+    if getattr(weights, "steering", None) is not None:
+        weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,

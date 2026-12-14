@@ -7,16 +7,27 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
 `add_generation_prompt=false`). DeepSeek V4.1 also accepts integer scores
 `1..=100` in `reasoning_effort` (prompt hint, not a token budget).
 
-## `deepseek41` (`deepseek-v4.1-flash`)
+## `deepseek41` (`deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214`)
 
-- **Checkpoint and topology:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` (475.2 GiB
-  stored / 285.5 GiB device, 1,048,576-token context, 128-token logical pages,
+- **Checkpoints and topology:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` and
+  `deepseek-ai/DeepSeek-V4.1-Flash-1214` (475.2 GiB stored / 285.5 GiB device,
+  1,048,576-token context, 128-token logical pages,
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1)`). Supports TP3, TP4,
   TP6 (plus TP1 and TP2 with `--enable-offload`, and explicit SM103 TP1). When a
   snapshot-local TrellisMX sidecar (`trellismx_tp{W}/` or canonical
   `trellismx_tp2/` resharded on the fly for `W` in `{1, 2, 3, 4, 6}`) is present,
   resident TP2 is also supported without `--enable-offload`, and unified multi-TP
   exports share canonical TrellisMX atoms across resident and offloaded topologies.
+  Uniform-per-layer EXL3 `mul1` checkpoints (`quant_method == "exl3"`,
+  `codebook == "mul1"`, sentinel `0x83DCD12D`, bitrates `2..6`) are also
+  supported on SM120 and SM121 at resident TP1, TP2, TP3, and TP6 (TP4 is
+  excluded because 128-channel EXL3 Hadamard blocks require
+  `2304 % (TP * 128) == 0`). EXL3 checkpoints take precedence over co-located
+  TrellisMX sidecars, clear the implicit `csf` expert scale-compression default,
+  and reject SM103, `--enable-offload` / `--offload-extents-dir`, and
+  TrellisMX sidecars fail-closed. Present EXL3 qualification covers two-host
+  TP2 on SM121 (NVIDIA GB10); discrete SM120 EXL3 execution is implemented in
+  planning and loading but not yet qualified on SM120 hardware.
   TP3 splits 2,304-wide experts cleanly into 768-wide shards, pads 8 attention
   output groups to 9 (zero query/output weights on rank 2's extra group), and
   shards vocabulary into 43,136-row slices (excluding 128 padded logits before
@@ -51,8 +62,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     TP1 with `--enable-offload` for non-DFly2 unified exports, where TP1
     executes single-GPU full-vocabulary sampling while retaining the
     vocabulary-parallel `markov_head` LCM partition layout). Requires positive
-    draft depth, BF16 or FP8 Markov weights (rejects NVFP4 Markov), and
-    disabled top-k/top-p/min-p. Changes Markov partition layout (needs fresh
+    draft depth and BF16 or FP8 Markov weights (rejects NVFP4 Markov). Supports
+    distributed inclusive top-k, top-p, and min-p target filtering when declared
+    by the recipe sampling policy, while fixed-unfiltered policies omit the
+    radix passes. Changes Markov partition layout (needs fresh
     weight export). Qualified at TP4 concurrency 1; TP2 and higher concurrency
     remain open in [docs/TODO.txt](../TODO.txt).
   - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill (and
