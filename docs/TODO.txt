@@ -412,6 +412,20 @@
     supported configuration exports and passes native serving validation or
     remains explicitly rejected by planning.
 
+[ ] Complete isolated single-PR TP4 SM120 exported-core baseline-versus-PR
+    serving A/B for DeepSeek V4.1 stride-(0, 1) `token_page_table` slicing and
+    hoisted `row_shard_dma` `image_mask` sharding
+    (`hyperflare_recipes/recipes/deepseek41/{attention,decoder}.py`). A
+    combined-stack 4x RTX PRO 6000 SM120 TP4 export (`gb202-tp4-202612141516`,
+    `--row-shard-prefill --row-shard-attention`) passed live `flare run`
+    functional validation (21/21 streamed chat and responses multi-turn and
+    tool cases plus 1,698/1,698 BFCL v4 cases with zero server errors), and
+    single-GPU SM120 compiled `make_fx` and `torch.cuda.CUDAGraph`
+    `PreparedDecoder` parity passes, while an isolated baseline-versus-PR TP4
+    serving A/B remains pending while the four-GPU host serves live production
+    traffic. Close when matched TP4 SM120 PCIe baseline and PR cores pass
+    exported-core prefill parity and timing checks under `flare run`.
+
 [ ] Qualify a YaRN-scaled Qwen3.8 Flash Next context on SM103. Planning and
     preparation reject it because the SM103 sparse-attention score workspace
     grows with context and is unmeasured beyond 262144 tokens. Remove the
@@ -552,6 +566,14 @@
     exported-core collective qualification across all variants (`E2B`, `E4B`,
     `12B`, `26B-A4B`, `31B`) on SM120 and SM103. Close when TP2/TP4 CUDA tests
     and exported-core serving match TP1 reference outputs.
+
+[ ] Qualify remaining multi-TP canonical MXFP4 CSF topologies in `deepseek41`
+    (`--enable-offload --tp 1,2,4` / `--tp 2,4` multi-GPU offload coexistence
+    smoke, plus `--tp 4,6` / `--tp 3,6` on SM120 and `--tp 3,4` on SM121).
+    Unified `TP=3 + TP=4` (`LCM=12`) SM120 canonical resident export and live
+    `flare run` Gate A parity/throughput qualification completed; close once
+    multi-GPU `--enable-offload` coexistence smoke and remaining target
+    topologies pass exported-core serving.
 
 [ ] Qualify `qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, and `qwen4-35b-a3b-hybrid`
     at TP2/TP4 on SM120/121, and qualify all-NVFP4 `qwen4-35b-a3b` on SM103

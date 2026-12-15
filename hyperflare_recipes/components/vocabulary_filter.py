@@ -18,6 +18,8 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 from .shortlist_topk import f32_u32_to_ord
 
+_TALLY_BLOCK = 256
+
 
 @triton.jit
 def _begin(Records, Slots, Params, TopK, Search, Gates, WIDTH: tl.constexpr, VOCAB: tl.constexpr,
@@ -139,11 +141,11 @@ def _advance(Packet, Search, COUNT: tl.constexpr, WORLD: tl.constexpr, RANK_PAD:
 @triton.jit
 def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.constexpr,
           WIDTH: tl.constexpr, CAPACITY: tl.constexpr, LOCAL: tl.constexpr,
-          BLOCKS: tl.constexpr, BLOCK: tl.constexpr):
+          BLOCKS: tl.constexpr, BLOCK: tl.constexpr, PARTIAL_WORDS: tl.constexpr):
     tile, row = tl.program_id(0), tl.program_id(1)
     state = Search + row * 10
     live = tl.load(state + 3)
-    base = Partials + row * 6 * BLOCKS + tile
+    base = Partials + row * PARTIAL_WORDS * BLOCKS + tile
     if live < 0:
         tl.store(base + 4 * BLOCKS, 1.0)
     if live <= 0:
@@ -172,7 +174,8 @@ def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.cons
     origin = tl.load(base)
     weights = tl.exp(score - tl.where(origin > -float("inf"), origin, 0.0))
     tl.store(base + BLOCKS, tl.sum(weights, 0))
-    tl.store(base + 5 * BLOCKS, tl.sum(weights * weights, 0))
+    if PARTIAL_WORDS > 5:
+        tl.store(base + 5 * BLOCKS, tl.sum(weights * weights, 0))
 
 
 def _launch(kernel, grid, *args, **options):
@@ -181,16 +184,21 @@ def _launch(kernel, grid, *args, **options):
     kernel[grid](*args, **options, enable_fp_fusion=False)
 
 
-def filter_scores(scores, indices, partials, records, slots, params, top_k, gather, *, width, vocabulary, world):
+def filter_scores(scores, indices, partials, records, slots, params, top_k, gather, *, width, vocabulary, world,
+                  block: int = 256):
     """Mask local scores and refresh tile masses before the ordinary softmax reduction.
 
     Returns a one-element int32 device gate that is non-zero when at least one
     row requires post-filter summary reduction and all-gather (active top-k,
     top-p, min-p, or out-of-range filter invalidation).
     """
-    rows, _, blocks = partials.shape
+    rows, partial_words, blocks = partials.shape
     local = scores.shape[-1]
-    chunks = min(blocks, 64)
+    if partial_words not in (5, 6):
+        raise ValueError(f"partials must have 5 or 6 words, got {partial_words}")
+    if type(block) is not int or block <= 0 or (block & (block - 1)) != 0 or blocks != triton.cdiv(local, block):
+        raise ValueError(f"filter_scores block={block} does not match partials tiles={blocks} for local={local}")
+    chunks = min(triton.cdiv(local, _TALLY_BLOCK), 64)
     ranks = triton.next_power_of_2(world)
     capacity = params.shape[0]
     has_indices = indices is not None
@@ -206,11 +214,12 @@ def filter_scores(scores, indices, partials, records, slots, params, top_k, gath
         gate = gates[0 if count else 1, :1]
         for _ in range(8):
             _launch(_tally, (chunks, rows), scores, indices_arg, search, partial, COUNT=count,
-                    HAS_INDICES=has_indices, LOCAL=local, CHUNKS=chunks, BLOCK=256)
+                    HAS_INDICES=has_indices, LOCAL=local, CHUNKS=chunks, BLOCK=_TALLY_BLOCK)
             _launch(_packet, (rows,), partial, packet, CHUNKS=chunks, PAD=triton.next_power_of_2(chunks))
             gathered = gather(packet.view(torch.float32), output=radix_gathered, gate=gate)
             _launch(_advance, (rows,), gathered.view(torch.float64), search, COUNT=count,
                     WORLD=world, RANK_PAD=ranks, num_warps=1)
     _launch(_mask, (blocks, rows), scores, indices_arg, search, partials, params, slots,
-            HAS_INDICES=has_indices, WIDTH=width, CAPACITY=capacity, LOCAL=local, BLOCKS=blocks, BLOCK=256)
+            HAS_INDICES=has_indices, WIDTH=width, CAPACITY=capacity, LOCAL=local,
+            BLOCKS=blocks, BLOCK=block, PARTIAL_WORDS=partial_words)
     return gates[2, :1]
