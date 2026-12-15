@@ -13,12 +13,18 @@ import torch
 _STREAMS = {}  # (device index, purpose, low_priority, high_priority) -> torch.cuda.ExternalStream
 
 
+def _cuda_device_index(device) -> int:
+    device = torch.device(device)
+    if device.type != "cuda" or device.index is None:
+        raise ValueError(f"side_stream requires an explicit CUDA device index (e.g. 'cuda:0'), got {device!r}")
+    return device.index
+
+
 def side_stream(device, purpose, *, low_priority: bool = False, high_priority: bool = False):
     """Return the dedicated side stream of ``purpose`` on ``device`` (created on first use)."""
     if low_priority and high_priority:
         raise ValueError("side_stream cannot set both low_priority and high_priority")
-    device = torch.device(device)
-    index = device.index if device.index is not None else torch.cuda.current_device()
+    index = _cuda_device_index(device)
     key = (index, purpose, bool(low_priority), bool(high_priority))
     stream = _STREAMS.get(key)
     if stream is None:
@@ -53,8 +59,7 @@ def side_stream(device, purpose, *, low_priority: bool = False, high_priority: b
 
 def streams_on(device, purposes=None):
     """Return registered side streams created on ``device`` (optionally filtered by ``purposes``)."""
-    device = torch.device(device)
-    index = device.index if device.index is not None else torch.cuda.current_device()
+    index = _cuda_device_index(device)
     allowed = None if purposes is None else frozenset(purposes)
     return tuple(
         stream
