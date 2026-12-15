@@ -25,12 +25,17 @@ from ignition.preparation.scratch import ScratchArena, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
-_ALLOWED_SH_DN_K_STRIDES: dict[int, tuple[int, ...]] = {
-    576: (576, 640),
-    768: (768, 896),
-    1152: (1152, 1280),
-    2304: (2304, 2432),
-}
+_SUPPORTED_PERSISTENT_INTERS = frozenset(persistent.LAYER_SUPPORTED_INTERS) | frozenset(
+    persistent.TRELLISMX_SUPPORTED_INTERS
+)
+
+
+def _allowed_sh_dn_k_strides(intermediate: int) -> tuple[int, int] | None:
+    """Return the unpadded and 128-tile-padded shared down-projection K strides."""
+    inter = int(intermediate)
+    if inter not in _SUPPORTED_PERSISTENT_INTERS:
+        return None
+    return (inter, ((inter // 128) + 1) * 128)
 
 
 def _w4a8_planes(experts) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool] | None:
@@ -108,7 +113,7 @@ def _shared_mxfp8_planes(
         or down.out_features != hidden
     ):
         return None
-    allowed_k = _ALLOWED_SH_DN_K_STRIDES.get(int(intermediate))
+    allowed_k = _allowed_sh_dn_k_strides(int(intermediate))
     if allowed_k is None:
         return None
     if (
@@ -211,9 +216,6 @@ def _record_persistent_weights(
                     record_numeric_tensor(lut)
 
 
-_DEFAULT_WORKSPACE_KEY: tuple[object, ...] = ("default",)
-
-
 def _csf_base_view(tensor: torch.Tensor) -> torch.Tensor:
     """Return a fixed 16-byte uint8 view at ``tensor``'s base address for cross-rank AOT guards."""
     flat = tensor.reshape(-1).view(torch.uint8)
@@ -246,16 +248,10 @@ class PersistentMoeWorkspace:
     def workspace_nbytes(self) -> int:
         return sum(self._workspace_nbytes.values())
 
-    @property
-    def workspaces(self) -> dict[tuple[object, ...], torch.Tensor]:
-        return dict(self._workspaces)
-
-    def workspace_nbytes_for(self, key: tuple[object, ...] = _DEFAULT_WORKSPACE_KEY) -> int:
+    def workspace_nbytes_for(self, key: tuple[object, ...]) -> int:
         return self._workspace_nbytes.get(key, 0)
 
-    def reserve_workspace(
-        self, nbytes: int, *, key: tuple[object, ...] = _DEFAULT_WORKSPACE_KEY
-    ) -> None:
+    def reserve_workspace(self, nbytes: int, *, key: tuple[object, ...]) -> None:
         self._workspace_nbytes[key] = max(self._workspace_nbytes.get(key, 0), int(nbytes))
 
     def reserve_p8_scratch(self, nbytes: int) -> None:
@@ -269,7 +265,7 @@ class PersistentMoeWorkspace:
         self,
         nbytes: int | None = None,
         *,
-        key: tuple[object, ...] = _DEFAULT_WORKSPACE_KEY,
+        key: tuple[object, ...],
     ) -> torch.Tensor:
         if nbytes is not None:
             self.reserve_workspace(nbytes, key=key)
@@ -609,18 +605,19 @@ class PreparedPersistentMoeLayer:
                 scratch = torch.zeros(
                     state.scratch.scratch_specs()[0].nbytes, dtype=torch.uint8, device=device
                 )
+                out_tmp = torch.empty_like(output)
                 binding = state.bind(
                     a=source,
                     topk_ids=torch.zeros((tokens, top_k), dtype=torch.int32, device=device),
                     topk_weights=torch.full(
                         (tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device
                     ),
-                    output=output,
+                    output=out_tmp,
                     scratch=scratch,
                 )
                 return PreparedCall(
                     run=lambda: state.run(binding),
-                    owners=prime_owners(workspace, scratch, binding),
+                    owners=prime_owners(workspace, scratch, out_tmp, binding),
                 )
 
             # pre_plan and post_plan materialize kernels on plan setup;

@@ -522,3 +522,45 @@ def test_shared_mxfp8_planes_validation_on_cpu(monkeypatch):
         down=MXFP8LinearWeight(bad_dn_rows, in_features=inter, out_features=hidden, padded_in_features=704),
     )
     assert pm._shared_mxfp8_planes(bad_shared, hidden=hidden, intermediate=inter, device=cpu) is None
+
+    # Every supported intermediate admits both unpadded and 128-tile-padded down K-strides.
+    assert pm._allowed_sh_dn_k_strides(576) == (576, 640)
+    assert pm._allowed_sh_dn_k_strides(768) == (768, 896)
+    assert pm._allowed_sh_dn_k_strides(1152) == (1152, 1280)
+    assert pm._allowed_sh_dn_k_strides(2304) == (2304, 2432)
+    assert pm._allowed_sh_dn_k_strides(2048) is None
+
+
+def test_persistent_moe_workspace_requires_explicit_layout_key():
+    ws = PersistentMoeWorkspace(device=torch.device("cpu"))
+    assert not hasattr(ws, "workspaces")
+    with pytest.raises(TypeError):
+        ws.workspace_nbytes_for()  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        ws.reserve_workspace(1024)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        ws.ensure_workspace(1024)  # type: ignore[call-arg]
+
+
+def test_preparation_forward_namespace_isolates_persistent_moe_decode():
+    import hashlib
+    import json
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+
+    tiered = SimpleNamespace(identity_fields=lambda: {"tiered_offload": False})
+    base_ns = ds_bootstrap._preparation_forward_namespace(tiered, persistent_moe_decode=False)
+    persistent_ns = ds_bootstrap._preparation_forward_namespace(tiered, persistent_moe_decode=True)
+
+    assert base_ns == {"tiered_offload": False}
+    assert persistent_ns == {"tiered_offload": False, "persistent_moe_decode": True}
+
+    tuning_payload = ds_bootstrap._preparation_identity_payload({"hidden_size": 5120}, ["abc"], world_size=4)
+    base_id = hashlib.sha256(json.dumps({**tuning_payload, **base_ns}, sort_keys=True).encode()).hexdigest()
+    legacy_id = hashlib.sha256(
+        json.dumps({**tuning_payload, **tiered.identity_fields()}, sort_keys=True).encode()
+    ).hexdigest()
+    persistent_id = hashlib.sha256(
+        json.dumps({**tuning_payload, **persistent_ns}, sort_keys=True).encode()
+    ).hexdigest()
+    assert base_id == legacy_id
+    assert persistent_id != base_id

@@ -679,7 +679,10 @@ def test_trellismx_p8_persistent_moe_parity_compile_and_graph_replay(intermediat
 
 
 def test_persistent_moe_autotune_benchmarks_w4a8_and_trellismx(tmp_path):
+    import uuid
+
     device = _require_sm120()
+    run_tag = uuid.uuid4().hex
     tokens = 4
     gen = torch.Generator(device=device).manual_seed(1234)
     x = (torch.randn((tokens, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
@@ -692,7 +695,7 @@ def test_persistent_moe_autotune_benchmarks_w4a8_and_trellismx(tmp_path):
     pws = PersistentMoeWorkspace(device=device)
     with RecordedPreparationSession(
         device=device,
-        checkpoint=f"persistent-autotune-w4a8-{tmp_path.name}",
+        checkpoint=f"persistent-autotune-w4a8-{run_tag}",
         workload_schema="persistent-autotune-v1",
         numerical_policy="default",
         autotune_effort="default",
@@ -731,7 +734,7 @@ def test_persistent_moe_autotune_benchmarks_w4a8_and_trellismx(tmp_path):
     pws2 = PersistentMoeWorkspace(device=device)
     with RecordedPreparationSession(
         device=device,
-        checkpoint=f"persistent-autotune-tmx-{tmp_path.name}",
+        checkpoint=f"persistent-autotune-tmx-{run_tag}",
         workload_schema="persistent-autotune-tmx-v1",
         numerical_policy="default",
         autotune_effort="default",
@@ -845,6 +848,132 @@ def test_w4a8_persistent_moe_multi_regime_workspace_isolation():
         torch.cuda.synchronize(device)
         assert torch.equal(g_out_m4, ref_m4)
         assert torch.equal(g_out_m14, ref_m14)
+
+
+def test_trellismx_p8_persistent_moe_multi_regime_workspace_isolation():
+    """Verify TrellisMX P8 M=4 (RP2) and M=24 (1-plane) graphs alternate cleanly on one workspace."""
+    device = _require_sm120()
+    layer = _make_trellismx_p8_layer_weights(
+        num_experts=384, intermediate=1152, device=device, seed=67
+    )
+    gen = torch.Generator(device=device).manual_seed(68)
+    x_m4 = (torch.randn((4, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    x_m24 = (torch.randn((24, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    unfused_m4 = _run_unfused_reference(
+        x_m4,
+        router=layer["router"],
+        cb=layer["cb"],
+        experts=layer["experts"],
+        shared=layer["shared"],
+        top_k=6,
+    )
+    unfused_m24 = _run_unfused_reference(
+        x_m24,
+        router=layer["router"],
+        cb=layer["cb"],
+        experts=layer["experts"],
+        shared=layer["shared"],
+        top_k=6,
+    )
+
+    arena = ScratchArena(device)
+    pws = PersistentMoeWorkspace(device=device)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="persistent-trellismx-multi-regime",
+        workload_schema="persistent-trellismx-multi-regime-v1",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        session.register_scratch(arena)
+        layer_m4 = PreparedPersistentMoeLayer(
+            x_m4,
+            router=layer["router"],
+            correction_bias=layer["cb"],
+            experts=layer["experts"],
+            shared=layer["shared"],
+            output=torch.empty_like(x_m4),
+            top_k=6,
+            score_func="sqrtsoftplus",
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            session=session,
+            name="test.trellismx.m4",
+            workspace=arena,
+            persistent_workspace=pws,
+        ).functional(session=session)
+        layer_m24 = PreparedPersistentMoeLayer(
+            x_m24,
+            router=layer["router"],
+            correction_bias=layer["cb"],
+            experts=layer["experts"],
+            shared=layer["shared"],
+            output=torch.empty_like(x_m24),
+            top_k=6,
+            score_func="sqrtsoftplus",
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            session=session,
+            name="test.trellismx.m24",
+            workspace=arena,
+            persistent_workspace=pws,
+        ).functional(session=session)
+        session.tune(show_progress=False)
+
+        assert layer_m4.backend == "trellismx_p8" and layer_m24.backend == "trellismx_p8"
+        assert layer_m4.pre_query.p8_input_mode == "rp2"
+        assert layer_m24.pre_query.p8_input_mode == "1plane"
+        assert layer_m4.ws is not None and layer_m24.ws is not None
+        assert layer_m4.ws is not layer_m24.ws
+        assert layer_m4.p8_scratch is not None and layer_m4.p8_scratch is layer_m24.p8_scratch
+        assert len(pws.buffers()) == 3
+
+        g_in_m4, g_out_m4 = x_m4.clone(), torch.empty_like(x_m4)
+        g_in_m24, g_out_m24 = x_m24.clone(), torch.empty_like(x_m24)
+        graph_m4 = torch.cuda.CUDAGraph()
+        graph_m24 = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph_m4):
+            g_out_m4.copy_(layer_m4(g_in_m4))
+        with session.capture(), torch.cuda.graph(graph_m24):
+            g_out_m24.copy_(layer_m24(g_in_m24))
+        pws.reset()
+        torch.cuda.synchronize(device)
+
+        ref_m4 = torch.empty_like(g_out_m4)
+        ref_m24 = torch.empty_like(g_out_m24)
+        with kernel_resolution_guard("test_trellismx_multi_regime"):
+            alloc_before = torch.cuda.memory_allocated(device)
+            graph_m4.replay()
+            torch.cuda.synchronize(device)
+            ref_m4.copy_(g_out_m4)
+            graph_m24.replay()
+            torch.cuda.synchronize(device)
+            ref_m24.copy_(g_out_m24)
+            g_out_m4.zero_()
+            g_out_m24.zero_()
+            graph_m4.replay()
+            graph_m24.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_allocated(device) == alloc_before
+            replay_cos_m4 = torch.nn.functional.cosine_similarity(
+                g_out_m4.float().reshape(-1), ref_m4.float().reshape(-1), dim=0
+            ).item()
+            replay_cos_m24 = torch.nn.functional.cosine_similarity(
+                g_out_m24.float().reshape(-1), ref_m24.float().reshape(-1), dim=0
+            ).item()
+            assert replay_cos_m4 > 0.99999
+            assert replay_cos_m24 > 0.99999
+            torch.testing.assert_close(g_out_m4.float(), ref_m4.float(), rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(g_out_m24.float(), ref_m24.float(), rtol=2e-2, atol=2e-2)
+
+    cos_m4 = torch.nn.functional.cosine_similarity(
+        g_out_m4.float().reshape(-1), unfused_m4.float().reshape(-1), dim=0
+    ).item()
+    cos_m24 = torch.nn.functional.cosine_similarity(
+        g_out_m24.float().reshape(-1), unfused_m24.float().reshape(-1), dim=0
+    ).item()
+    assert cos_m4 > 0.999, f"TrellisMX M=4 multi-regime parity too low: {cos_m4}"
+    assert cos_m24 > 0.999, f"TrellisMX M=24 multi-regime parity too low: {cos_m24}"
 
 
 def test_w4a8_csf_variable_length_scale_views_preserve_fixed_compile_shape():

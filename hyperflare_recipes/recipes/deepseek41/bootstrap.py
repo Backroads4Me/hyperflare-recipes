@@ -1520,6 +1520,18 @@ def _preparation_identity_payload(
     return payload
 
 
+def _preparation_forward_namespace(
+    tiered,
+    *,
+    persistent_moe_decode: bool = False,
+) -> dict[str, object]:
+    """Build the AOT forward-cache namespace and server identity overlay."""
+    namespace = dict(tiered.identity_fields())
+    if persistent_moe_decode:
+        namespace["persistent_moe_decode"] = True
+    return namespace
+
+
 def _capture_w4a8_resident_repack(
     layers,
     *,
@@ -1951,12 +1963,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
         )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
-        identity_payload = {**tuning_payload, **tiered.identity_fields()}
+        forward_namespace = _preparation_forward_namespace(
+            tiered, persistent_moe_decode=config.persistent_moe_decode
+        )
+        identity_payload = {**tuning_payload, **forward_namespace}
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
+            device=device, checkpoint=tuning_identity, forward_namespace=forward_namespace,
             workload_schema="deepseek41-text", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
