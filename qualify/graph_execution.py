@@ -425,7 +425,11 @@ class MutableReset:
                 add(prefix + ".attention_workspace", owner.attention_workspace)
             elif hasattr(owner, "sampler"):
                 sampler(prefix + ".sampler", owner.sampler)
-        self.pristine_request = {field.name: getattr(requests, field.name).cpu().clone() for field in fields(requests)}
+        self.pristine_request = {
+            field.name: value.cpu().clone()
+            for field in fields(requests)
+            if isinstance(value := getattr(requests, field.name), torch.Tensor)
+        }
 
     def _require_idle_executor(self, executor):
         if (executor is None or executor is not self.model.runtime or executor.outstanding != 0):
@@ -817,7 +821,9 @@ def run_comparison(model, state, requests, scratch, cache, reset, scenario, evid
         for field in fields(layer):
             tensor = getattr(layer, field.name)
             readback_bytes += tensor[0].nbytes * (tracked_pages + 2) if field.name.endswith("cache") else tensor.nbytes
-    readback_bytes += sum(getattr(requests, field.name).nbytes for field in fields(requests))
+    readback_bytes += sum(
+        value.nbytes for field in fields(requests) if isinstance(value := getattr(requests, field.name), torch.Tensor)
+    )
     readback_bytes += sum(tensor.nbytes for tensor in model.buffers.values()) + scratch.logits.nbytes
     readback_bytes += reset.features.generation.nbytes + 2 * reset.features.count.nbytes
     feature_rows = max(1, int(scenario.image["vision_inputs"]["vision_num_patches"].item()) // 4)
@@ -826,7 +832,9 @@ def run_comparison(model, state, requests, scratch, cache, reset, scenario, evid
         "hybrid_padding": "Every tracked row is compared bytewise, including alignment padding.",
         "qsa_pages": [0, tracked_pages], "qsa_far_canary_page": model.memory_report["pages"] - 1,
         "qsa_raw": "All seven QSA fields are covered; full selected pages and all raw slots include invalid payload bytes.",
-        "request_fields": [field.name for field in fields(requests)],
+        "request_fields": [
+            field.name for field in fields(requests) if isinstance(getattr(requests, field.name), torch.Tensor)
+        ],
         "mismatches": "Byte differences retain a64KiB window beginning256bytes before the first difference, plus total differing-byte count and full tensor hashes.",
         "two_frame_groups": [[command["sequence"] for command in group] for group in scenario.groups if len(group) == 2],
         "expected_stage_readback_bytes_upper_bound": readback_bytes,
@@ -869,7 +877,11 @@ def run_comparison(model, state, requests, scratch, cache, reset, scenario, evid
                     for slot in range(cpu.shape[0]):
                         evidence.tensor(side, stage, f"{name}.raw_slot{slot}", cpu[slot], parent=name,
                             offset=slot * cpu[slot].nbytes)
-        request_cpu = {field.name: getattr(requests, field.name).cpu() for field in fields(requests)}
+        request_cpu = {
+            field.name: value.cpu()
+            for field in fields(requests)
+            if isinstance(value := getattr(requests, field.name), torch.Tensor)
+        }
         for name, cpu in request_cpu.items():
             evidence.tensor(side, stage, "request." + name, cpu)
             for slot in range(4):

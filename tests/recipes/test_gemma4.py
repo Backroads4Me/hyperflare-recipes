@@ -1074,6 +1074,7 @@ def test_gemma4_speculative_rounds_prepare_consume_inputs(monkeypatch):
             live_rows=torch.zeros(1, dtype=torch.int32),
             query_lengths=torch.ones(1, dtype=torch.int32),
         )
+        inst.metadata = SimpleNamespace(query_start_loc=torch.zeros(2, dtype=torch.int32))
         inst.decoder = SimpleNamespace(scratch=SimpleNamespace(logits=torch.zeros(4, 16)), release_outputs=lambda: None)
         inst.draft = SimpleNamespace(logits=torch.zeros(1, 16), release_examples=lambda: None)
         inst.probabilities = torch.zeros(1, 1, 16)

@@ -68,7 +68,8 @@ class PreparedCausalDraftRound:
         b, w = self.batch, self.width
         args = (self.requests, self.inputs.row_slot_ids[:b], self.inputs.row_generations[:b], self.inputs.live_rows)
         target = PreparedSpeculativeDistributions(self.decoder.scratch.logits.view(b, w, -1), *args,
-            self.drafts, token_limits=self.inputs.query_lengths[:b], workspace=self.sampling_scratch["target"])
+            self.drafts, token_limits=self.inputs.query_lengths[:b],
+            row_offsets=self.metadata.query_start_loc[:b], workspace=self.sampling_scratch["target"])
         draft_logits = torch.empty(self.draft.logit_shape, dtype=self.draft.logit_dtype, device=self.requests.generation.device)
         proposals = tuple(PreparedDraftDistribution(draft_logits.view(b, 1, -1), *args,
             self.drafts, prefix_offset=i, seed=self.seed, offset=self.offset, sampled=self.sampled,
@@ -102,6 +103,12 @@ class PreparedCausalDraftRound:
         self.probabilities = self.valid = self.seed = self.offset = self.base_offset = self.sampled = None
         self.sampling_scratch = None
         self.operations = target, proposals, verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if getattr(target, "grammar_delivery", None) is not None
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
 
     def __call__(self):
         b, w = self.batch, self.width
@@ -150,8 +157,34 @@ class PreparedCausalDraftRound:
             before, limits, states, self.inputs.page_tables[safe], candidates, self.inputs.live_rows,
             steering_scales=steering_scales,
         )
+        gd = getattr(target, "grammar_delivery", None)
+        row_offsets = metadata.query_start_loc[:b]
+        if gd is not None:
+            from ignition.components.grammar_delivery import publish_grammar_proposals
+
+            publish_grammar_proposals(
+                self.inputs.row_slot_ids[:b],
+                self.inputs.row_generations[:b],
+                row_offsets,
+                metadata.lengths,
+                self.inputs.live_rows,
+                metadata.query_start_loc[b:b + 1],
+                drafts,
+                self.requests.generation,
+                self.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                self.sequence,
+            )
         hidden, logits, auxiliary, records = self.decoder(metadata)
-        p = target.run(scratch["target"], logits.view(b, w, -1), candidates=drafts)
+        p = target.run(
+            scratch["target"],
+            logits.view(b, w, -1),
+            candidates=drafts,
+            **({"row_offsets": row_offsets} if gd is not None else {}),
+        )
         target_valid = scratch["target"]["valid"]
         acceptance = verify.run(scratch["verify"], probabilities, p, target_valid,
             drafts=drafts, draft_valid=valid, disjoint=True, consume_inputs=True)

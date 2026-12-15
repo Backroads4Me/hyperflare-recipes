@@ -252,7 +252,7 @@ def _handoff(f, admitted):
 def test_captured_packed_round_matches_prefix_oracle_state_rng_and_poison(depth, compiled, token_capacity):
     f = _fixture(depth, token_capacity=token_capacity)
     state, inputs, owner = f.state, f.inputs, f.owner
-    originals = {name: value.clone() for name, value in vars(state).items()}
+    originals = {name: value.clone() for name, value in vars(state).items() if isinstance(value, torch.Tensor)}
     rng_originals = {name: value.clone() for name, value in vars(f.rng).items()}
     input_originals = {
         field.name: value.clone()
@@ -310,7 +310,8 @@ def test_captured_packed_round_matches_prefix_oracle_state_rng_and_poison(depth,
         operation()
 
     def result():
-        return [value.cpu().clone() for value in (*vars(state).values(), *vars(f.rng).values(),
+        return [value.cpu().clone() for value in (
+            *(v for v in vars(state).values() if isinstance(v, torch.Tensor)), *vars(f.rng).values(),
             owner.offset, owner.generation, owner.completion.records, f.commit.emitted_count,
             inputs.query_lengths)]
 
@@ -372,7 +373,7 @@ def test_native_packed_signature_prefix_upload_and_terminal_feedback(survival):
     from ignition.preparation.execution import GraphSignature, PreparedExecution
 
     f = _fixture(3)
-    initial_state = {name: value.clone() for name, value in vars(f.state).items()}
+    initial_state = {name: value.clone() for name, value in vars(f.state).items() if isinstance(value, torch.Tensor)}
     initial_rng = {name: value.clone() for name, value in vars(f.rng).items()}
     initial_offset, initial_generation = f.owner.offset.clone(), f.owner.generation.clone()
     f.logits.fill_(-torch.inf)
@@ -397,7 +398,8 @@ def test_native_packed_signature_prefix_upload_and_terminal_feedback(survival):
         f.logits[:, :, 101].fill_(8. - float(limits[0]))
 
     def snapshot():
-        return [tensor.cpu().clone() for tensor in (*vars(f.state).values(), *vars(f.rng).values(),
+        return [tensor.cpu().clone() for tensor in (
+                *(v for v in vars(f.state).values() if isinstance(v, torch.Tensor)), *vars(f.rng).values(),
                 f.owner.offset, f.owner.generation, f.inputs.query_lengths, f.commit.emitted_count)]
 
     operation = compile_forward(f.operation)
@@ -477,7 +479,7 @@ def test_native_two_rounds_preserve_frames_lengths_and_terminal_state():
     f.logits.fill_(-torch.inf)
     for position in range(8):
         f.logits[:, position, 5 + position] = 8.
-    initial_state = {name: value.clone() for name, value in vars(f.state).items()}
+    initial_state = {name: value.clone() for name, value in vars(f.state).items() if isinstance(value, torch.Tensor)}
     initial_rng = {name: value.clone() for name, value in vars(f.rng).items()}
     initial_offset, initial_generation = f.owner.offset.clone(), f.owner.generation.clone()
     variants = (([1, 4, 2, 4], .75), ([4, 1, 4, 2], .25))
@@ -494,7 +496,8 @@ def test_native_two_rounds_preserve_frames_lengths_and_terminal_state():
         f.confidence_output.fill_(-91.)
 
     def snapshot():
-        return [tensor.cpu().clone() for tensor in (*vars(f.state).values(), *vars(f.rng).values(),
+        return [tensor.cpu().clone() for tensor in (
+                *(v for v in vars(f.state).values() if isinstance(v, torch.Tensor)), *vars(f.rng).values(),
                 f.owner.offset, f.owner.generation)]
 
     operation = compile_forward(f.operation)
@@ -514,7 +517,9 @@ def test_native_two_rounds_preserve_frames_lengths_and_terminal_state():
             f.inputs.query_lengths.cpu().clone()))
         if sequence == 1:
             assert f.state.status[0].item() == 2
-            terminal_state = {name: value[0].clone() for name, value in vars(f.state).items()}
+            terminal_state = {
+                name: value[0].clone() for name, value in vars(f.state).items() if isinstance(value, torch.Tensor)
+            }
         else:
             for name, value in terminal_state.items():
                 assert torch.equal(getattr(f.state, name)[0], value), name
@@ -596,7 +601,7 @@ def test_compiled_parallel_draft_ragged_target_matches_rectangle_state():
         draft=_draft_factory, markov=None)
     o.tables, o.workspace, o.markov_runtime = None, None, None
     o.block_size, o.logit_offset, o.page_tokens, o.rng = 4, 0, 64, f.rng
-    initial_state = {name: value.clone() for name, value in vars(f.state).items()}
+    initial_state = {name: value.clone() for name, value in vars(f.state).items() if isinstance(value, torch.Tensor)}
     initial_rng = {name: value.clone() for name, value in vars(f.rng).items()}
     initial_offset, initial_generation = o.offset.clone(), o.generation.clone()
 
@@ -611,7 +616,8 @@ def test_compiled_parallel_draft_ragged_target_matches_rectangle_state():
         o.completion.records.fill_(-91)
 
     def snapshot():
-        return [tensor.cpu().clone() for tensor in (*vars(f.state).values(), *vars(f.rng).values(),
+        return [tensor.cpu().clone() for tensor in (
+            *(v for v in vars(f.state).values() if isinstance(v, torch.Tensor)), *vars(f.rng).values(),
             o.offset, o.generation, o.pool.last_hidden, o.completion.records)]
 
     expected = None
@@ -705,7 +711,7 @@ def _tp_rank(rank, rendezvous, sockets):
             f = _fixture(3, rank=rank, world=4, runtime=runtime, broadcast=broadcast,
                          coordinator=coordinator, session=session)
             session.tune()
-            initial_state = {name: value.clone() for name, value in vars(f.state).items()}
+            initial_state = {name: value.clone() for name, value in vars(f.state).items() if isinstance(value, torch.Tensor)}
             initial_rng = {name: value.clone() for name, value in vars(f.rng).items()}
             initial_offset = f.owner.offset.clone()
             f.prefix_limits.copy_(torch.tensor([1, 4, 4, 4], dtype=torch.int32, device="cuda"))
@@ -975,7 +981,7 @@ def test_worker_serialized_packed_round_restores_and_captures(tmp_path, monkeypa
     f.logits.fill_(-torch.inf)
     for position in range(8):
         f.logits[:, position, 5 + position] = 8.
-    initial_state = {name: value.clone() for name, value in vars(f.state).items()}
+    initial_state = {name: value.clone() for name, value in vars(f.state).items() if isinstance(value, torch.Tensor)}
     initial_rng = {name: value.clone() for name, value in vars(f.rng).items()}
     initial_offset, initial_generation = f.owner.offset.clone(), f.owner.generation.clone()
     materialized = []
@@ -1082,7 +1088,7 @@ def _ordinary_generation_rank(rank, rendezvous):
             outputs = completion_outputs(torch.zeros((2, 4, 32), dtype=torch.int64, device=device))
             frame = torch.zeros(1, dtype=torch.int32, device=device)
             sequence = torch.ones(1, dtype=torch.int64, device=device)
-            initial = {name: value.clone() for name, value in vars(state).items()}
+            initial = {name: value.clone() for name, value in vars(state).items() if isinstance(value, torch.Tensor)}
             operation = PreparedGeneration(decoder, batch, outputs, frame, sequence, runtime=runtime,
                 coordinator=coordinator, session=session, name="ordinary", workspace=None)
             session.tune(show_progress=False)
@@ -1112,7 +1118,7 @@ def _ordinary_generation_rank(rank, rendezvous):
                 graph.replay()
                 torch.cuda.synchronize()
                 assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
-                values = {name: value.cpu() for name, value in vars(state).items()}
+                values = {name: value.cpu() for name, value in vars(state).items() if isinstance(value, torch.Tensor)}
                 assert values["pending_token"].tolist() == [5, 4, 4, 5]
                 assert values["status"].tolist() == [2, 1, 1, 1]
                 assert values["consumed_tokens"].tolist() == [11, 10, 10, 10 + step]

@@ -221,7 +221,8 @@ def _native_generation(model, delivery, frame, sequence, session, resident, *, p
             assert torch.isfinite(vision.arena).all()
             _compare_image_embedding(model, vision, inputs)
         state = (pool.backing, *pool.pages.values(),
-                 *(getattr(requests, name) for name in requests.__dataclass_fields__),
+                 *(value for name in requests.__dataclass_fields__
+                   if isinstance(value := getattr(requests, name), torch.Tensor)),
                  *completion.buffers().values())
         emitted, consumed = [], []
         rounds = [("prefill", length, index == len(chunks) - 1) for index, length in enumerate(chunks)]
@@ -377,12 +378,16 @@ def _native_speculation(model, delivery, frame, sequence, session, resident,
     draft_logits = torch.empty((1, 7, model.cfg.vocab_size), dtype=torch.float32, device="cuda")
     draft_probabilities = torch.empty_like(draft_logits)
     target_probabilities = torch.empty_like(logits)
+    request_fields = tuple(
+        name for name in requests.__dataclass_fields__
+        if isinstance(getattr(requests, name), torch.Tensor)
+    )
     state = (pool.backing, *pool.pages.values(),
-             *(getattr(requests, name) for name in requests.__dataclass_fields__),
+             *(getattr(requests, name) for name in request_fields),
              *completion.buffers().values(), rng.generation, rng.target_offset,
              proposal_generation, proposal_offset)
     state_names = ("continuation", *pool.pages,
-                   *requests.__dataclass_fields__, *completion.buffers(),
+                   *request_fields, *completion.buffers(),
                    "target_rng_generation", "target_rng_offset", "proposal_generation", "proposal_offset")
     initial = tuple(value.clone() for value in state)
 

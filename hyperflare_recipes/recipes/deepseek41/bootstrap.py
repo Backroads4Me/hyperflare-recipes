@@ -89,6 +89,10 @@ from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import PreparedDraft
 from .engram import LookaheadInputs, Tables
+from hyperflare_recipes.components.grammar_delivery import (
+    attach_recipe_grammar_delivery,
+    grammar_delivery_enabled,
+)
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
@@ -1846,9 +1850,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
     frame = torch.zeros(1, dtype=torch.int32, device=device)
+    grammar_readiness = grammar_delivery_enabled(shard=shard)
     tables = Tables.prepare(manifest, weights.config, tokens=max(config.prefill_chunk_size, config.decode_tokens),
         device=device, sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate, progress=progress,
-        shard=shard, lcm_shards=lcm_shards)
+        shard=shard, lcm_shards=lcm_shards, extra_readiness_intervals=int(grammar_readiness))
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
@@ -1876,6 +1881,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         admission = AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(
+            requests, config, completion,
+            timings=tables.timings if grammar_readiness else None,
+            readiness_interval=len(tables.geometry.layer_ids) if grammar_readiness else None,
+            shard=shard,
+        )
         verification_samples = (
             slots * max(config.speculative_widths)
             if config.packed_verification else config.decode_tokens
@@ -2241,7 +2252,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             tuned_bindings=repack_tuned_bindings,
             repack_flag=repack_needed,
         )
-    except Exception:
+    except BaseException:
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         tiered.close()
         raise
     finally:
@@ -2328,6 +2341,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges()),
         export_events=tables.events(),
+        grammar_delivery=grammar_delivery,
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,

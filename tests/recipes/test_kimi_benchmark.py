@@ -166,7 +166,11 @@ def test_kimi_benchmark_state_covers_backed_histories_requests_and_rng():
         assert state[f"cache.{name}"].shape == (5, *tensor.shape[1:])
         assert state[f"cache.{name}"].data_ptr() == tensor.data_ptr()
     for field in fields(requests):
-        assert state[f"request.{field.name}"] is getattr(requests, field.name)
+        value = getattr(requests, field.name)
+        if isinstance(value, torch.Tensor):
+            assert state[f"request.{field.name}"] is value
+        else:
+            assert f"request.{field.name}" not in state
     for field in fields(speculation.rng):
         assert state[f"speculation.rng.{field.name}"] is getattr(speculation.rng, field.name)
     assert state["speculation.generation"] is speculation.generation

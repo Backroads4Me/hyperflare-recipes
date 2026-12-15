@@ -44,6 +44,7 @@ from hyperflare_recipes.components.packed_prefill import (
     require_packed_prefill_support,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, RotaryBatchInputs, prepare_batch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -361,6 +362,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=weights.shard)
         mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         coordinator = None
         identity = session_identity(config=weights.config.text,
@@ -731,7 +733,11 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         state = {name: tensor for name, tensor in buffers.items() if name != "state_pool"}
         state["state_pool"] = pool.backing[:int(pool.memory_capacity[0].item())]
         state.update((f"cache.{name}", tensor[:pages]) for name, tensor in pool.pages.items())
-        state.update((f"request.{field.name}", getattr(requests, field.name)) for field in dataclass_fields(requests))
+        state.update(
+            (f"request.{field.name}", value)
+            for field in dataclass_fields(requests)
+            if isinstance(value := getattr(requests, field.name), torch.Tensor)
+        )
         if speculation is not None:
             state.update((f"speculation.rng.{field.name}", getattr(speculation.rng, field.name))
                          for field in dataclass_fields(speculation.rng))
@@ -742,7 +748,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         state.update({f"study{width}.generation": study_owner.generation, f"study{width}.offset": study_owner.offset})
     roots, components = _declared_weight_roots(weights)
     prepared = PreparedModel(rebuild_weights=declare_weights(roots, components=components, layers=()), device=config.device, graphs=graphs, buffers=buffers, signatures=signatures,
-        max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+        max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         benchmark_state=state, benchmark_pool=pool if state is not None else None,
         benchmark_requests=requests if state is not None else None,
         benchmark_observers=None if observers is None else observers.observers,

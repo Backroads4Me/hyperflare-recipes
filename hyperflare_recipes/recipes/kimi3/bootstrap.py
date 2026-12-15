@@ -29,6 +29,7 @@ from ignition.parameters import (
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -325,7 +326,11 @@ def _benchmark_state(buffers, pool, requests, speculation):
     state["state_pool"] = pool.backing[:int(pool.memory_capacity[0].item())]
     pages = int(pool.memory_capacity[1].item())
     state.update((f"cache.{name}", tensor[:pages]) for name, tensor in pool.pages.items())
-    state.update((f"request.{field.name}", getattr(requests, field.name)) for field in dataclass_fields(requests))
+    state.update(
+        (f"request.{field.name}", value)
+        for field in dataclass_fields(requests)
+        if isinstance(value := getattr(requests, field.name), torch.Tensor)
+    )
     if speculation is not None:
         state.update((f"speculation.rng.{field.name}", getattr(speculation.rng, field.name))
                      for field in dataclass_fields(speculation.rng))
@@ -454,6 +459,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         coordinator = CollectivePreparation(group)
         is_exl3 = weights.config.text.get("quantization_config", {}).get("quant_method") == "exl3"
         # Prefill activations reduce in chunks of the rows decode and verification already need a channel for: a
@@ -837,6 +843,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         gc.collect()
         torch.cuda.empty_cache()
     except BaseException as error:
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         try:
             deferred_pool.materialize()
         except BaseException as cleanup:
@@ -872,6 +880,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             serving_graph_names=tuple(graphs.keys()),
         )
     except BaseException:
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         tiered.close()
         raise
     finally:
@@ -938,7 +948,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     return PreparedModel(rebuild_weights=declare_weights(weights,
         components=('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft'), aliases=aliases),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
-        max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+        max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
         benchmark_state=state, benchmark_pool=pool if state is not None else None,
         benchmark_requests=requests if state is not None else None,

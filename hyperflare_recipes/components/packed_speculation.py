@@ -300,6 +300,7 @@ class PreparedPackedSpeculativeRound:
         ):
             raise ValueError("host prefix limits must not overlap device-owned query lengths")
         self.source, self.target, self.prefix_limits = s, t, prefix_limits
+        self.compilation_variant = getattr(t, "compilation_variant", "shared")
         self.confidence_output = confidence_output
         device = o.pool.backing.device
         depth = s.width - 1

@@ -112,6 +112,17 @@ independently without a shared model framework:
   orthonormal write bases with scalar or per-direction vector `strength` and an
   optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
   Projection-input reads through `pre_o_proj` are designed, not implemented.
+  `grammar_delivery.py` (`attach_recipe_grammar_delivery`,
+  `resolve_grammar_delivery`, `grammar_delivery_enabled`) sizes
+  `max_packed_rows` across recipe speculative shape catalogs and attaches
+  asynchronous in-graph grammar delivery onto `DeviceRequestState`; single-rank
+  recipes that already allocate a `ReadinessTimings` table (such as `qwen38`
+  PLE/Tether PLE and `deepseek41` Engram) reserve a disjoint `readiness_interval`
+  for grammar readiness. Pass `shard=shard` uniformly across recipe bootstraps
+  so multi-rank exports (`shard.world_size > 1`) omit
+  `Execution.grammar_delivery` (and any extra readiness interval) and stay on
+  synchronous grammar delivery, matching Helios's single-rank
+  `grammar_delivery` topology contract.
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed

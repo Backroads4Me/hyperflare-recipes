@@ -44,6 +44,10 @@ from hyperflare_recipes.components.collectives import (
     one_shot_all_reduce_tokens,
 )
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
+from hyperflare_recipes.components.grammar_delivery import (
+    attach_recipe_grammar_delivery,
+    grammar_delivery_enabled,
+)
 from ignition.components.sampling import AdmissionBuffers
 from hyperflare_recipes.recipes.qwen38.checkpoint import (
     frontend_asset_path,
@@ -977,6 +981,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs = {}
+    grammar_delivery = None
     try:
         with phase(progress, "Allocate model state"):
             speculative_tokens = 7 if config.mtp else 0
@@ -1032,8 +1037,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 tether_channel = TetherPLEChannel.allocate(table, max_tokens=config.token_capacity,
                     max_batch=slots, **host_storage)
                 export_table = CombinedPLETable(table, tether_channel)
-            table.timings = ReadinessTimings.allocate(frame, 2 if tether_channel is not None else 1)
+            base_readiness_intervals = 2 if tether_channel is not None else 1
+            grammar_readiness = grammar_delivery_enabled(shard=shard)
+            table.timings = ReadinessTimings.allocate(frame, base_readiness_intervals + int(grammar_readiness))
             completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+            grammar_delivery = attach_recipe_grammar_delivery(
+                requests,
+                config,
+                completion,
+                timings=table.timings if grammar_readiness else None,
+                readiness_interval=base_readiness_intervals if grammar_readiness else None,
+                min_packed_rows=sample_rows,
+                shard=shard,
+            )
             features = (
                 VisionFeatureState.allocate(
                     device, capacity=slots, image_slots=config.image_concurrency,
@@ -1437,9 +1453,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                 *((t.data_ptr(), t.nbytes) for t in table.buffers().values()),
                                 *(tether_channel.zero_ranges() if tether_channel else ()),
                                 *tiered.zero_ranges()),
-            export_events=export_table.events(), core_data=export_table if rank == 0 else None,
+            export_events=export_table.events(),
+            grammar_delivery=grammar_delivery,
+            core_data=export_table if rank == 0 else None,
             resources=resources, server_config=server_config, memory_report=memory, session=session,
-            close_resources=(export_table, *((scoring,) if scoring is not None else ()),
+            close_resources=(export_table,
+                             *((scoring,) if scoring is not None else ()),
                              *tiered.close_resources(),
                              *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
                                     if runtime is not None and runtime is not collective),
@@ -1450,5 +1469,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             graph.reset()
         tiered.close()
         session.close()
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         export_table.close()
         raise

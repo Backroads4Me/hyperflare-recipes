@@ -49,7 +49,8 @@ def fixture(cls,alias,limited):
         for tensor in vars(op.output).values():tensor.fill_(0)
     def snapshot():
         return [x.cpu().clone()for x in (op.safe_draft_probs,op.safe_target_probs,op.safe_ids,
-            *vars(op.output).values(),qview,pview,*vars(rng).values(),*vars(state).values())]
+            *vars(op.output).values(),qview,pview,*vars(rng).values(),
+            *(v for v in vars(state).values() if isinstance(v, torch.Tensor)))]
     restore();op.prepare();restore();op();torch.cuda.synchronize();eager=snapshot()
     def forward():op()
     call=compile_forward(forward);restore();call();torch.cuda.synchronize();restore()

@@ -7,7 +7,9 @@
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
+from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
 from hyperflare_recipes.components.resume import PreparedResumeState
+from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
@@ -34,9 +36,12 @@ class PreparedResume:
         activation_mode="a16",
         logits_dtype=torch.bfloat16,
         workspace=None,
+        grammar_delivery=None,
     ):
         if logits_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("resume logits require BF16 or FP32 storage")
+        self.requests, self.inputs, self.sequence, self._rows = requests, inputs, sequence, rows
+        self.grammar_delivery = resolve_grammar_delivery(requests, grammar_delivery)
         self.state = PreparedResumeState(
             requests,
             pool.last_hidden,
@@ -80,7 +85,11 @@ class PreparedResume:
             frame,
             sequence,
         )
-        self.completion = PreparedSampling(self.logits, *args)
+        self.completion = PreparedSampling(
+            self.logits,
+            *args,
+            grammar_delivery=False if self.grammar_delivery is None else self.grammar_delivery,
+        )
         self.completion.prepare()
         prepare_sampling_broadcast(self.completion, runtime=vocabulary_runtime, session=session,
             coordinator=coordinator, name=name + ".sampling")
@@ -88,11 +97,26 @@ class PreparedResume:
         self.validation.functional(session=session)
         self.state.functional()
         self.local_logits = self.logits = None
-        self.compilation_variant = "sample"
+        self.compilation_variant = (
+            "sample.g" if self.grammar_delivery is not None else "sample"
+        )
 
     def __call__(self):
+        self.forward()
+
+    def forward(self):
         validation, present = self.state.validate()
         totals = self.validation(validation)
         hidden = self.state.gather(totals, present=present)
+        if self.grammar_delivery is not None:
+            publish_single_token_grammar_proposals(
+                self.requests,
+                self.inputs.row_slot_ids[:self._rows],
+                self.inputs.row_generations[:self._rows],
+                self.inputs.live_rows,
+                self.sequence,
+                grammar_delivery=self.grammar_delivery,
+            )
         logits = self.projection(hidden)
         self.completion.run(logits)
+        return hidden, logits

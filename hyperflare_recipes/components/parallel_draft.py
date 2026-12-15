@@ -605,6 +605,9 @@ class PreparedParallelDraftRound:
         self.proposal_block = None
         self.full_proposal = None
 
+    def _is_private_round(self) -> bool:
+        return getattr(self.owner, "study_width", None) is not None or self.owner.completion is None
+
     def prepare(self):
         if self.operations is not None:
             return
@@ -616,6 +619,8 @@ class PreparedParallelDraftRound:
         device = o.requests.histogram.device
         sparse_verification = self.sparse_verification
         compact_target = self.use_compact_target_logits
+        private = self._is_private_round()
+        grammar_kw = {"grammar_delivery": False} if private else {}
         if self.proposal_only:
             target = None
         elif sparse_verification:
@@ -638,7 +643,9 @@ class PreparedParallelDraftRound:
                 name=self.name + ".target",
                 max_top_k=self.vocabulary_top_k,
                 token_limits=o.inputs.query_lengths[:b],
+                row_offsets=self.metadata.query_start_loc[:b],
                 workspace=None,
+                **grammar_kw,
             )
         elif compact_target:
             target = PreparedSpeculativeDistributions(
@@ -646,13 +653,17 @@ class PreparedParallelDraftRound:
                 token_limits=o.inputs.query_lengths[:b],
                 sample_indices=self.metadata.sample_indices,
                 batch=b, width=w,
+                row_offsets=self.metadata.query_start_loc[:b],
                 workspace=None,
+                **grammar_kw,
             )
         else:
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                 token_limits=o.inputs.query_lengths[:b],
+                row_offsets=self.metadata.query_start_loc[:b],
                 workspace=None,
+                **grammar_kw,
             )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
@@ -778,7 +789,6 @@ class PreparedParallelDraftRound:
             return
         from .speculation import PreparedSpeculativeStateCommit
 
-        private = getattr(o, "study_width", None) is not None
         commit_type = PreparedSpeculativeStateCommit if private else PreparedSpeculativeCommit
         if sparse_verification:
             from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
@@ -863,12 +873,19 @@ class PreparedParallelDraftRound:
             draft_context_lag=0,
             token_limits=o.inputs.query_lengths[:b],
             verification_width=None if private else self.reported_verification_width,
+            **grammar_kw,
         )
         commit.prepare()
         if not sparse_verification and commit.logprobs is not None:
             commit.logprobs.release_logits()
         self.decoder.release_outputs()
         self.operations = target, proposals, verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if (target is not None and getattr(target, "grammar_delivery", None) is not None)
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
         self._release_examples()
 
     def _release_examples(self):
@@ -963,12 +980,16 @@ class PreparedParallelDraftRound:
         raw_lse = None
         if getattr(o, "logprob_single_exchange", False) and o.completion.logprobs is not None:
             raw_lse = logits.new_empty((b, w), dtype=torch.float32)
+        private = self._is_private_round()
+        grammar_kw = {"grammar_delivery": False} if private else {}
         target = PreparedVocabularySoftmax(logits, retained["probabilities"], retained["valid"], *args,
             self.drafts, **options, name=self.name + ".target", workspace=None,
             apply_filters=bool(getattr(o, "vocabulary_filter_targets", False)),
             tile_masses=retained.get("tile_masses"), norm_stats=retained.get("norm_stats"),
             token_limits=o.inputs.query_lengths[:b],
             raw_lse=raw_lse, logprob_requested=o.completion.requested if raw_lse is not None else None,
+            row_offsets=self.metadata.query_start_loc[:b],
+            **grammar_kw,
             **index_kwargs)
         target.prepare()
         verify_runtime = (
@@ -999,9 +1020,16 @@ class PreparedParallelDraftRound:
             o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
             o.completion, o.frame, o.sequence, rng=o.rng, draft_context_lag=0,
             token_limits=o.inputs.query_lengths[:b], logprobs=logprobs,
-            verification_width=self.reported_verification_width)
+            verification_width=self.reported_verification_width,
+            **grammar_kw)
         commit.prepare()
         self.operations = target, (), verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if (target is not None and getattr(target, "grammar_delivery", None) is not None)
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
         self.decoder.release_outputs()
         self._release_examples()
 
@@ -1677,6 +1705,27 @@ class PreparedParallelDraftRound:
             steering_scales=getattr(o.inputs, "steering_scales", None),
             page_row_indices=safe,
             fuse_decode_prologue=self.fuse_decode_prologue)
+        gd = getattr(target, "grammar_delivery", None)
+        row_offsets = metadata.query_start_loc[:b] if gd is not None else None
+        if gd is not None:
+            from ignition.components.grammar_delivery import publish_grammar_proposals
+
+            publish_grammar_proposals(
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                row_offsets,
+                metadata.lengths,
+                o.inputs.live_rows,
+                metadata.query_start_loc[b:b + 1],
+                proposal.drafts,
+                o.requests.generation,
+                o.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                o.sequence,
+            )
         if getattr(self.decoder, "accepts_draft_ctx", False):
             ctx_offset = 0 if getattr(getattr(self, "draft", None), "logit_pre_sliced", False) else o.logit_offset
             draft_ctx = gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=ctx_offset)
@@ -1724,6 +1773,8 @@ class PreparedParallelDraftRound:
             target_kwargs = {"raw_lse": raw_lse} if raw_lse is not None else {}
             if target_norm_stats is not None:
                 target_kwargs["norm_stats"] = target_norm_stats
+            if gd is not None:
+                target_kwargs["row_offsets"] = row_offsets
             if use_compact:
                 target_probabilities, target_valid, _ = target.run(logits, proposal.drafts,
                     tile_masses=target_tile_masses, token_limits=query_limits,
@@ -1768,8 +1819,9 @@ class PreparedParallelDraftRound:
                     token_limits=query_limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses,
                     **verify_norm_kw)
         elif self.sparse_verification:
+            offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
             target_ids, target_probs, target_valid = target.run(
-                logits.view(b, w, -1), proposal.drafts, **limit_kwargs
+                logits.view(b, w, -1), proposal.drafts, **limit_kwargs, **offset_kwargs
             )
             acceptance = verify.run(
                 proposal.support_ids,
@@ -1792,8 +1844,9 @@ class PreparedParallelDraftRound:
             }
             target_logits = logits if use_compact else logits.view(b, w, -1)
             compact_kwargs = {"sample_indices": metadata.sample_indices} if use_compact else {}
+            offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
             target.run(target_scratch, target_logits, candidates=proposal.drafts,
-                **compact_kwargs, **limit_kwargs)
+                **compact_kwargs, **limit_kwargs, **offset_kwargs)
             verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,

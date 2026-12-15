@@ -55,7 +55,11 @@ def cpu_case(artifact, rows, block_steps, policy, *, one_sample=False):
         initial.admit(slot, parameter, prefix, consumed_tokens=len(prefix), ple_history=tuple(prefix[-2:]))
         initial.rng_counter[slot] = row * 7
         parameters.append(parameter)
-    state = {name: getattr(initial, name).clone() for name in initial.__dataclass_fields__}
+    state = {
+        name: value.clone()
+        for name in initial.__dataclass_fields__
+        if isinstance(value := getattr(initial, name), torch.Tensor)
+    }
     expected = {name: value.clone() for name, value in state.items()}
     trace = torch.full((steps, 4), -1, dtype=torch.int64)
     records = torch.full((2, 4, 24), -99, dtype=torch.int64)
@@ -157,7 +161,11 @@ class CapturedCase:
             getattr(self.state, name).copy_(value)
         self.sampler.prepare()
         self.token_state.prepare()
-        self.buffers = {"state." + name: getattr(self.state, name) for name in self.state.__dataclass_fields__}
+        self.buffers = {
+            "state." + name: value
+            for name in self.state.__dataclass_fields__
+            if isinstance(value := getattr(self.state, name), torch.Tensor)
+        }
         self.buffers.update(self.completion.buffers())
         self.buffers.update(logits=self.logits, slots=self.slots, epochs=self.epochs, live=self.live,
             completion_records=self.records, frame=self.frame, sequence=self.sequence, sampled_ids=self.trace,
