@@ -1459,7 +1459,7 @@ class PreparedLayer:
                 num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
             self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
                 s.router.weights, s.routed, session=session, name=name + ".experts", workspace=workspace,
-                router_plan=self.router.plan)
+                router_plan=self.router.plan, prequant_mxfp8=self.split_mhc)
             if self.split_mhc:
                 ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
                 self.ffn_hc = SplitLaggedMHC(

@@ -792,3 +792,66 @@ def test_layer_runs_router_projection_before_starting_shared_expert(split_mhc):
         "experts",
         "finish_shared",
     ]
+
+
+@pytest.mark.parametrize("split_mhc", [False, True])
+def test_layer_passes_prequant_mxfp8_flag_matching_split_mhc(monkeypatch, split_mhc):
+    from b12x.norm import mhc
+
+    expert_kwargs = []
+
+    class CaptureExperts:
+        def __init__(self, *args, **kwargs):
+            expert_kwargs.append(kwargs)
+            self.plan = SimpleNamespace()
+            self.reduces_into_shared = False
+
+        def functional(self, *args, **kwargs):
+            return self
+
+    class Stub:
+        def __init__(self, *args, **kwargs):
+            self.plan = SimpleNamespace()
+
+        def functional(self, *args, **kwargs):
+            return self
+
+    class FakeArena(decoder.ScratchArena):
+        def __init__(self):
+            self.overlap = True
+
+    monkeypatch.setattr(decoder, "PreparedAttention", Stub)
+    monkeypatch.setattr(decoder, "PreparedMHC", Stub)
+    monkeypatch.setattr(decoder, "SplitLaggedMHC", Stub)
+    monkeypatch.setattr(decoder, "PreparedAllReduce", Stub)
+    monkeypatch.setattr(decoder, "UnquantizedProjection", Stub)
+    monkeypatch.setattr(decoder, "PreparedRouter", Stub)
+    monkeypatch.setattr(decoder, "PreparedMLP", Stub)
+    monkeypatch.setattr(decoder, "PreparedMHCPost", Stub)
+    monkeypatch.setattr(decoder, "ConcurrentSharedExpert", Stub)
+    monkeypatch.setattr(decoder, "PreparedRoutedExperts", CaptureExperts)
+    monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mhc, "supports_split_lagged", lambda *args, **kwargs: split_mhc)
+    monkeypatch.setattr(decoder.PreparedFusedMhcAllReducePostYNorm, "fits", staticmethod(lambda *a, **kw: False))
+
+    text = dict(rms_norm_eps=1e-6, hc_eps=1e-6, hc_sinkhorn_iters=20,
+                scoring_func="sqrtsoftplus", norm_topk_prob=True,
+                routed_scaling_factor=2.5, swiglu_limit=10.0)
+    weights = SimpleNamespace(
+        engram=None, attention=None,
+        residual={"attn_norm.weight": torch.ones(5120, dtype=torch.bfloat16, device="meta"),
+                  "ffn_norm.weight": torch.ones(5120, dtype=torch.bfloat16, device="meta")},
+        experts=SimpleNamespace(router=None, correction=None, vision_correction=None, experts=None, shared=None),
+    )
+    scratch = decoder.Scratch.allocate(4, 1, 4, "meta")
+    metadata = SimpleNamespace(live_counts=torch.tensor([4, 1], dtype=torch.int32))
+    layer = decoder.PreparedLayer(
+        3, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=4), mode="decode", runtime=object(),
+        coordinator=None, session=SimpleNamespace(), name="layer3", workspace=FakeArena(),
+        carry=False, defer_post=False,
+    )
+    assert layer.split_mhc is split_mhc
+    assert len(expert_kwargs) == 1
+    assert expert_kwargs[0]["prequant_mxfp8"] is split_mhc
