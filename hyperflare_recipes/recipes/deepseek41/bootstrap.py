@@ -1693,6 +1693,21 @@ def _compile_worker_scope(device, *, is_exl3: bool, world_size: int):
     return contextlib.nullcontext()
 
 
+def _finalize_resident_capture(
+    session,
+    pool,
+    persistent_workspace: PersistentMoeWorkspace | None,
+    device: torch.device,
+) -> None:
+    """Freeze prepared state, clear preparation pool rows, and zero persistent MoE barriers."""
+    session.freeze()
+    pool.clear_for_preparation()
+    if persistent_workspace is not None:
+        persistent_workspace.reset()
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -2273,10 +2288,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     finally:
         if feature_pool is not None:
             feature_pool.materialize()
-    session.freeze()
-    pool.clear_for_preparation()
-    torch.cuda.synchronize(device)
-    torch.cuda.empty_cache()
+    _finalize_resident_capture(session, pool, persistent_workspace, device)
     release_unused()
     if group is not None:
         torch.distributed.barrier(group=group)

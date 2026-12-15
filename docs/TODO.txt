@@ -574,3 +574,13 @@
     `flare run` Gate A parity/throughput qualification completed; close once
     multi-GPU `--enable-offload` coexistence smoke and remaining target
     topologies pass exported-core serving.
+
+[ ] Qualify DeepSeek V4.1 `--persistent-moe-decode` (`PreparedPersistentMoeLayer`
+    in `hyperflare_recipes/components/persistent_moe.py`) via full-checkpoint
+    multi-GPU `ignition export --persistent-moe-decode` and live `flare run`
+    serving on SM120 and SM121 across W4A8 (dense and inline CSF scales) and
+    TrellisMX P8, including multi-regime graph transitions (`M <= 8` <->
+    `M >= 9`) and output parity against the unfused MoE decode path. Component
+    SM120 parity, `torch.compile`, CUDA-graph replay, and autotuning checks
+    pass; close once exported-core serving parity and stability pass on SM120
+    and SM121.

@@ -66,7 +66,14 @@ def _w4a8_planes(experts) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tor
         second_scales = None if csf_dec is None else getattr(csf_dec.second, "scales", None)
         w13_sfb = None if first_scales is None else getattr(first_scales, "storage", None)
         w2_sfb = None if second_scales is None else getattr(second_scales, "storage", None)
-        if not isinstance(w13_sfb, torch.Tensor) or not isinstance(w2_sfb, torch.Tensor):
+        if (
+            not isinstance(w13_sfb, torch.Tensor)
+            or not isinstance(w2_sfb, torch.Tensor)
+            or not w13_sfb.is_contiguous()
+            or not w2_sfb.is_contiguous()
+            or w13_sfb.numel() * w13_sfb.element_size() < 16
+            or w2_sfb.numel() * w2_sfb.element_size() < 16
+        ):
             return None
         return (w13_rp, w13_sfb, w2_rp, w2_sfb, True)
     w13_sfb = getattr(rep, "w13_sfb", None)
@@ -204,25 +211,52 @@ def _record_persistent_weights(
                     record_numeric_tensor(lut)
 
 
+_DEFAULT_WORKSPACE_KEY: tuple[object, ...] = ("default",)
+
+
+def _csf_base_view(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a fixed 16-byte uint8 view at ``tensor``'s base address for cross-rank AOT guards."""
+    flat = tensor.reshape(-1).view(torch.uint8)
+    if flat.numel() < 16:
+        raise ValueError(f"inline CSF scale storage must be at least 16 bytes, got {flat.numel()}")
+    return flat[:16]
+
+
 @dataclass
 class PersistentMoeWorkspace:
-    """Zero-initialized persistent barrier and scratch buffers shared across serialized layers.
+    """Zero-initialized persistent barrier and scratch buffers shared per layout regime.
 
-    Persistent megakernels track monotonic epoch counters and self-resetting barrier
-    words inside ``workspace`` (and P8 ``p8_scratch`` when running TrellisMX P8).
-    Serialized layers on a single CUDA stream reserve their required byte sizes during
-    declaration and share one zero-initialized allocation finalized once per capacity.
+    Persistent megakernels embed monotonic epoch counters and self-resetting barrier
+    words at layout-specific byte offsets inside ``workspace`` (keyed by backend,
+    ``intermediate``, and ``max_rows`` regime; for example ``max_rows=8`` for
+    ``M <= 8`` versus ``max_rows=96`` for ``M >= 9``). Serialized layers sharing one
+    layout key reuse one zero-initialized allocation, while distinct layout regimes
+    stay isolated in disjoint buffers so activations from one regime cannot overwrite
+    another regime's barrier words.
     """
 
     device: torch.device
-    workspace_nbytes: int = 0
+    _workspace_nbytes: dict[tuple[object, ...], int] = field(default_factory=dict, repr=False)
+    _workspaces: dict[tuple[object, ...], torch.Tensor] = field(default_factory=dict, repr=False)
     p8_scratch_nbytes: int = 0
-    workspace: torch.Tensor | None = None
     p8_scratch: torch.Tensor | None = None
     _p8_plans: list[object] = field(default_factory=list, repr=False)
 
-    def reserve_workspace(self, nbytes: int) -> None:
-        self.workspace_nbytes = max(self.workspace_nbytes, int(nbytes))
+    @property
+    def workspace_nbytes(self) -> int:
+        return sum(self._workspace_nbytes.values())
+
+    @property
+    def workspaces(self) -> dict[tuple[object, ...], torch.Tensor]:
+        return dict(self._workspaces)
+
+    def workspace_nbytes_for(self, key: tuple[object, ...] = _DEFAULT_WORKSPACE_KEY) -> int:
+        return self._workspace_nbytes.get(key, 0)
+
+    def reserve_workspace(
+        self, nbytes: int, *, key: tuple[object, ...] = _DEFAULT_WORKSPACE_KEY
+    ) -> None:
+        self._workspace_nbytes[key] = max(self._workspace_nbytes.get(key, 0), int(nbytes))
 
     def reserve_p8_scratch(self, nbytes: int) -> None:
         self.p8_scratch_nbytes = max(self.p8_scratch_nbytes, int(nbytes))
@@ -231,19 +265,27 @@ class PersistentMoeWorkspace:
         if plan not in self._p8_plans:
             self._p8_plans.append(plan)
 
-    def ensure_workspace(self, nbytes: int | None = None) -> torch.Tensor:
+    def ensure_workspace(
+        self,
+        nbytes: int | None = None,
+        *,
+        key: tuple[object, ...] = _DEFAULT_WORKSPACE_KEY,
+    ) -> torch.Tensor:
         if nbytes is not None:
-            self.reserve_workspace(nbytes)
-        required = max(1, self.workspace_nbytes)
-        if self.workspace is None:
-            self.workspace = persistent_zeros((required,), torch.uint8, self.device)
-            record_numeric_tensor(self.workspace)
-        elif self.workspace.numel() < required:
+            self.reserve_workspace(nbytes, key=key)
+        required = max(1, self._workspace_nbytes.get(key, 0))
+        existing = self._workspaces.get(key)
+        if existing is None:
+            buf = persistent_zeros((required,), torch.uint8, self.device)
+            record_numeric_tensor(buf)
+            self._workspaces[key] = buf
+            return buf
+        if existing.numel() < required:
             raise RuntimeError(
-                f"PersistentMoeWorkspace.workspace already allocated with {self.workspace.numel()} bytes, "
-                f"cannot grow to {required} bytes after finalization"
+                f"PersistentMoeWorkspace.workspace[{key!r}] already allocated with "
+                f"{existing.numel()} bytes, cannot grow to {required} bytes after finalization"
             )
-        return self.workspace
+        return existing
 
     def ensure_p8_scratch(self, nbytes: int | None = None) -> torch.Tensor:
         for plan in self._p8_plans:
@@ -266,14 +308,17 @@ class PersistentMoeWorkspace:
 
     def reset(self) -> None:
         """Zero allocated persistent barrier and scratch buffers after warmup/capture."""
-        if self.workspace is not None:
-            self.workspace.zero_()
+        for buf in self._workspaces.values():
+            buf.zero_()
         if self.p8_scratch is not None:
             self.p8_scratch.zero_()
 
     def buffers(self) -> tuple[torch.Tensor, ...]:
         """Return allocated persistent buffers for export zero-range registration."""
-        return tuple(buf for buf in (self.workspace, self.p8_scratch) if buf is not None)
+        bufs = list(self._workspaces.values())
+        if self.p8_scratch is not None:
+            bufs.append(self.p8_scratch)
+        return tuple(bufs)
 
 
 def _trellismx_queries(
@@ -354,15 +399,17 @@ class PreparedPersistentMoeLayer:
             return False
         if score_func not in ("sqrtsoftplus", "sigmoid"):
             return False
-        if router is not None and (
-            router.device != dev
+        if (
+            router is None
+            or router.device != dev
             or router.dtype != torch.bfloat16
             or tuple(router.shape) != (num_experts, hidden)
             or not router.is_contiguous()
         ):
             return False
-        if correction_bias is not None and (
-            correction_bias.device != dev
+        if (
+            correction_bias is None
+            or correction_bias.device != dev
             or correction_bias.dtype != torch.float32
             or tuple(correction_bias.shape) != (num_experts,)
             or not correction_bias.is_contiguous()
@@ -436,9 +483,13 @@ class PreparedPersistentMoeLayer:
         positions: torch.Tensor | None = None,
         session: PreparationSession,
         name: str,
+        persistent_workspace: PersistentMoeWorkspace,
         workspace: ScratchArena | torch.Tensor | None = None,
-        persistent_workspace: PersistentMoeWorkspace | None = None,
     ):
+        if not isinstance(persistent_workspace, PersistentMoeWorkspace):
+            raise TypeError(
+                "PreparedPersistentMoeLayer requires an explicit PersistentMoeWorkspace instance"
+            )
         if source.ndim != 2 or source.dtype != torch.bfloat16 or not source.is_contiguous():
             raise ValueError("persistent MoE source must be contiguous BF16 [tokens, hidden]")
         if (
@@ -507,11 +558,11 @@ class PreparedPersistentMoeLayer:
         self._functional = False
         self._output_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
 
-        self.persistent_workspace = (
-            PersistentMoeWorkspace(device=device)
-            if persistent_workspace is None
-            else persistent_workspace
-        )
+        if persistent_workspace.device != device:
+            raise ValueError(
+                f"persistent_workspace device {persistent_workspace.device} does not match layer device {device}"
+            )
+        self.persistent_workspace = persistent_workspace
         max_rows = persistent.resolve_layer_max_rows(tokens)
         self.is_trellismx = trellismx_p8_attachment(experts) is not None
 
@@ -535,11 +586,18 @@ class PreparedPersistentMoeLayer:
                 experts=experts,
                 capacity=fused_moe.ExecutionCapacity(max_tokens=tokens, top_k=top_k),
             )
+            self.ws_layout_key: tuple[object, ...] = (
+                "trellismx",
+                intermediate,
+                max_rows,
+                int(self.pre_query.oa),
+                self.pre_query.mode == "full_tail",
+            )
             self.ws_nbytes = max(
                 persistent.workspace_nbytes_for_query(self.pre_query),
                 persistent.workspace_nbytes_for_query(self.post_query),
             )
-            self.persistent_workspace.reserve_workspace(self.ws_nbytes)
+            self.persistent_workspace.reserve_workspace(self.ws_nbytes, key=self.ws_layout_key)
             self.persistent_workspace.register_p8_plan(self.p8_plan)
             self.ws: torch.Tensor | None = None
             self.p8_scratch: torch.Tensor | None = None
@@ -585,12 +643,13 @@ class PreparedPersistentMoeLayer:
             if positions is not None:
                 opt_tmx_kwargs["positions"] = positions
 
-            def _make_tmx_bench_inputs():
+            def _make_tmx_pre_bench_inputs():
                 gen = torch.Generator(device=device).manual_seed(0x51A7)
-                x_bench = (
+                x_seed = (
                     torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16, device=device)
                     * 0.25
                 ).contiguous()
+                x_bench = x_seed.clone()
                 attachment = trellismx_p8_attachment(experts)
                 assert attachment is not None
                 p8_state = require_prepared(self.p8_plan, "moe.decode", device)
@@ -606,33 +665,77 @@ class PreparedPersistentMoeLayer:
                     (tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device
                 )
                 shared_out_bench = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
-                out_bench = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
-                route_dtype = torch.float16 if views["fp16_route_output"] else torch.bfloat16
-                routes_bench = torch.zeros(
-                    (tokens * top_k, hidden), dtype=route_dtype, device=device
-                )
                 return (
+                    x_seed,
                     x_bench,
                     p8_scratch_bench,
                     views,
                     topk_ids_bench,
                     topk_w_bench,
                     shared_out_bench,
-                    out_bench,
+                )
+
+            def _make_tmx_post_bench_inputs():
+                gen = torch.Generator(device=device).manual_seed(0x51A8)
+                attachment = trellismx_p8_attachment(experts)
+                assert attachment is not None
+                p8_state = require_prepared(self.p8_plan, "moe.decode", device)
+                p8_specs = self.p8_plan.scratch_specs()
+                p8_scratch_bench = torch.zeros(
+                    int(p8_specs[0].nbytes), dtype=torch.uint8, device=device
+                )
+                views = attachment.runtime.scratch_views(
+                    tokens, p8_scratch_bench, config=getattr(p8_state, "config", None)
+                )
+                topk_ids_seed = (
+                    torch.arange(top_k, dtype=torch.int32, device=device)
+                    .unsqueeze(0)
+                    .expand(tokens, top_k)
+                    .contiguous()
+                )
+                topk_w_seed = torch.full(
+                    (tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+                )
+                shared_out_seed = (
+                    torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16, device=device)
+                    * 0.25
+                ).contiguous()
+                route_dtype = torch.float16 if views["fp16_route_output"] else torch.bfloat16
+                routes_seed = (
+                    torch.randn(
+                        (tokens * top_k, hidden), generator=gen, dtype=route_dtype, device=device
+                    )
+                    * 0.25
+                ).contiguous()
+                topk_ids_bench = topk_ids_seed.clone()
+                topk_w_bench = topk_w_seed.clone()
+                shared_out_bench = shared_out_seed.clone()
+                routes_bench = routes_seed.clone()
+                out_bench = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+                return (
+                    p8_scratch_bench,
+                    views,
+                    topk_ids_seed,
+                    topk_w_seed,
+                    shared_out_seed,
+                    routes_seed,
+                    topk_ids_bench,
+                    topk_w_bench,
+                    shared_out_bench,
                     routes_bench,
+                    out_bench,
                 )
 
             def _benchmark_pre(state):
                 (
+                    x_seed,
                     x_bench,
                     p8_scratch_bench,
                     views,
                     topk_ids_bench,
                     topk_w_bench,
                     shared_out_bench,
-                    _,
-                    _,
-                ) = benchmark_resource(session, ("persistent_tmx", name), _make_tmx_bench_inputs)
+                ) = benchmark_resource(session, ("persistent_tmx_pre", name), _make_tmx_pre_bench_inputs)
                 ws_tmp = torch.zeros(state.workspace_nbytes, dtype=torch.uint8, device=device)
                 binding = state.bind(
                     plan=self.pre_plan,
@@ -658,21 +761,24 @@ class PreparedPersistentMoeLayer:
                 return PreparedCall(
                     run=lambda: state.run(binding),
                     output=shared_out_bench,
-                    produce=lambda: x_bench.copy_(x_bench),
-                    owners=prime_owners(workspace, ws_tmp, p8_scratch_bench, binding),
+                    produce=lambda: x_bench.copy_(x_seed),
+                    owners=prime_owners(workspace, ws_tmp, x_seed, x_bench, p8_scratch_bench, binding),
                 )
 
             def _benchmark_post(state):
                 (
-                    _,
                     p8_scratch_bench,
                     views,
+                    topk_ids_seed,
+                    topk_w_seed,
+                    shared_out_seed,
+                    routes_seed,
                     topk_ids_bench,
                     topk_w_bench,
                     shared_out_bench,
-                    out_bench,
                     routes_bench,
-                ) = benchmark_resource(session, ("persistent_tmx", name), _make_tmx_bench_inputs)
+                    out_bench,
+                ) = benchmark_resource(session, ("persistent_tmx_post", name), _make_tmx_post_bench_inputs)
                 ws_tmp = torch.zeros(state.workspace_nbytes, dtype=torch.uint8, device=device)
                 post_opt = {
                     k: v
@@ -690,11 +796,27 @@ class PreparedPersistentMoeLayer:
                     shared_out=shared_out_bench,
                     **post_opt,
                 )
+
+                def _produce_post() -> None:
+                    routes_bench.copy_(routes_seed)
+                    topk_ids_bench.copy_(topk_ids_seed)
+                    topk_w_bench.copy_(topk_w_seed)
+                    shared_out_bench.copy_(shared_out_seed)
+
                 return PreparedCall(
                     run=lambda: state.run(binding),
                     output=out_bench,
-                    produce=lambda: routes_bench.copy_(routes_bench),
-                    owners=prime_owners(workspace, ws_tmp, p8_scratch_bench, binding),
+                    produce=_produce_post,
+                    owners=prime_owners(
+                        workspace,
+                        ws_tmp,
+                        p8_scratch_bench,
+                        topk_ids_seed,
+                        topk_w_seed,
+                        shared_out_seed,
+                        routes_seed,
+                        binding,
+                    ),
                 )
 
             declare(
@@ -738,7 +860,9 @@ class PreparedPersistentMoeLayer:
                 specs = self.p8_plan.scratch_specs()
                 if len(specs) != 1 or specs[0].dtype != torch.uint8:
                     raise ValueError("persistent TrellisMX P8 requires one uint8 scratch specification")
-                self.ws = self.persistent_workspace.ensure_workspace(self.ws_nbytes)
+                self.ws = self.persistent_workspace.ensure_workspace(
+                    self.ws_nbytes, key=self.ws_layout_key
+                )
                 self.p8_scratch = self.persistent_workspace.ensure_p8_scratch()
                 # Validate that the finalized P8 arm still satisfies the compiled Pre/Post contract.
                 attachment = trellismx_p8_attachment(self.experts)
@@ -786,6 +910,12 @@ class PreparedPersistentMoeLayer:
             self.w2_rp = w2_rp
             self.w2_sfb = w2_sfb
             self.csf_inline = csf_inline
+            # Inline CSF scale blobs vary in byte length across TP ranks by per-shard exception count.
+            # launch_w4a8_persistent_ffn uses only data_ptr(), while _record_persistent_weights
+            # registers the full self.w13_sfb / self.w2_sfb spans; pass fixed-shape 16-byte base views
+            # to the custom op so compiled guards match across TP ranks.
+            self._w13_sfb_arg = _csf_base_view(w13_sfb) if csf_inline else w13_sfb
+            self._w2_sfb_arg = _csf_base_view(w2_sfb) if csf_inline else w2_sfb
             self.query = persistent.PersistentQuery(
                 kind="w4a8_ffn",
                 num_experts=num_experts,
@@ -798,8 +928,9 @@ class PreparedPersistentMoeLayer:
             )
             self.plan = persistent.plan(self.query, device=device)
             self.pre_plan = self.post_plan = self.p8_plan = None
+            self.ws_layout_key = ("w4a8_ffn", intermediate, max_rows)
             self.ws_nbytes = persistent.workspace_nbytes_for_query(self.query)
-            self.persistent_workspace.reserve_workspace(self.ws_nbytes)
+            self.persistent_workspace.reserve_workspace(self.ws_nbytes, key=self.ws_layout_key)
             self.ws = None
             self.p8_scratch = None
             self._topk_ids = self._topk_weights = self._shared_out = None
@@ -843,15 +974,16 @@ class PreparedPersistentMoeLayer:
 
             def _make_w4a8_bench_inputs():
                 gen = torch.Generator(device=device).manual_seed(0x51A7)
-                x_bench = (
+                x_seed = (
                     torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16, device=device)
                     * 0.25
                 ).contiguous()
+                x_bench = x_seed.clone()
                 out_bench = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
-                return x_bench, out_bench
+                return x_seed, x_bench, out_bench
 
             def _benchmark_w4a8(state):
-                x_bench, out_bench = benchmark_resource(
+                x_seed, x_bench, out_bench = benchmark_resource(
                     session, ("persistent_w4a8", name), _make_w4a8_bench_inputs
                 )
                 ws_tmp = torch.zeros(state.workspace_nbytes, dtype=torch.uint8, device=device)
@@ -877,8 +1009,8 @@ class PreparedPersistentMoeLayer:
                 return PreparedCall(
                     run=lambda: state.run(binding),
                     output=out_bench,
-                    produce=lambda: x_bench.copy_(x_bench),
-                    owners=prime_owners(workspace, ws_tmp, x_bench, out_bench, binding),
+                    produce=lambda: x_bench.copy_(x_seed),
+                    owners=prime_owners(workspace, ws_tmp, x_seed, x_bench, out_bench, binding),
                 )
 
             declare(
@@ -893,7 +1025,9 @@ class PreparedPersistentMoeLayer:
             )
 
             def _finalize_w4a8():
-                self.ws = self.persistent_workspace.ensure_workspace(self.ws_nbytes)
+                self.ws = self.persistent_workspace.ensure_workspace(
+                    self.ws_nbytes, key=self.ws_layout_key
+                )
                 _record_persistent_weights(
                     router=self.router,
                     correction_bias=self.correction_bias,
@@ -1019,9 +1153,9 @@ class PreparedPersistentMoeLayer:
             self.router,
             self.correction_bias,
             self.w13_rp,
-            self.w13_sfb,
+            self._w13_sfb_arg,
             self.w2_rp,
-            self.w2_sfb,
+            self._w2_sfb_arg,
             self.sh_gu_vals,
             self.sh_gu_scale,
             self.sh_dn_vals,

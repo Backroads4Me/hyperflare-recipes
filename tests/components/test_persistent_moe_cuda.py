@@ -70,7 +70,13 @@ def _make_shared_weights(
 
 
 def _make_csf_scales(
-    num_experts: int, rows: int, cols: int, *, seed: int, device: torch.device
+    num_experts: int,
+    rows: int,
+    cols: int,
+    *,
+    seed: int,
+    device: torch.device,
+    exception_stride: int = 211,
 ) -> tuple[fused_moe.CsfBlockPlanes, torch.Tensor]:
     rng = np.random.default_rng(seed)
     fixed, exceptions, grids = [], [], []
@@ -78,7 +84,7 @@ def _make_csf_scales(
         bases = rng.integers(123, 127, rows, dtype=np.uint8)
         bits = rng.integers(0, 2, (rows, cols), dtype=np.uint8)
         logical = bases[:, None] + bits
-        pos_list = [np.arange(0, rows * cols, 211, dtype=np.uint32)]
+        pos_list = [np.arange(0, rows * cols, exception_stride, dtype=np.uint32)]
         if e < 8:
             ov_rows = np.arange(0, 40, dtype=np.uint32)
             ov_cols = (ov_rows % 4).astype(np.uint32)
@@ -112,6 +118,7 @@ def _make_w4a8_layer_weights(
     csf_inline: bool = False,
     w13_layout: str = "w13",
     down_k_alignment: int | None = None,
+    csf_exception_stride: int = 211,
 ) -> dict[str, object]:
     gen = torch.Generator(device=device).manual_seed(seed)
     w13_raw = torch.randint(
@@ -122,10 +129,20 @@ def _make_w4a8_layer_weights(
     )
     if csf_inline:
         w13_planes, w13_sf = _make_csf_scales(
-            num_experts, 2 * intermediate, HIDDEN // 32, seed=seed + 100, device=device
+            num_experts,
+            2 * intermediate,
+            HIDDEN // 32,
+            seed=seed + 100,
+            device=device,
+            exception_stride=csf_exception_stride,
         )
         w2_planes, w2_sf = _make_csf_scales(
-            num_experts, HIDDEN, intermediate // 32, seed=seed + 200, device=device
+            num_experts,
+            HIDDEN,
+            intermediate // 32,
+            seed=seed + 200,
+            device=device,
+            exception_stride=csf_exception_stride,
         )
     else:
         w13_planes = w2_planes = None
@@ -703,7 +720,8 @@ def test_persistent_moe_autotune_benchmarks_w4a8_and_trellismx(tmp_path):
         torch.cuda.synchronize(device)
         assert torch.isfinite(out_w4a8).all()
         pws.reset()
-        assert int(pws.workspace.sum().item()) == 0
+        assert len(pws.buffers()) == 1
+        assert all(int(buf.sum().item()) == 0 for buf in pws.buffers())
 
     # Exercise _benchmark_pre and _benchmark_post with dependencies=(f"{name}.p8",).
     tmx_layer = _make_trellismx_p8_layer_weights(
@@ -740,5 +758,195 @@ def test_persistent_moe_autotune_benchmarks_w4a8_and_trellismx(tmp_path):
         torch.cuda.synchronize(device)
         assert torch.isfinite(out_tmx).all()
         pws2.reset()
-        assert int(pws2.workspace.sum().item()) == 0
-        assert int(pws2.p8_scratch.sum().item()) == 0
+        assert len(pws2.buffers()) == 2
+        assert all(int(buf.sum().item()) == 0 for buf in pws2.buffers())
+
+
+def test_w4a8_persistent_moe_multi_regime_workspace_isolation():
+    """Verify M <= 8 (max_rows=8) and M >= 9 (max_rows=96) graphs isolate workspace barrier layouts."""
+    device = _require_sm120()
+    layer = _make_w4a8_layer_weights(
+        num_experts=128, intermediate=576, device=device, seed=55, csf_inline=False
+    )
+    gen = torch.Generator(device=device).manual_seed(56)
+    x_m4 = (torch.randn((4, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    x_m14 = (torch.randn((14, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+
+    arena = ScratchArena(device)
+    pws = PersistentMoeWorkspace(device=device)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="persistent-w4a8-multi-regime",
+        workload_schema="persistent-w4a8-multi-regime-v1",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        session.register_scratch(arena)
+        layer_m4 = PreparedPersistentMoeLayer(
+            x_m4,
+            router=layer["router"],
+            correction_bias=layer["cb"],
+            experts=layer["experts"],
+            shared=layer["shared"],
+            output=torch.empty_like(x_m4),
+            top_k=3,
+            score_func="sqrtsoftplus",
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            session=session,
+            name="test.w4a8.m4",
+            workspace=arena,
+            persistent_workspace=pws,
+        ).functional(session=session)
+        layer_m14 = PreparedPersistentMoeLayer(
+            x_m14,
+            router=layer["router"],
+            correction_bias=layer["cb"],
+            experts=layer["experts"],
+            shared=layer["shared"],
+            output=torch.empty_like(x_m14),
+            top_k=3,
+            score_func="sqrtsoftplus",
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            session=session,
+            name="test.w4a8.m14",
+            workspace=arena,
+            persistent_workspace=pws,
+        ).functional(session=session)
+        session.tune(show_progress=False)
+
+        assert layer_m4.ws is not None and layer_m14.ws is not None
+        assert layer_m4.ws is not layer_m14.ws
+        assert len(pws.buffers()) == 2
+
+        g_in_m4, g_out_m4 = x_m4.clone(), torch.empty_like(x_m4)
+        g_in_m14, g_out_m14 = x_m14.clone(), torch.empty_like(x_m14)
+        graph_m4 = torch.cuda.CUDAGraph()
+        graph_m14 = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph_m4):
+            g_out_m4.copy_(layer_m4(g_in_m4))
+        with session.capture(), torch.cuda.graph(graph_m14):
+            g_out_m14.copy_(layer_m14(g_in_m14))
+        pws.reset()
+        torch.cuda.synchronize(device)
+
+        # Transition M=4 -> M=14 -> M=4 -> M=14 across both regimes without deadlock or corruption.
+        graph_m4.replay()
+        torch.cuda.synchronize(device)
+        ref_m4 = g_out_m4.clone()
+        graph_m14.replay()
+        torch.cuda.synchronize(device)
+        ref_m14 = g_out_m14.clone()
+        g_out_m4.zero_()
+        g_out_m14.zero_()
+        graph_m4.replay()
+        graph_m14.replay()
+        torch.cuda.synchronize(device)
+        assert torch.equal(g_out_m4, ref_m4)
+        assert torch.equal(g_out_m14, ref_m14)
+
+
+def test_w4a8_csf_variable_length_scale_views_preserve_fixed_compile_shape():
+    """Verify inline CSF passes fixed 16-byte base views so variable per-rank blobs share compiled shape."""
+    device = _require_sm120()
+    rank0 = _make_w4a8_layer_weights(
+        num_experts=128,
+        intermediate=576,
+        device=device,
+        seed=81,
+        csf_inline=True,
+        csf_exception_stride=211,
+    )
+    rank1 = _make_w4a8_layer_weights(
+        num_experts=128,
+        intermediate=576,
+        device=device,
+        seed=82,
+        csf_inline=True,
+        csf_exception_stride=137,
+    )
+    gen = torch.Generator(device=device).manual_seed(83)
+    x = (torch.randn((4, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    ref0 = _run_unfused_reference(
+        x,
+        router=rank0["router"],
+        cb=rank0["cb"],
+        experts=rank0["dense_experts"],
+        shared=rank0["shared"],
+        top_k=3,
+    )
+    ref1 = _run_unfused_reference(
+        x,
+        router=rank1["router"],
+        cb=rank1["cb"],
+        experts=rank1["dense_experts"],
+        shared=rank1["shared"],
+        top_k=3,
+    )
+
+    arena = ScratchArena(device)
+    pws = PersistentMoeWorkspace(device=device)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="persistent-w4a8-csf-ranks",
+        workload_schema="persistent-w4a8-csf-ranks-v1",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        session.register_scratch(arena)
+        layer0 = PreparedPersistentMoeLayer(
+            x,
+            router=rank0["router"],
+            correction_bias=rank0["cb"],
+            experts=rank0["experts"],
+            shared=rank0["shared"],
+            output=torch.empty_like(x),
+            top_k=3,
+            score_func="sqrtsoftplus",
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            session=session,
+            name="test.csf.rank0",
+            workspace=arena,
+            persistent_workspace=pws,
+        ).functional(session=session)
+        layer1 = PreparedPersistentMoeLayer(
+            x,
+            router=rank1["router"],
+            correction_bias=rank1["cb"],
+            experts=rank1["experts"],
+            shared=rank1["shared"],
+            output=torch.empty_like(x),
+            top_k=3,
+            score_func="sqrtsoftplus",
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            session=session,
+            name="test.csf.rank1",
+            workspace=arena,
+            persistent_workspace=pws,
+        ).functional(session=session)
+        session.tune(show_progress=False)
+
+        assert layer0.w13_sfb.numel() != layer1.w13_sfb.numel()
+        assert layer0.w2_sfb.numel() != layer1.w2_sfb.numel()
+        assert layer0._w13_sfb_arg.shape == layer1._w13_sfb_arg.shape == (16,)
+        assert layer0._w2_sfb_arg.shape == layer1._w2_sfb_arg.shape == (16,)
+        assert layer0._w13_sfb_arg.data_ptr() == layer0.w13_sfb.data_ptr()
+        assert layer1._w13_sfb_arg.data_ptr() == layer1.w13_sfb.data_ptr()
+
+        compiled0 = torch.compile(lambda inp: layer0(inp), fullgraph=True)
+        compiled1 = torch.compile(lambda inp: layer1(inp), fullgraph=True)
+        out0 = compiled0(x)
+        out1 = compiled1(x)
+        torch.cuda.synchronize(device)
+
+    cos0 = torch.nn.functional.cosine_similarity(
+        out0.float().reshape(-1), ref0.float().reshape(-1), dim=0
+    ).item()
+    cos1 = torch.nn.functional.cosine_similarity(
+        out1.float().reshape(-1), ref1.float().reshape(-1), dim=0
+    ).item()
+    assert cos0 > 0.998, f"rank0 CSF parity too low: {cos0}"
+    assert cos1 > 0.998, f"rank1 CSF parity too low: {cos1}"

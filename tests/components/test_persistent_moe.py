@@ -262,6 +262,17 @@ def test_prepared_persistent_moe_supports_rejects_cpu_and_invalid_geometry(monke
     monkeypatch.setattr(pm, "_shared_mxfp8_planes", lambda *args, **kwargs: (None, None, None, None))
     monkeypatch.setattr(pm, "trellismx_p8_attachment", lambda _experts: None)
 
+    def _fake_tensor(shape, dtype, *, device=cuda0, contiguous=True):
+        return SimpleNamespace(
+            device=device,
+            dtype=dtype,
+            shape=shape,
+            is_contiguous=lambda: contiguous,
+        )
+
+    valid_router = _fake_tensor((384, 5120), torch.bfloat16)
+    valid_cb = _fake_tensor((384,), torch.float32)
+
     # Non-SM120/SM121 capabilities rejected via persistent.is_supported.
     monkeypatch.setattr(pm.persistent, "is_supported", lambda _dev: False)
     assert not PreparedPersistentMoeLayer.supports(
@@ -274,6 +285,8 @@ def test_prepared_persistent_moe_supports_rejects_cpu_and_invalid_geometry(monke
         score_func="sqrtsoftplus",
         experts=valid_experts,
         shared=dummy_shared,
+        router=valid_router,
+        correction_bias=valid_cb,
     )
 
     monkeypatch.setattr(pm.persistent, "is_supported", lambda _dev: True)
@@ -288,14 +301,26 @@ def test_prepared_persistent_moe_supports_rejects_cpu_and_invalid_geometry(monke
         score_func="sqrtsoftplus",
         experts=valid_experts,
         shared=dummy_shared,
+        router=valid_router,
+        correction_bias=valid_cb,
     )
 
-    # Invalid tokens, hidden, (E, K), score_func, renormalize, intermediate, and w13_layout.
+    # Invalid router/correction_bias, tokens, hidden, (E, K), score_func, renormalize, intermediate, and w13_layout.
     invalid_cases = [
+        {"router": None},
+        {"correction_bias": None},
+        {"router": _fake_tensor((384, 5120), torch.float32)},
+        {"correction_bias": _fake_tensor((384,), torch.bfloat16)},
         {"tokens": 0},
         {"tokens": 97},
         {"hidden": 4096},
-        {"num_experts": 256, "top_k": 8, "experts": _FakeExperts(num_experts=256)},
+        {
+            "num_experts": 256,
+            "top_k": 8,
+            "experts": _FakeExperts(num_experts=256),
+            "router": _fake_tensor((256, 5120), torch.bfloat16),
+            "correction_bias": _fake_tensor((256,), torch.float32),
+        },
         {"score_func": "softmax"},
         {"renormalize": False},
         {"intermediate": 2048, "experts": _FakeExperts(intermediate_size=2048)},
@@ -312,21 +337,36 @@ def test_prepared_persistent_moe_supports_rejects_cpu_and_invalid_geometry(monke
             "renormalize": True,
             "experts": valid_experts,
             "shared": dummy_shared,
+            "router": valid_router,
+            "correction_bias": valid_cb,
             **overrides,
         }
         assert not PreparedPersistentMoeLayer.supports(cuda0, **kwargs), f"expected rejection for {overrides}"
 
 
-def test_persistent_moe_workspace_reserves_max_bytes_and_resets():
+def test_persistent_moe_workspace_reserves_per_regime_buckets_and_resets():
     ws = PersistentMoeWorkspace(device=torch.device("cpu"))
-    ws.reserve_workspace(1024)
-    ws.reserve_workspace(512)
-    assert ws.workspace_nbytes == 1024
-    ws.reserve_workspace(4096)
-    assert ws.workspace_nbytes == 4096
-    buf = ws.ensure_workspace()
-    assert buf.dtype == torch.uint8 and buf.numel() == 4096
-    assert int(buf.sum().item()) == 0
+    key_m8 = ("w4a8_ffn", 576, 8)
+    key_m96 = ("w4a8_ffn", 576, 96)
+
+    ws.reserve_workspace(1024, key=key_m8)
+    ws.reserve_workspace(512, key=key_m8)
+    assert ws.workspace_nbytes_for(key_m8) == 1024
+    ws.reserve_workspace(4096, key=key_m8)
+    ws.reserve_workspace(16384, key=key_m96)
+    assert ws.workspace_nbytes_for(key_m8) == 4096
+    assert ws.workspace_nbytes_for(key_m96) == 16384
+    assert ws.workspace_nbytes == 4096 + 16384
+
+    buf_m8 = ws.ensure_workspace(key=key_m8)
+    buf_m8_again = ws.ensure_workspace(key=key_m8)
+    buf_m96 = ws.ensure_workspace(key=key_m96)
+    assert buf_m8 is buf_m8_again
+    assert buf_m8 is not buf_m96
+    assert buf_m8.dtype == torch.uint8 and buf_m8.numel() == 4096
+    assert buf_m96.dtype == torch.uint8 and buf_m96.numel() == 16384
+    assert int(buf_m8.sum().item()) == 0
+    assert int(buf_m96.sum().item()) == 0
 
     # Two registered P8 plans with increasing sizes share one allocation sized to the maximum.
     plan_small = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=2048),))
@@ -337,20 +377,84 @@ def test_persistent_moe_workspace_reserves_max_bytes_and_resets():
     p8_b = ws.ensure_p8_scratch()
     assert p8_a is p8_b
     assert p8_a.dtype == torch.uint8 and p8_a.numel() == 8192
-    assert ws.buffers() == (buf, p8_a)
+    assert ws.buffers() == (buf_m8, buf_m96, p8_a)
 
-    # Dirty warmup bytes are cleared by reset().
-    buf.fill_(7)
+    # Dirty warmup bytes across all regime buckets are cleared by reset().
+    buf_m8.fill_(7)
+    buf_m96.fill_(5)
     p8_a.fill_(9)
     ws.reset()
-    assert int(buf.sum().item()) == 0
+    assert int(buf_m8.sum().item()) == 0
+    assert int(buf_m96.sum().item()) == 0
     assert int(p8_a.sum().item()) == 0
 
-    # Growing after allocation fails closed instead of silently orphaning finalized buffers.
+    # Growing after allocation fails closed per bucket instead of silently orphaning finalized buffers.
     with pytest.raises(RuntimeError, match="already allocated"):
-        ws.ensure_workspace(8192)
+        ws.ensure_workspace(8192, key=key_m8)
     with pytest.raises(RuntimeError, match="already allocated"):
         ws.ensure_p8_scratch(16384)
+
+
+def test_finalize_resident_capture_resets_persistent_workspace(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+
+    events: list[str] = []
+    ws = PersistentMoeWorkspace(device=torch.device("cpu"))
+    buf_m8 = ws.ensure_workspace(256, key=("w4a8_ffn", 576, 8))
+    buf_m96 = ws.ensure_workspace(512, key=("w4a8_ffn", 576, 96))
+    buf_m8.fill_(3)
+    buf_m96.fill_(4)
+
+    orig_reset = ws.reset
+
+    def _tracked_reset():
+        events.append("reset")
+        orig_reset()
+
+    ws.reset = _tracked_reset  # type: ignore[method-assign]
+    session = SimpleNamespace(freeze=lambda: events.append("freeze"))
+    pool = SimpleNamespace(clear_for_preparation=lambda: events.append("clear"))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev: events.append("sync"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+
+    ds_bootstrap._finalize_resident_capture(session, pool, ws, torch.device("cpu"))
+
+    assert events == ["freeze", "clear", "reset", "sync", "empty_cache"]
+    assert int(buf_m8.sum().item()) == 0
+    assert int(buf_m96.sum().item()) == 0
+
+
+def test_prepared_persistent_moe_requires_explicit_workspace():
+    x = torch.empty((4, 5120), dtype=torch.bfloat16)
+    with pytest.raises(TypeError, match="PersistentMoeWorkspace"):
+        PreparedPersistentMoeLayer(
+            x,
+            router=torch.empty((384, 5120), dtype=torch.bfloat16),
+            correction_bias=torch.empty((384,), dtype=torch.float32),
+            experts=SimpleNamespace(),
+            shared=MLPWeights(gate_up=x, down=x),
+            output=torch.empty_like(x),
+            top_k=6,
+            score_func="sqrtsoftplus",
+            session=SimpleNamespace(),  # type: ignore[arg-type]
+            name="test.explicit_ws",
+            persistent_workspace=None,  # type: ignore[arg-type]
+        )
+
+
+def test_csf_base_view_fixed_shape_and_base_address():
+    from hyperflare_recipes.components.persistent_moe import _csf_base_view
+
+    blob_rank0 = torch.arange(64, dtype=torch.uint8)
+    blob_rank1 = torch.arange(96, dtype=torch.uint8)
+    view0 = _csf_base_view(blob_rank0)
+    view1 = _csf_base_view(blob_rank1)
+    assert view0.shape == (16,) and view0.dtype == torch.uint8
+    assert view1.shape == (16,) and view1.dtype == torch.uint8
+    assert view0.data_ptr() == blob_rank0.data_ptr()
+    assert view1.data_ptr() == blob_rank1.data_ptr()
+    with pytest.raises(ValueError, match="at least 16 bytes"):
+        _csf_base_view(torch.empty(8, dtype=torch.uint8))
 
 
 def test_prepare_rank_rejects_non_sm120_when_persistent_moe_decode_enabled(monkeypatch):
