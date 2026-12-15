@@ -87,9 +87,11 @@ independently without a shared model framework:
     (`ConcurrentProjectionChain`) manage auxiliary-stream forks and joins with
     explicit pending records exposed to Inductor. `ConcurrentSharedExpert(...,
     defer_launch=True)` records routed kernels before shared kernels; measure
-    both orderings in the complete model graph (DeepSeek V4.1 records shared
-    first at 1–4 rows and routed first at larger capacities, but crossovers are
-    geometry-dependent).
+    both orderings in the complete model graph (DeepSeek V4.1 completes the
+    router projection on the main stream before forking the shared expert with
+    `defer_launch=True`, overlapping shared-expert execution with top-k routing
+    and routed experts across decode, verify, and draft capacities through 128
+    rows).
   - `mhc.py` (`PreparedMHC`) supports fused post/pre hyperconnection mixing;
     `vocabulary.py` (`PreparedVocabularyProjection`) shards contiguous
     vocabulary partitions across TP ranks before designated-rank sampling.

@@ -53,9 +53,9 @@ def test_layer_overlap_uses_physical_capacity_and_enabled_workspace(monkeypatch,
     if expected:
         shared, options = calls.pop()
         assert shared is layer.shared
-        assert options == dict(parallel_plans=(layer.router_projection.plan, layer.router.plan,
+        assert options == dict(parallel_plans=(layer.router.plan,
             layer.experts.plan), session=session, workspace=workspace,
-            defer_launch=(rows <= 4) or (rows > 64))
+            defer_launch=True)
     assert not calls
 
 
@@ -714,3 +714,81 @@ def test_split_mhc_layer_forwards_prequant_qkv_encoded_bases(monkeypatch):
         attn(torch.zeros((4, 16), dtype=torch.bfloat16), meta_min, (None, None, None),
              indices=idx_min, qkv_encoded_bases=supplied)
     assert seen_bases == [supplied]
+
+
+@pytest.mark.parametrize("split_mhc", [False, True])
+def test_layer_runs_router_projection_before_starting_shared_expert(split_mhc):
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.engram = layer.boundary = layer.post = None
+    layer.pipelined_ffn = False
+    layer.pipelined_attn = None
+    layer.pipelined_attn_hc = False
+    layer.split_mhc = split_mhc
+    layer.has_valid_tokens = False
+    layer.has_image_mask = False
+    layer.ffn_fused_mhc = None
+    layer.defer_mlp_reduce = False
+
+    pending_hc = SimpleNamespace(pre_out=torch.zeros((4, 4)))
+    if split_mhc:
+        layer.attention_hc = SimpleNamespace(
+            post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
+            start_sinkhorn=lambda *args, anchors=(): pending_hc,
+            finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+        )
+        layer.ffn_hc = SimpleNamespace(
+            post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
+            start_sinkhorn=lambda *args, anchors=(): pending_hc,
+            finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+        )
+    else:
+        layer.attention_hc = lambda source, **kwargs: (source, source, source, source)
+        layer.ffn_hc = lambda source, *args, **kwargs: (source, source, source, source)
+    layer.attention = lambda source, m, selected, **kwargs: (source, None, selected)
+    layer.attention_reduce = lambda source, **kwargs: source
+    layer.mlp_reduce = lambda source, **kwargs: source
+
+    events = []
+    logits_holder = []
+
+    def router_proj(source):
+        logits = source + 1
+        logits_holder.append(logits)
+        events.append("router_projection")
+        return logits
+
+    def start_shared(source, *, anchors=()):
+        events.append(("start_shared", len(anchors), anchors[0] is logits_holder[0] if anchors else False))
+        return source + 2
+
+    def finish_shared(pending, routed):
+        events.append("finish_shared")
+        return pending
+
+    def route(logits, **kwargs):
+        events.append("router_topk")
+        return SimpleNamespace(
+            ids=torch.zeros((4, 1), dtype=torch.int32),
+            weights=torch.ones((4, 1), dtype=torch.float32),
+            selected_logits=logits[:, :1],
+        )
+
+    def experts(source, ids, weights, **kwargs):
+        events.append("experts")
+        return source * 2
+
+    layer.router_projection = router_proj
+    layer.concurrent_shared = SimpleNamespace(start=start_shared, finish=finish_shared)
+    layer.router = route
+    layer.experts = experts
+    layer.shared = None
+
+    meta = SimpleNamespace(token_ids=torch.zeros(4, dtype=torch.int64))
+    layer((torch.ones((4, 4)),), torch.zeros((4, 4)), meta, None, (torch.zeros((4, 1), dtype=torch.int32), None, None))
+    assert events == [
+        "router_projection",
+        ("start_shared", 1, True),
+        "router_topk",
+        "experts",
+        "finish_shared",
+    ]
