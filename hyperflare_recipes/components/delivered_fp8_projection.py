@@ -205,10 +205,20 @@ def _project_sm103_ll_fake(
 
 
 def _readiness_max_intervals(timings) -> int:
+    timestamps = getattr(timings, "timestamps", None)
+    if not isinstance(timestamps, torch.Tensor):
+        raise ValueError("delivered projection requires readiness timings with a tensor timestamps buffer")
     intervals_attr = getattr(timings, "intervals", None)
     if intervals_attr is not None:
+        if type(intervals_attr) is not int or intervals_attr <= 0:
+            raise ValueError("readiness timings intervals must be a positive integer")
+        if timestamps.numel() > 0:
+            if timestamps.ndim < 2 or timestamps.shape[1] // 3 < intervals_attr:
+                raise ValueError("readiness timestamps buffer is too small for the declared intervals")
         return intervals_attr
-    return timings.timestamps.shape[1] // 3
+    if timestamps.ndim < 2:
+        raise ValueError("readiness timestamps buffer must be at least 2D")
+    return timestamps.shape[1] // 3
 
 
 class DeliveredFP8Projection(nn.Module):

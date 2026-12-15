@@ -41,7 +41,13 @@ _PACK_ROW_BF16 = _PACK_ROW_BYTES // 2
 
 @dataclass(frozen=True)
 class WeightGatherPolicy:
-    """Typed scheduling policy for zero-replication attention weight all-gather."""
+    """Typed scheduling policy for zero-replication attention weight all-gather.
+
+    Scheduling precedence: when ``wg_decouple_wob=True`` (the default), decoupled ``wo_a``
+    staging takes precedence over ``wg_woa_views3`` (even though both default to ``True``),
+    because ``woa_views3`` holds IPC scratch until unpack completes and would block ``wo_b``
+    DMA overlap. Set ``wg_decouple_wob=False`` to activate ``wg_woa_views3`` direct unpack.
+    """
 
     weight_prepack: bool = True
     phased_wg_l1_19: bool = True
@@ -160,7 +166,6 @@ class _WeightGatherOp:
         *,
         shard_bytes_per_rank: tuple[int, ...] | None = None,
         compact_spec: tuple | None = None,
-        compact_buf: torch.Tensor | None = None,
         use_segmented_dma: bool = False,
         use_all_gather_to_dst: bool = False,
         precompacted_src: torch.Tensor | None = None,
@@ -174,7 +179,6 @@ class _WeightGatherOp:
         self.dst_shape = dst_shape
         self.shard_bytes_per_rank = shard_bytes_per_rank
         self.compact_spec = compact_spec
-        self.compact_buf = compact_buf
         self.use_segmented_dma = bool(
             use_segmented_dma and compact_spec is not None and compact_spec[0] == "pair_prefix"
         )
@@ -184,8 +188,8 @@ class _WeightGatherOp:
         self.direct_dst_wg = bool(direct_dst_wg)
         self.unpack_evict_first = bool(unpack_evict_first)
         self.vec_unpack_views3 = bool(vec_unpack_views3)
-        self._compact_in_ev = None
-        self._compact_done_ev = None
+        self._compact_in_ev: StreamEventSlot | None = StreamEventSlot() if self.hiprio_compact else None
+        self._compact_done_ev: StreamEventSlot | None = StreamEventSlot() if self.hiprio_compact else None
         self._pending_dma_views = None
         self.handle = next(_WEIGHT_OP_HANDLES)
         _WEIGHT_OPS[self.handle] = self
@@ -325,14 +329,16 @@ def _compact_last_rank_source_for_op(
         )
         if hiprio != cur:
             if op._compact_in_ev is None:
-                op._compact_in_ev = torch.cuda.Event()
-                op._compact_done_ev = torch.cuda.Event()
-            op._compact_in_ev.record(cur)
-            hiprio.wait_event(op._compact_in_ev)
+                op._compact_in_ev = StreamEventSlot()
+                op._compact_done_ev = StreamEventSlot()
+            in_ev = op._compact_in_ev.get()
+            done_ev = op._compact_done_ev.get()
+            in_ev.record(cur)
+            hiprio.wait_event(in_ev)
             with torch.cuda.stream(hiprio):
                 compacted = _compact_last_rank_source(source, compact_buf, compact_spec)
-                op._compact_done_ev.record(hiprio)
-            cur.wait_event(op._compact_done_ev)
+                done_ev.record(hiprio)
+            cur.wait_event(done_ev)
             return compacted
     return _compact_last_rank_source(source, compact_buf, compact_spec)
 
@@ -356,14 +362,19 @@ def _pair_prefix_segments(source: torch.Tensor, compact_spec: tuple) -> tuple[to
     return tuple(segs)
 
 
-def _exec_gather(op: _WeightGatherOp, source: torch.Tensor, dst: torch.Tensor) -> None:
+def _exec_gather(
+    op: _WeightGatherOp,
+    source: torch.Tensor,
+    dst: torch.Tensor,
+    compact_buf: torch.Tensor | None = None,
+) -> None:
     segments = None
     if op.precompacted_src is not None:
         segments = (op.precompacted_src,)
     elif op.use_segmented_dma and op.compact_spec is not None:
         segments = _pair_prefix_segments(source, op.compact_spec)
-    elif op.compact_spec is not None and op.compact_buf is not None:
-        source = _compact_last_rank_source_for_op(op, source, op.compact_buf, op.compact_spec)
+    elif op.compact_spec is not None and compact_buf is not None:
+        source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
     src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
     dst_bf16 = _slice_dst_for_op(op, dst)
     g = op.gather
@@ -381,14 +392,6 @@ def _exec_gather(op: _WeightGatherOp, source: torch.Tensor, dst: torch.Tensor) -
             g.runtime.all_gather(src_bf16, out=dst_out, plan=g.plan, **ag_kw)
     else:
         g.runtime.gather_shards(src_bf16, out=dst_bf16, plan=g.plan)
-
-
-def _exec_gather_with_compact(
-    op: _WeightGatherOp, source: torch.Tensor, dst: torch.Tensor, compact_buf: torch.Tensor | None
-) -> None:
-    if compact_buf is not None and op.precompacted_src is None and op.compact_spec is not None and not op.use_segmented_dma:
-        source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
-    _exec_gather(op, source, _slice_dst_for_op(op, dst))
 
 
 def _exec_gather_to_scratch(
@@ -416,10 +419,9 @@ def _exec_gather_to_scratch(
             local_view=src_bf16,
         )
     if op.compact_spec is not None:
-        cbuf = compact_buf if compact_buf is not None else op.compact_buf
-        if cbuf is None:
+        if compact_buf is None:
             raise RuntimeError("asymmetric scratch-views weight gather requires compact_buf on last rank")
-        source = _compact_last_rank_source_for_op(op, source, cbuf, op.compact_spec)
+        source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
     src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
     ag_kw = {} if op.shard_bytes_per_rank is None else {"shard_bytes_per_rank": op.shard_bytes_per_rank}
     return g.runtime.all_gather_to_scratch(src_bf16, plan=g.plan, **ag_kw)
@@ -542,10 +544,9 @@ def _exec_gather_direct_dst_targets(
         )
         return
     if op.compact_spec is not None:
-        cbuf = compact_buf if compact_buf is not None else op.compact_buf
-        if cbuf is None:
+        if compact_buf is None:
             raise RuntimeError("asymmetric direct-dst weight gather requires compact_buf on last rank")
-        source = _compact_last_rank_source_for_op(op, source, cbuf, op.compact_spec)
+        source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
     src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
     g.runtime.all_gather_to_dst_targets(
         src_bf16,
@@ -621,7 +622,7 @@ def _weight_dma_gather_slice(
     del channel_token, dependencies
     op = _WEIGHT_OPS[op_handle]
     if not source.is_cuda or stream_handle == 0:
-        _exec_gather_with_compact(op, source, output, compact_buf)
+        _exec_gather(op, source, output, compact_buf)
         return
     main = torch.cuda.current_stream(source.device)
     aux = torch.cuda.ExternalStream(stream_handle, device=source.device)
@@ -630,7 +631,7 @@ def _weight_dma_gather_slice(
         ev.record(main)
         aux.wait_event(ev)
     with torch.cuda.stream(aux):
-        _exec_gather_with_compact(op, source, output, compact_buf)
+        _exec_gather(op, source, output, compact_buf)
         if done_ev >= 0:
             _COLLECTIVE_EVENTS[done_ev].get().record(aux)
 
@@ -705,7 +706,7 @@ def _weight_dma_gather_packed(
     op = _WEIGHT_OPS[op_handle]
     if not src_vals.is_cuda or stream_handle == 0:
         _pack_pair_into(src_vals, src_sc, pack_buf)
-        _exec_gather_with_compact(op, pack_buf, output, compact_buf)
+        _exec_gather(op, pack_buf, output, compact_buf)
         return
     main = torch.cuda.current_stream(src_vals.device)
     aux = torch.cuda.ExternalStream(stream_handle, device=src_vals.device)
@@ -715,7 +716,7 @@ def _weight_dma_gather_packed(
         aux.wait_event(ev)
     with torch.cuda.stream(aux):
         _pack_pair_into(src_vals, src_sc, pack_buf)
-        _exec_gather_with_compact(op, pack_buf, output, compact_buf)
+        _exec_gather(op, pack_buf, output, compact_buf)
         if done_ev >= 0:
             _COLLECTIVE_EVENTS[done_ev].get().record(aux)
 
@@ -4022,7 +4023,6 @@ class DS41AttentionWeightGatherer:
             for pkey, (_, cspec) in self._asym_specs.items()
             if self.segmented_dma_enabled and cspec[0] == "pair_prefix"
         }
-        self._asym_compact_buf: torch.Tensor | None = None
         self._asym_compact_bytes: dict[str, int] = {
             pkey: (
                 0
@@ -4080,7 +4080,6 @@ class DS41AttentionWeightGatherer:
                     asym_tag=pkey,
                     shard_bytes_per_rank=shard_bytes,
                     compact_spec=compact_spec if is_last_rank else None,
-                    compact_buf=None,
                     use_segmented_dma=pkey in self._asym_segmented_keys,
                     use_all_gather_to_dst=bool(pkey == "woa" and self._use_all_gather_to_dst),
                     hiprio_compact=bool(pkey == "wob" and self._wob_hiprio_compact),
@@ -4149,7 +4148,6 @@ class DS41AttentionWeightGatherer:
                     asym_tag=f"wob_precompact_l{i}",
                     shard_bytes_per_rank=wob_shard_bytes,
                     compact_spec=None,
-                    compact_buf=None,
                     precompacted_src=precomp_src,
                 )
 
@@ -4224,7 +4222,6 @@ class DS41AttentionWeightGatherer:
         asym_tag: str | None = None,
         shard_bytes_per_rank: tuple[int, ...] | None = None,
         compact_spec: tuple | None = None,
-        compact_buf: torch.Tensor | None = None,
         use_segmented_dma: bool = False,
         use_all_gather_to_dst: bool = False,
         precompacted_src: torch.Tensor | None = None,
@@ -4262,7 +4259,6 @@ class DS41AttentionWeightGatherer:
             dst_shape,
             shard_bytes_per_rank=shard_bytes_per_rank,
             compact_spec=compact_spec,
-            compact_buf=compact_buf,
             use_segmented_dma=use_segmented_dma,
             use_all_gather_to_dst=use_all_gather_to_dst,
             precompacted_src=precompacted_src,
@@ -4896,26 +4892,29 @@ class DS41AttentionWeightGatherer:
             dev = pending_woa.woa_vals_bufs[0].device
             woa_vals_out = torch.empty((g.o_groups, g.o_lora_rank, g.group_width), dtype=torch.float8_e4m3fn, device=dev)
             woa_sc_out = torch.empty((g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
-            _copy_unpack_wo_a(
-                pending_woa.woa_vals_bufs,
-                pending_woa.woa_sc_bufs,
-                (),
-                (),
+            _weight_dma_unpack_wo_a(
+                list(pending_woa.woa_vals_bufs),
+                list(pending_woa.woa_sc_bufs),
+                [],
+                [],
                 woa_vals_out,
                 woa_sc_out,
-                world=g.world,
-                o_groups=g.o_groups,
-                local_groups=g.local_groups,
-                w1_groups=g.local_groups,
-                w2_groups=0,
-                o_lora_rank=g.o_lora_rank,
-                group_width=g.group_width,
-                wo_a_m_tiles=g.wo_a_m_tiles,
-                wo_a_k_tiles=g.wo_a_k_tiles,
-                w1_packed=True,
-                w2_packed=False,
-                asym_last_rank="woa" in self._asym_packed_keys,
-                vec_unpack_views3=self.policy.vec_unpack_views3,
+                g.world,
+                g.o_groups,
+                g.local_groups,
+                g.local_groups,
+                0,
+                g.o_lora_rank,
+                g.group_width,
+                g.wo_a_m_tiles,
+                g.wo_a_k_tiles,
+                True,
+                False,
+                0,
+                -1,
+                "woa" in self._asym_packed_keys,
+                -1,
+                self.policy.vec_unpack_views3,
             )
             wo_a = MXFP8Rows(
                 values=woa_vals_out.permute(1, 2, 0),
@@ -5103,6 +5102,12 @@ class DS41AttentionWeightGatherer:
             handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
             woa_compact_bytes = self._asym_compact_bytes.get("woa", 0)
             wob_compact_bytes = self._wob_compact_bytes(layer_index, wob_asym)
+            # Allocate all aux-written buffers (including Step 2/3 wo_b compact scratch) BEFORE
+            # Step 1's main->aux handoff event so Step 2/3 can safely pass handoff_ev=-1.
+            wob_compact_buf: torch.Tensor | None = None
+            if wob_compact_bytes > 0:
+                wob_compact_buf = torch.empty((wob_compact_bytes,), dtype=torch.uint8, device=dev)
+                pack_bufs.append(wob_compact_buf)
             woa_dst_bytes = woa_op.dst_shape[0] * woa_op.dst_shape[1] * 2
             decouple_wob = bool(
                 self._wob_double_buf_static
@@ -5111,7 +5116,7 @@ class DS41AttentionWeightGatherer:
             woa_views3 = bool(decouple_wob and self._woa_views3_static)
             if woa_views3:
                 # Restore zero-copy views3 direct unpack for wo_a on the dedicated
-                # ds41-wgather-unpack side stream (constant sentinel -2 -> cross-rank AOT identical),
+                # ds41-wgather-unpack side stream (constant sentinel 2 -> cross-rank AOT identical),
                 # eliminating 5x _CopyLaunch (37.1 MiB round-trip through wob_vals_out) per layer.
                 woa_dma_done_handle = slot.ev_woa_dma_done.handle
                 woa_compact_buf: torch.Tensor | None = None
@@ -5193,10 +5198,6 @@ class DS41AttentionWeightGatherer:
             # Step 2/3 (aux): Zero-copy scratch-views gather + unpack wo_b -> (wob_vals_out, wob_sc_out) + record done_ev.
             wob_done_handle = done_ev.handle if self.use_aux_stream else -1
             wob_deps = [woa_vals_out, woa_sc_out]
-            wob_compact_buf: torch.Tensor | None = None
-            if wob_compact_bytes > 0:
-                wob_compact_buf = torch.empty((wob_compact_bytes,), dtype=torch.uint8, device=dev)
-                pack_bufs.append(wob_compact_buf)
             _weight_dma_gather_unpack_wob_views(
                 wob_pre, wob_compact_buf, wob_vals_out, wob_sc_out, channel_token, wob_deps,
                 wob_op.handle, g.world, g.hidden_size, g.local_o_cols, g.full_o_cols,
@@ -5254,6 +5255,21 @@ class DS41AttentionWeightGatherer:
                 else:
                     woa_compact_buf = torch.empty((woa_compact_bytes,), dtype=torch.uint8, device=dev)
                     woa_pack_bufs.append(woa_compact_buf)
+            # Allocate all aux-written Step 1 + Step 3 buffers BEFORE Step 1's main->aux handoff
+            # event so Step 3 can safely pass handoff_ev=-1 without risking flat-pool aliasing.
+            woa_pack: torch.Tensor | None = None
+            if woa_pre is None:
+                woa_pack = torch.empty(woa_op.src_shape, dtype=torch.bfloat16, device=dev)
+                woa_pack_bufs.append(woa_pack)
+            wob_compact_bytes = self._wob_compact_bytes(layer_index, wob_asym)
+            wob_compact_buf: torch.Tensor | None = None
+            if wob_compact_bytes > 0:
+                wob_compact_buf = torch.empty((wob_compact_bytes,), dtype=torch.uint8, device=dev)
+                pack_bufs.append(wob_compact_buf)
+            wob_pack: torch.Tensor | None = None
+            if wob_pre is None:
+                wob_pack = torch.empty(wob_op.src_shape, dtype=torch.bfloat16, device=dev)
+                pack_bufs.append(wob_pack)
             # Step 1 (aux): Gather wo_a into woa_raw.
             if woa_pre is not None:
                 _weight_dma_gather_slice(
@@ -5261,8 +5277,6 @@ class DS41AttentionWeightGatherer:
                     woa_op.handle, self.stream_handle, handoff_handle, woa_dma_done_handle,
                 )
             else:
-                woa_pack = torch.empty(woa_op.src_shape, dtype=torch.bfloat16, device=dev)
-                woa_pack_bufs.append(woa_pack)
                 _weight_dma_gather_packed(
                     views[woa_v_idx][woa_v_r0:woa_v_r1], views[woa_s_idx][woa_s_r0:woa_s_r1],
                     woa_pack, woa_compact_buf, woa_raw, channel_token, dependencies,
@@ -5296,19 +5310,12 @@ class DS41AttentionWeightGatherer:
             # Step 3 (aux): Gather wo_b into wob_raw (overlapping Step 2 when double-buffered).
             wob_done_handle = done_ev.handle if self.use_aux_stream else -1
             wob_deps = [woa_vals_out, woa_sc_out]
-            wob_compact_bytes = self._wob_compact_bytes(layer_index, wob_asym)
-            wob_compact_buf = None
-            if wob_compact_bytes > 0:
-                wob_compact_buf = torch.empty((wob_compact_bytes,), dtype=torch.uint8, device=dev)
-                pack_bufs.append(wob_compact_buf)
             if wob_pre is not None:
                 _weight_dma_gather_slice(
                     wob_pre, wob_compact_buf, wob_raw, channel_token, wob_deps,
                     wob_op.handle, self.stream_handle, -1, wob_done_handle,
                 )
             else:
-                wob_pack = torch.empty(wob_op.src_shape, dtype=torch.bfloat16, device=dev)
-                pack_bufs.append(wob_pack)
                 _weight_dma_gather_packed(
                     views[wob_v_idx][wob_v_r0:wob_v_r1], views[wob_s_idx][wob_s_r0:wob_s_r1],
                     wob_pack, wob_compact_buf, wob_raw, channel_token, wob_deps,
@@ -5416,26 +5423,29 @@ class DS41AttentionWeightGatherer:
             dev = pending_woa.woa_vals_bufs[0].device
             woa_vals_out = torch.empty((g.o_groups, g.o_lora_rank, g.group_width), dtype=torch.float8_e4m3fn, device=dev)
             woa_sc_out = torch.empty((g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
-            _copy_unpack_wo_a(
-                pending_woa.woa_vals_bufs,
-                pending_woa.woa_sc_bufs,
-                (),
-                (),
+            _weight_dma_unpack_wo_a(
+                list(pending_woa.woa_vals_bufs),
+                list(pending_woa.woa_sc_bufs),
+                [],
+                [],
                 woa_vals_out,
                 woa_sc_out,
-                world=g.world,
-                o_groups=g.o_groups,
-                local_groups=g.local_groups,
-                w1_groups=g.local_groups,
-                w2_groups=0,
-                o_lora_rank=g.o_lora_rank,
-                group_width=g.group_width,
-                wo_a_m_tiles=g.wo_a_m_tiles,
-                wo_a_k_tiles=g.wo_a_k_tiles,
-                w1_packed=True,
-                w2_packed=False,
-                asym_last_rank="woa" in self._asym_packed_keys,
-                vec_unpack_views3=self.policy.vec_unpack_views3,
+                g.world,
+                g.o_groups,
+                g.local_groups,
+                g.local_groups,
+                0,
+                g.o_lora_rank,
+                g.group_width,
+                g.wo_a_m_tiles,
+                g.wo_a_k_tiles,
+                True,
+                False,
+                0,
+                -1,
+                "woa" in self._asym_packed_keys,
+                -1,
+                self.policy.vec_unpack_views3,
             )
             return MXFP8Rows(
                 values=woa_vals_out.permute(1, 2, 0),
@@ -5679,12 +5689,20 @@ class DS41AttentionWeightGatherer:
         if pending.qb_packed:
             qb_vals_out = torch.empty((g.full_q_rows, g.q_lora_rank), dtype=torch.float8_e4m3fn, device=dev)
             qb_sc_out = torch.empty((1, g.full_q_m_tiles, g.q_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
-            _copy_unpack_qb_packed(
-                pending.qb_vals_bufs[0], qb_vals_out, qb_sc_out,
-                world=g.world, full_q_rows=g.full_q_rows, local_q_rows=g.local_q_rows,
-                q_lora_rank=g.q_lora_rank, full_q_m_tiles=g.full_q_m_tiles,
-                local_q_m_tiles=g.local_q_m_tiles, q_k_tiles=g.q_k_tiles,
-                asym_last_rank="qb" in self._asym_packed_keys,
+            _weight_dma_unpack_qb(
+                pending.qb_vals_bufs[0],
+                qb_vals_out,
+                qb_sc_out,
+                g.world,
+                g.full_q_rows,
+                g.local_q_rows,
+                g.q_lora_rank,
+                g.full_q_m_tiles,
+                g.local_q_m_tiles,
+                g.q_k_tiles,
+                0,
+                -1,
+                "qb" in self._asym_packed_keys,
             )
             q_b = _mxfp8_from_parts(
                 qb_vals_out, qb_sc_out,
@@ -5695,14 +5713,29 @@ class DS41AttentionWeightGatherer:
         if pending.woa_packed:
             woa_vals_out = torch.empty((g.o_groups, g.o_lora_rank, g.group_width), dtype=torch.float8_e4m3fn, device=dev)
             woa_sc_out = torch.empty((g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
-            _copy_unpack_wo_a(
-                pending.woa_vals_bufs, pending.woa_sc_bufs, (), (), woa_vals_out, woa_sc_out,
-                world=g.world, o_groups=g.o_groups, local_groups=g.local_groups,
-                w1_groups=g.local_groups, w2_groups=0, o_lora_rank=g.o_lora_rank,
-                group_width=g.group_width, wo_a_m_tiles=g.wo_a_m_tiles, wo_a_k_tiles=g.wo_a_k_tiles,
-                w1_packed=True, w2_packed=False,
-                asym_last_rank="woa" in self._asym_packed_keys,
-                vec_unpack_views3=self.policy.vec_unpack_views3,
+            _weight_dma_unpack_wo_a(
+                list(pending.woa_vals_bufs),
+                list(pending.woa_sc_bufs),
+                [],
+                [],
+                woa_vals_out,
+                woa_sc_out,
+                g.world,
+                g.o_groups,
+                g.local_groups,
+                g.local_groups,
+                0,
+                g.o_lora_rank,
+                g.group_width,
+                g.wo_a_m_tiles,
+                g.wo_a_k_tiles,
+                True,
+                False,
+                0,
+                -1,
+                "woa" in self._asym_packed_keys,
+                -1,
+                self.policy.vec_unpack_views3,
             )
             wo_a = MXFP8Rows(
                 values=woa_vals_out.permute(1, 2, 0),
@@ -5717,13 +5750,22 @@ class DS41AttentionWeightGatherer:
         elif pending.wob_packed:
             wob_vals_out = torch.empty((g.hidden_size, g.full_o_cols), dtype=torch.float8_e4m3fn, device=dev)
             wob_sc_out = torch.empty((1, g.wo_b_m_tiles, g.full_wo_b_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
-            _copy_unpack_wob(
-                pending.wob_vals_bufs, pending.wob_sc_bufs, wob_vals_out, wob_sc_out,
-                world=g.world, hidden_size=g.hidden_size, local_o_cols=g.local_o_cols,
-                full_o_cols=g.full_o_cols, wo_b_m_tiles=g.wo_b_m_tiles,
-                local_wo_b_k_tiles=g.local_wo_b_k_tiles, full_wo_b_k_tiles=g.full_wo_b_k_tiles,
-                packed=True,
-                asym_last_rank="wob" in self._asym_packed_keys,
+            _weight_dma_unpack_wob(
+                list(pending.wob_vals_bufs),
+                list(pending.wob_sc_bufs),
+                wob_vals_out,
+                wob_sc_out,
+                g.world,
+                g.hidden_size,
+                g.local_o_cols,
+                g.full_o_cols,
+                g.wo_b_m_tiles,
+                g.local_wo_b_k_tiles,
+                g.full_wo_b_k_tiles,
+                True,
+                0,
+                -1,
+                "wob" in self._asym_packed_keys,
             )
             wo_b = MXFP8Rows(
                 values=wob_vals_out,
@@ -5866,7 +5908,19 @@ class DS41AttentionWeightGatherer:
                 )
             woa_w2_packed = woa_w2_pkey in used_packed
             extra_raw: tuple[torch.Tensor, ...] = ()
+            woa_waited = False
             if async_woa:
+                if self.woa_w2_groups == 0:
+                    # No Window-2 DMA ran on aux (so no main->aux handoff event was recorded);
+                    # order outputs after dependencies and unpack synchronously on main.
+                    if dependencies:
+                        _weight_order_after([woa_vals_out, woa_sc_out], dependencies)
+                    unpack_stream = 0
+                    unpack_done_ev = -1
+                    woa_waited = True
+                else:
+                    unpack_stream = self.stream_handle
+                    unpack_done_ev = done_ev.handle if self.use_aux_stream else -1
                 _weight_dma_unpack_wo_a(
                     list(pending_qb_woa.woa_vals_bufs),
                     list(pending_qb_woa.woa_sc_bufs),
@@ -5885,14 +5939,15 @@ class DS41AttentionWeightGatherer:
                     g.wo_a_k_tiles,
                     pending_qb_woa.woa_packed,
                     woa_w2_packed,
-                    self.stream_handle,
-                    done_ev.handle if self.use_aux_stream else -1,
+                    unpack_stream,
+                    unpack_done_ev,
                     (woa_w2_packed and (woa_w2_pkey in self._asym_packed_keys))
                     or (self.woa_w2_groups == 0 and pending_qb_woa.woa_packed and ("woa" in self._asym_packed_keys)),
                     -1,
                     self.policy.vec_unpack_views3,
                 )
-                extra_raw = (*pending_qb_woa.woa_vals_bufs, *pending_qb_woa.woa_sc_bufs)
+                if not woa_waited:
+                    extra_raw = (*pending_qb_woa.woa_vals_bufs, *pending_qb_woa.woa_sc_bufs)
             return PendingDS41WobGather(
                 layer_index=layer_index,
                 wob_vals_bufs=(),
@@ -5909,6 +5964,7 @@ class DS41AttentionWeightGatherer:
                 pack_bufs=pack_bufs,
                 extra_raw_bufs=extra_raw,
                 static_wob=static_wob,
+                woa_waited=woa_waited,
             )
         # Allocate contiguous unpacked outputs BEFORE the handoff event in _launch_group
         # so Inductor orders aux writes strictly after any prior flat-pool reuse.
@@ -6011,7 +6067,13 @@ class DS41AttentionWeightGatherer:
         pending: PendingDS41WobGather,
         dependencies: list[torch.Tensor],
     ) -> list[torch.Tensor]:
-        """Join Window 2 (``wo_b`` + async unpack) on ``main`` strictly before ``p_mlp_b`` launches."""
+        """Join Window 2 (``wo_b`` + async unpack) on ``main`` strictly before ``p_mlp_b`` launches.
+
+        Terminal for deferred-unpack handles (``deferred_unpack_args is not None``): because
+        ``PendingDS41WobGather`` is frozen, callers that subsequently pass the handle to
+        :meth:`finish_wo`, :meth:`finish_wo_b_only`, or :meth:`finish_wo_only` must invoke
+        ``pending = start_wo_b_unpack(pending, deps)`` first or call ``finish_*`` directly.
+        """
         if pending.static_wob is not None and not pending.woa_buffers:
             return []
         if getattr(pending, "deferred_unpack_args", None) is not None:
@@ -6085,26 +6147,29 @@ class DS41AttentionWeightGatherer:
                 (pending_wob.woa_packed and ("woa_w2_all_sc" in self._asym_packed_keys))
                 or (self.woa_w2_groups == 0 and pending_qb_woa.woa_packed and ("woa" in self._asym_packed_keys))
             )
-            _copy_unpack_wo_a(
-                pending_qb_woa.woa_vals_bufs,
-                pending_qb_woa.woa_sc_bufs,
-                pending_wob.woa_vals_bufs,
-                pending_wob.woa_sc_bufs,
+            _weight_dma_unpack_wo_a(
+                list(pending_qb_woa.woa_vals_bufs),
+                list(pending_qb_woa.woa_sc_bufs),
+                list(pending_wob.woa_vals_bufs),
+                list(pending_wob.woa_sc_bufs),
                 woa_vals_out,
                 woa_sc_out,
-                world=g.world,
-                o_groups=g.o_groups,
-                local_groups=g.local_groups,
-                w1_groups=self.woa_w1_groups,
-                w2_groups=self.woa_w2_groups,
-                o_lora_rank=g.o_lora_rank,
-                group_width=g.group_width,
-                wo_a_m_tiles=g.wo_a_m_tiles,
-                wo_a_k_tiles=g.wo_a_k_tiles,
-                w1_packed=pending_qb_woa.woa_packed,
-                w2_packed=pending_wob.woa_packed,
-                asym_last_rank=woa_asym,
-                vec_unpack_views3=self.policy.vec_unpack_views3,
+                g.world,
+                g.o_groups,
+                g.local_groups,
+                self.woa_w1_groups,
+                self.woa_w2_groups,
+                g.o_lora_rank,
+                g.group_width,
+                g.wo_a_m_tiles,
+                g.wo_a_k_tiles,
+                pending_qb_woa.woa_packed,
+                pending_wob.woa_packed,
+                0,
+                -1,
+                woa_asym,
+                -1,
+                self.policy.vec_unpack_views3,
             )
             wo_a = MXFP8Rows(
                 values=woa_vals_out.permute(1, 2, 0),
@@ -6211,6 +6276,7 @@ class _BoundLayerWeightGather(DS41AttentionWeightGatherer):
         out_cur_qb: tuple[torch.Tensor, torch.Tensor] | None = None,
         out_cur_woa: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
+        self.policy = gatherer.policy
         self.world = gatherer.world
         self.device = gatherer.device
         self.geom = gatherer.geom

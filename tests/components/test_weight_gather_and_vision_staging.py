@@ -34,9 +34,14 @@ from hyperflare_recipes.components.delivered_fp8_projection import (
     DeliveredFP8Projection,
     _readiness_max_intervals,
 )
+from hyperflare_recipes.components.collectives import StreamEventSlot
 from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.weight_gather import (
+    BOUND_CUR_LAYER,
+    BOUND_NEXT_LAYER,
     DS41AttentionWeightGatherer,
+    PendingDS41AllGather,
+    PendingDS41QbWoaGather,
     PendingDS41WoaGather,
     PendingDS41WobGather,
     WeightGatherCapabilities,
@@ -46,6 +51,9 @@ from hyperflare_recipes.components.weight_gather import (
     _resolve_runtime_capabilities,
     _run_on_aux_scratch_views_dma_only,
     _weight_dma_unpack_wob_views_on_aux,
+    reconstruct_ds41_attention_asymmetric_packed,
+    reconstruct_ds41_attention_from_rank_shards,
+    reconstruct_ds41_attention_scratch_views,
 )
 from ignition.preparation.scratch import ScratchArena
 
@@ -416,12 +424,591 @@ def test_deferred_wob_unpack_state_machine_and_fail_closed(monkeypatch):
 def test_vec_unpack_views3_is_per_op_not_process_global():
     assert not hasattr(weight_gather, "_VEC_UNPACK_VIEWS3")
     assert not hasattr(weight_gather, "vec_unpack_views3_enabled")
+    assert not hasattr(weight_gather, "_exec_gather_with_compact")
 
     dummy_gather = SimpleNamespace(runtime=None, plan=None)
     op_vec = _WeightGatherOp(dummy_gather, (4, 4), (12, 4), vec_unpack_views3=True)
-    op_narrow = _WeightGatherOp(dummy_gather, (4, 4), (12, 4), vec_unpack_views3=False)
+    op_narrow = _WeightGatherOp(
+        dummy_gather, (4, 4), (12, 4), vec_unpack_views3=False, hiprio_compact=True
+    )
     assert op_vec.vec_unpack_views3 is True
     assert op_narrow.vec_unpack_views3 is False
+    assert not hasattr(op_vec, "compact_buf")
+    assert op_vec._compact_in_ev is None
+    assert op_vec._compact_done_ev is None
+    assert isinstance(op_narrow._compact_in_ev, StreamEventSlot)
+    assert isinstance(op_narrow._compact_done_ev, StreamEventSlot)
+
+
+def _make_synthetic_ds41_shards(
+    *,
+    world: int = 3,
+    num_heads: int = 5,
+    head_dim: int = 128,
+    q_lora_rank: int = 128,
+    o_groups: int = 5,
+    o_lora_rank: int = 128,
+    hidden_size: int = 256,
+    device: torch.device | str = "cpu",
+    seed: int = 17,
+):
+    """Build synthetic rank-sharded DS41 attention MXFP8 weights and their unsharded ground truth."""
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.gemm.wo_projection import WOProjectionMXFP8Weights
+    from b12x.quantization.mxfp8 import MXFP8Rows
+
+    dev = torch.device(device)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    config_text = {
+        "num_attention_heads": num_heads,
+        "head_dim": head_dim,
+        "q_lora_rank": q_lora_rank,
+        "o_groups": o_groups,
+        "o_lora_rank": o_lora_rank,
+        "hidden_size": hidden_size,
+    }
+    full_q_rows = num_heads * head_dim
+    group_width = full_q_rows // o_groups
+    full_o_cols = o_groups * o_lora_rank
+    full_q_m_tiles = full_q_rows // 128
+    q_k_tiles = q_lora_rank // 128
+    wo_a_m_tiles = o_lora_rank // 128
+    wo_a_k_tiles = group_width // 128
+    wo_b_m_tiles = hidden_size // 128
+    full_wo_b_k_tiles = full_o_cols // 128
+
+    local_q_m_tiles = (full_q_m_tiles + world - 1) // world
+    local_q_rows = local_q_m_tiles * 128
+    local_groups = (o_groups + world - 1) // world
+    local_o_cols = local_groups * o_lora_rank
+    local_wo_b_k_tiles = local_o_cols // 128
+
+    def _rand_u8(shape):
+        return torch.randint(1, 250, shape, dtype=torch.uint8, generator=gen).to(dev)
+
+    ref_qb_vals = _rand_u8((full_q_rows, q_lora_rank))
+    ref_qb_sc = _rand_u8((1, full_q_m_tiles, q_k_tiles, 32, 4, 4))
+    ref_woa_vals = _rand_u8((o_groups, o_lora_rank, group_width))
+    ref_woa_sc = _rand_u8((o_groups, wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
+    ref_wob_vals = _rand_u8((hidden_size, full_o_cols))
+    ref_wob_sc = _rand_u8((1, wo_b_m_tiles, full_wo_b_k_tiles, 32, 4, 4))
+
+    shards: list[dict[str, object]] = []
+    for r in range(world):
+        # Poison unused tail padding on the last rank so any padding leakage fails assertions.
+        qb_v = torch.full(
+            (local_q_rows, q_lora_rank), 0xCC, dtype=torch.uint8, device=dev
+        )
+        r0 = r * local_q_rows
+        r1 = min(r0 + local_q_rows, full_q_rows)
+        if r1 > r0:
+            qb_v[: r1 - r0].copy_(ref_qb_vals[r0:r1])
+
+        qb_s = torch.full(
+            (1, local_q_m_tiles, q_k_tiles, 32, 4, 4),
+            0xCD,
+            dtype=torch.uint8,
+            device=dev,
+        )
+        t0 = r * local_q_m_tiles
+        t1 = min(t0 + local_q_m_tiles, full_q_m_tiles)
+        if t1 > t0:
+            qb_s[0, : t1 - t0].copy_(ref_qb_sc[0, t0:t1])
+
+        woa_v = torch.full(
+            (local_groups, o_lora_rank, group_width),
+            0xCE,
+            dtype=torch.uint8,
+            device=dev,
+        )
+        woa_s = torch.full(
+            (local_groups, wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4),
+            0xCF,
+            dtype=torch.uint8,
+            device=dev,
+        )
+        g0 = r * local_groups
+        g1 = min(g0 + local_groups, o_groups)
+        if g1 > g0:
+            woa_v[: g1 - g0].copy_(ref_woa_vals[g0:g1])
+            woa_s[: g1 - g0].copy_(ref_woa_sc[g0:g1])
+
+        wob_v = torch.full(
+            (hidden_size, local_o_cols), 0xD0, dtype=torch.uint8, device=dev
+        )
+        c0 = r * local_o_cols
+        c1 = min(c0 + local_o_cols, full_o_cols)
+        if c1 > c0:
+            wob_v[:, : c1 - c0].copy_(ref_wob_vals[:, c0:c1])
+
+        wob_s = torch.full(
+            (1, wo_b_m_tiles, local_wo_b_k_tiles, 32, 4, 4),
+            0xD1,
+            dtype=torch.uint8,
+            device=dev,
+        )
+        k0 = r * local_wo_b_k_tiles
+        k1 = min(k0 + local_wo_b_k_tiles, full_wo_b_k_tiles)
+        if k1 > k0:
+            wob_s[0, :, : k1 - k0].copy_(ref_wob_sc[0, :, k0:k1])
+
+        qb_w = MXFP8LinearWeight(
+            weight=MXFP8Rows(
+                values=qb_v.view(torch.float8_e4m3fn),
+                scale_rows=None,
+                scale_mma=qb_s.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0),
+            ),
+            in_features=q_lora_rank,
+            padded_in_features=q_lora_rank,
+            out_features=local_q_rows,
+        )
+        woa_vals_view = (
+            woa_v[0].view(torch.float8_e4m3fn)
+            if local_groups == 1
+            else woa_v.view(torch.float8_e4m3fn).permute(1, 2, 0)
+        )
+        wo_a = MXFP8Rows(
+            values=woa_vals_view,
+            scale_rows=None,
+            scale_mma=woa_s.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0),
+            values_tiled=None,
+        )
+        wo_b = MXFP8Rows(
+            values=wob_v.view(torch.float8_e4m3fn),
+            scale_rows=None,
+            scale_mma=wob_s.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0),
+            values_tiled=None,
+        )
+        shards.append(
+            {
+                "q_b": qb_w,
+                "output": WOProjectionMXFP8Weights(
+                    wo_a=wo_a,
+                    wo_b=wo_b,
+                    groups=local_groups,
+                    group_width=group_width,
+                    rank=o_lora_rank,
+                    hidden=hidden_size,
+                    sfb_k_replicated=False,
+                ),
+            }
+        )
+
+    ref = {
+        "qb_vals": ref_qb_vals,
+        "qb_sc": ref_qb_sc.permute(3, 4, 1, 5, 2, 0),
+        "woa_vals": ref_woa_vals.permute(1, 2, 0),
+        "woa_sc": ref_woa_sc.permute(3, 4, 1, 5, 2, 0),
+        "wob_vals": ref_wob_vals,
+        "wob_sc": ref_wob_sc.permute(3, 4, 1, 5, 2, 0),
+    }
+    return shards, config_text, ref
+
+
+def _assert_gathered_matches_ref(gathered, ref):
+    assert torch.equal(gathered.q_b.weight.values.view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(gathered.q_b.weight.scale_mma.view(torch.uint8), ref["qb_sc"])
+    assert torch.equal(gathered.output.wo_a.values.view(torch.uint8), ref["woa_vals"])
+    assert torch.equal(gathered.output.wo_a.scale_mma.view(torch.uint8), ref["woa_sc"])
+    assert torch.equal(gathered.output.wo_b.values.view(torch.uint8), ref["wob_vals"])
+    assert torch.equal(gathered.output.wo_b.scale_mma.view(torch.uint8), ref["wob_sc"])
+
+
+def test_reconstruct_ds41_attention_helpers_cpu_parity():
+    shards, cfg, ref = _make_synthetic_ds41_shards(world=3)
+
+    # 1. Pure shard gather reconstruction (single-chunk and forced multi-chunk).
+    w_single, counts_single = reconstruct_ds41_attention_from_rank_shards(shards, cfg)
+    _assert_gathered_matches_ref(w_single, ref)
+    assert all(c == 1 for c in counts_single.values())
+
+    w_chunked, counts_chunked = reconstruct_ds41_attention_from_rank_shards(
+        shards, cfg, max_shard_bytes=16384
+    )
+    _assert_gathered_matches_ref(w_chunked, ref)
+    assert any(c > 1 for c in counts_chunked.values())
+
+    # 2. Asymmetric packed reconstruction (both split_woa=True and split_woa=False).
+    for split_woa in (True, False):
+        w_asym, sb_map = reconstruct_ds41_attention_asymmetric_packed(
+            shards, cfg, split_woa=split_woa, poison_byte=0xA5
+        )
+        _assert_gathered_matches_ref(w_asym, ref)
+        assert sb_map["qb"][-1] < sb_map["qb"][0]
+        assert sb_map["wob"][-1] < sb_map["wob"][0]
+
+    # 3. Scratch-views reconstruction (asym=True and asym=False).
+    for asym in (True, False):
+        w_views = reconstruct_ds41_attention_scratch_views(
+            shards, cfg, asym=asym, poison_byte=0x5A
+        )
+        _assert_gathered_matches_ref(w_views, ref)
+
+
+def _make_stub_dma_runtime(*, world: int = 3, rank: int = 2):
+    return SimpleNamespace(
+        world_size=world,
+        rank=rank,
+        pipe_bytes=16 << 20,
+        all_gather=lambda *a, **kw: None,
+        all_gather_to_dst=lambda *a, **kw: None,
+        all_gather_to_scratch=lambda *a, **kw: (),
+        release_all_gather_scratch=lambda *a, **kw: None,
+        supports_segmented_all_gather=lambda: True,
+        all_gather_segments_to_scratch=lambda *a, **kw: (),
+    )
+
+
+class _CpuStubGatherShards:
+    def __init__(self, source, output, *, runtime, coordinator, session, name):
+        del source, output, coordinator, session, name
+        self.runtime = runtime
+        self.single = False
+        self.pcie = True
+        self.dma = True
+        self.plan = SimpleNamespace(
+            memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0)
+        )
+
+    def functional(self, *, session):
+        del session
+        return self
+
+
+def test_bound_layer_weight_gather_copies_policy_and_runs_inherited_paths(monkeypatch):
+    monkeypatch.setattr(weight_gather, "PreparedGatherShards", _CpuStubGatherShards)
+    shards_l0, cfg, _ = _make_synthetic_ds41_shards(world=3, seed=11)
+    shards_l1, _, _ = _make_synthetic_ds41_shards(world=3, seed=22)
+    policy = WeightGatherPolicy(vec_unpack_views3=False)
+    gatherer = DS41AttentionWeightGatherer(
+        [shards_l0[2], shards_l1[2]],
+        cfg,
+        world_size=3,
+        runtime=_make_stub_dma_runtime(world=3, rank=2),
+        coordinator=None,
+        session=None,
+        name="bound_test",
+        device=torch.device("cpu"),
+        policy=policy,
+    )
+    bound = gatherer.bind_layer(0, 1)
+    assert bound.policy is gatherer.policy
+    assert bound.policy.vec_unpack_views3 is False
+
+    # Enable decoupled aux flags on the bound facade to reach the start_wo decouple_wob vec_unpack_views3 site.
+    bound.use_aux_stream = True
+    bound.stream_handle = 1234
+    bound._unpack_stream_handle = 2
+    bound._wob_double_buf_static = True
+
+    unpack_woa_calls: list[tuple] = []
+    unpack_qb_calls: list[tuple] = []
+    unpack_wob_calls: list[tuple] = []
+    monkeypatch.setattr(
+        weight_gather, "_weight_dma_gather_slice", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        weight_gather, "_weight_dma_gather_unpack_wob_views", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        weight_gather, "_weight_dma_unpack_wo_a", lambda *a: unpack_woa_calls.append(a)
+    )
+    monkeypatch.setattr(
+        weight_gather, "_weight_dma_unpack_qb", lambda *a: unpack_qb_calls.append(a)
+    )
+    monkeypatch.setattr(
+        weight_gather, "_weight_dma_unpack_wob", lambda *a: unpack_wob_calls.append(a)
+    )
+    monkeypatch.setattr(weight_gather, "_weight_event_wait", lambda *a, **kw: None)
+
+    tok = torch.zeros((1,), dtype=torch.int32)
+    dep = torch.zeros((1,), dtype=torch.float32)
+
+    # 1. start_wo (decoupled wo_a path on bound facade)
+    pending_wo = bound.start_wo(BOUND_CUR_LAYER, [dep], channel_token=tok)
+    assert len(unpack_woa_calls) == 1
+    assert unpack_woa_calls[-1][-1] is False
+    assert pending_wo.layer_index == BOUND_CUR_LAYER
+
+    # 2. unpack_waited_wo_a
+    raw_woa = torch.zeros((3, 16), dtype=torch.bfloat16)
+    p_woa = PendingDS41WoaGather(
+        layer_index=BOUND_CUR_LAYER,
+        woa_vals_bufs=(raw_woa,),
+        woa_sc_bufs=(),
+        done_ev=bound._cur.ev_woa_done,
+        woa_packed=True,
+    )
+    bound.unpack_waited_wo_a(p_woa)
+    assert len(unpack_woa_calls) == 2
+    assert unpack_woa_calls[-1][-1] is False
+
+    # 3. finish_wo (packed raw wo_a -> routes through _weight_dma_unpack_wo_a with stream=0, done=-1)
+    p_wob_done = PendingDS41WobGather(
+        layer_index=BOUND_CUR_LAYER,
+        wob_vals_bufs=(),
+        wob_sc_bufs=(),
+        done_ev=bound._cur.ev_wob_done,
+        wob_vals_out=torch.zeros(
+            (bound.geom.hidden_size, bound.geom.full_o_cols), dtype=torch.float8_e4m3fn
+        ),
+        wob_sc_out=torch.zeros(
+            (1, bound.geom.wo_b_m_tiles, bound.geom.full_wo_b_k_tiles, 32, 4, 4),
+            dtype=torch.uint8,
+        ),
+    )
+    bound.finish_wo(p_woa, p_wob_done, [dep])
+    assert len(unpack_woa_calls) == 3
+    assert unpack_woa_calls[-1][17] == 0
+    assert unpack_woa_calls[-1][18] == -1
+    assert unpack_woa_calls[-1][-1] is False
+
+    # 4. assemble_wo_a_from_pending
+    bound.assemble_wo_a_from_pending(p_woa)
+    assert len(unpack_woa_calls) == 4
+    assert unpack_woa_calls[-1][17] == 0
+    assert unpack_woa_calls[-1][-1] is False
+
+    # 5. finish_all (packed qb/wo_a/wo_b all route through _weight_dma_unpack_* with stream=0, done=-1)
+    p_all = PendingDS41AllGather(
+        layer_index=BOUND_CUR_LAYER,
+        qb_vals_bufs=(raw_woa,),
+        qb_sc_bufs=(),
+        woa_vals_bufs=(raw_woa,),
+        woa_sc_bufs=(),
+        wob_vals_bufs=(raw_woa,),
+        wob_sc_bufs=(),
+        done_ev=bound._cur.ev_all_done,
+        qb_packed=True,
+        woa_packed=True,
+        wob_packed=True,
+    )
+    bound.finish_all(p_all, [dep])
+    assert len(unpack_qb_calls) == 1
+    assert unpack_qb_calls[-1][10] == 0
+    assert unpack_qb_calls[-1][11] == -1
+    assert len(unpack_woa_calls) == 5
+    assert unpack_woa_calls[-1][17] == 0
+    assert unpack_woa_calls[-1][-1] is False
+    assert len(unpack_wob_calls) == 1
+    assert unpack_wob_calls[-1][12] == 0
+    assert unpack_wob_calls[-1][13] == -1
+
+    # 6. start_wob + unpack_layer on BOUND_NEXT_LAYER
+    p_qb_woa = PendingDS41QbWoaGather(
+        layer_index=BOUND_NEXT_LAYER,
+        qb_vals_bufs=(),
+        qb_sc_bufs=(),
+        woa_vals_bufs=(raw_woa,),
+        woa_sc_bufs=(),
+        done_ev=bound._nxt.ev_qb_woa_done,
+        qb_packed=True,
+        woa_packed=True,
+        qb_vals_out=torch.zeros(
+            (bound.geom.full_q_rows, bound.geom.q_lora_rank), dtype=torch.float8_e4m3fn
+        ),
+        qb_sc_out=torch.zeros(
+            (1, bound.geom.full_q_m_tiles, bound.geom.q_k_tiles, 32, 4, 4),
+            dtype=torch.uint8,
+        ),
+    )
+    bound.start_wob(BOUND_NEXT_LAYER, [dep], channel_token=tok, pending_qb_woa=p_qb_woa)
+    assert len(unpack_woa_calls) == 6
+    assert unpack_woa_calls[-1][-1] is False
+
+    p_wob_no_out = PendingDS41WobGather(
+        layer_index=BOUND_NEXT_LAYER,
+        wob_vals_bufs=(),
+        wob_sc_bufs=(),
+        done_ev=bound._nxt.ev_wob_done,
+        woa_vals_bufs=(raw_woa,),
+        woa_sc_bufs=(),
+        wob_vals_out=p_wob_done.wob_vals_out,
+        wob_sc_out=p_wob_done.wob_sc_out,
+        woa_packed=True,
+    )
+    bound.unpack_layer(p_qb_woa, p_wob_no_out)
+    assert len(unpack_woa_calls) == 7
+    assert unpack_woa_calls[-1][17] == 0
+    assert unpack_woa_calls[-1][-1] is False
+
+
+def test_start_wob_static_wob_woa_w2_zero_orders_and_unpacks_on_main(monkeypatch):
+    monkeypatch.setattr(weight_gather, "PreparedGatherShards", _CpuStubGatherShards)
+    # o_groups=2 at world=2 => local_groups=1 => woa_w2_groups == 0.
+    shards, cfg, _ = _make_synthetic_ds41_shards(
+        world=2, num_heads=2, o_groups=2, seed=31
+    )
+    static_wob = shards[0]["output"].wo_b
+    gatherer = DS41AttentionWeightGatherer(
+        [shards[0]],
+        cfg,
+        world_size=2,
+        runtime=_make_stub_dma_runtime(world=2, rank=0),
+        coordinator=None,
+        session=None,
+        name="static_wob_w2_zero",
+        device=torch.device("cpu"),
+        replicated_wob={0: static_wob},
+    )
+    assert gatherer.woa_w2_groups == 0
+    gatherer.use_aux_stream = True
+    gatherer.stream_handle = 4321
+
+    events: list[tuple] = []
+    monkeypatch.setattr(
+        weight_gather,
+        "_weight_order_after",
+        lambda targets, deps: events.append(("order_after", len(targets), list(deps))),
+    )
+    monkeypatch.setattr(
+        weight_gather,
+        "_weight_dma_unpack_wo_a",
+        lambda *a: events.append(("unpack_wo_a", a[17], a[18], a[20])),
+    )
+    monkeypatch.setattr(
+        weight_gather,
+        "_weight_event_wait",
+        lambda *a, **kw: events.append(("event_wait", a)),
+    )
+
+    tok = torch.zeros((1,), dtype=torch.int32)
+    dep = torch.zeros((1,), dtype=torch.float32)
+    raw_woa = torch.zeros((2, 16), dtype=torch.bfloat16)
+    p_qb_woa = PendingDS41QbWoaGather(
+        layer_index=0,
+        qb_vals_bufs=(),
+        qb_sc_bufs=(),
+        woa_vals_bufs=(raw_woa,),
+        woa_sc_bufs=(),
+        done_ev=gatherer._ev_qb_woa_done[0],
+        woa_packed=True,
+    )
+    pending = gatherer.start_wob(0, [dep], channel_token=tok, pending_qb_woa=p_qb_woa)
+    assert pending.woa_waited is True
+    assert pending.extra_raw_bufs == ()
+    assert events == [
+        ("order_after", 2, [dep]),
+        ("unpack_wo_a", 0, -1, -1),
+    ]
+
+    # wait_wob must not issue _weight_event_wait on an unrecorded done_ev; it only orders after deps.
+    events.clear()
+    dep2 = torch.ones((1,), dtype=torch.float32)
+    bufs = gatherer.wait_wob(pending, [dep2])
+    assert len(bufs) == 2
+    assert events == [("order_after", 2, [dep2])]
+
+
+@pytest.mark.parametrize(
+    ("scratch_views", "decouple_wob", "woa_views3"),
+    [
+        (True, True, False),
+        (True, False, True),
+        (True, False, False),
+        (False, True, False),
+    ],
+)
+def test_start_wo_allocates_wob_buffers_before_step1_handoff(
+    monkeypatch, scratch_views: bool, decouple_wob: bool, woa_views3: bool
+):
+    monkeypatch.setattr(weight_gather, "PreparedGatherShards", _CpuStubGatherShards)
+    shards, cfg, _ = _make_synthetic_ds41_shards(world=3, seed=41)
+    policy = WeightGatherPolicy(
+        weight_prepack=scratch_views,
+        wg_scratch_views=scratch_views,
+        wg_decouple_wob=decouple_wob,
+        wg_woa_views3=woa_views3,
+        precompact_wob_mode="off",
+    )
+    gatherer = DS41AttentionWeightGatherer(
+        [shards[2]],
+        cfg,
+        world_size=3,
+        runtime=_make_stub_dma_runtime(world=3, rank=2),
+        coordinator=None,
+        session=None,
+        name="start_wo_order",
+        device=torch.device("cpu"),
+        policy=policy,
+    )
+    gatherer.use_aux_stream = True
+    gatherer.stream_handle = 5555
+    gatherer._unpack_stream_handle = 2
+    gatherer._wob_double_buf_static = bool(decouple_wob or woa_views3)
+    gatherer._woa_views3_static = bool(woa_views3 and not decouple_wob)
+    assert gatherer._wob_compact_bytes(0, gatherer._phased_wob_asym) > 0
+
+    log: list[tuple] = []
+    orig_empty = torch.empty
+
+    def _track_empty(*args, **kwargs):
+        t = orig_empty(*args, **kwargs)
+        log.append(("alloc", id(t), tuple(t.shape), t.dtype))
+        return t
+
+    monkeypatch.setattr(torch, "empty", _track_empty)
+    monkeypatch.setattr(
+        weight_gather,
+        "_weight_dma_gather_slice",
+        lambda src, cbuf, out, tok, deps, op_h, sh, h_ev, d_ev: log.append(
+            ("gather_slice", id(cbuf) if cbuf is not None else None, h_ev)
+        ),
+    )
+    monkeypatch.setattr(
+        weight_gather,
+        "_weight_dma_gather_packed",
+        lambda sv, ss, pbuf, cbuf, out, tok, deps, op_h, sh, h_ev, d_ev: log.append(
+            (
+                "gather_packed",
+                id(pbuf),
+                id(cbuf) if cbuf is not None else None,
+                h_ev,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        weight_gather,
+        "_weight_dma_gather_unpack_woa_views",
+        lambda src, cbuf, *rest: log.append(
+            ("gather_woa_views", id(cbuf) if cbuf is not None else None, rest[13])
+        ),
+    )
+    monkeypatch.setattr(
+        weight_gather,
+        "_weight_dma_gather_unpack_wob_views",
+        lambda src, cbuf, *rest: log.append(
+            ("gather_wob_views", id(cbuf) if cbuf is not None else None, rest[13])
+        ),
+    )
+    monkeypatch.setattr(weight_gather, "_weight_dma_unpack_wo_a", lambda *a: None)
+
+    tok = torch.zeros((1,), dtype=torch.int32)
+    dep = torch.zeros((1,), dtype=torch.float32)
+    pending = gatherer.start_wo(0, [dep], channel_token=tok)
+
+    handoff_h = gatherer._ev_handoff.handle
+    op_indices = [
+        i
+        for i, entry in enumerate(log)
+        if entry[0] != "alloc" and entry[-1] == handoff_h
+    ]
+    assert len(op_indices) == 1
+    first_handoff_idx = op_indices[0]
+    alloc_pos = {entry[1]: i for i, entry in enumerate(log) if entry[0] == "alloc"}
+
+    # Every buffer in pending.pack_bufs (wob_compact_buf and wob_pack) must be allocated
+    # strictly before Step 1's main->aux handoff event.
+    assert len(pending.pack_bufs) >= (1 if scratch_views else 2)
+    for buf in pending.pack_bufs:
+        assert id(buf) in alloc_pos
+        assert alloc_pos[id(buf)] < first_handoff_idx
+
+    # Step 2/3 op must follow Step 1 with handoff_ev == -1.
+    step3_ops = [entry for entry in log if entry[0] != "alloc"]
+    assert len(step3_ops) == 2
+    assert step3_ops[0][-1] == handoff_h
+    assert step3_ops[1][-1] == -1
 
 
 @pytest.mark.parametrize("kernel_copy", [False, True])
@@ -585,14 +1172,14 @@ def test_vision_inputs_and_state_persistence_and_inject_validation(monkeypatch):
     orig_pzeros = deepseek_vision.persistent_zeros
 
     def _track_pzeros(shape, dtype, device):
-        calls.append(
-            (tuple(shape) if isinstance(shape, (tuple, list)) else (shape,), dtype)
-        )
+        assert isinstance(shape, tuple), f"expected tuple shape, got {shape!r}"
+        calls.append((shape, dtype))
         return orig_pzeros(shape, dtype, device)
 
     monkeypatch.setattr(deepseek_vision, "persistent_zeros", _track_pzeros)
     vi = VisionInputs.allocate(torch.device("cpu"), patches=9)
     assert ((9, 588), torch.float32) in calls
+    assert ((2,), torch.int32) in calls
     assert vi.vision_pixel_values.shape == (9, 588)
 
     calls.clear()
@@ -602,8 +1189,8 @@ def test_vision_inputs_and_state_persistence_and_inject_validation(monkeypatch):
         row_generations=torch.tensor([12]),
     )
     weights = {
-        name: torch.full((4,), 1, dtype=torch.bfloat16)
-        for name in ("image_start", "image_newline", "image_end")
+        name: torch.full((4,), val, dtype=torch.bfloat16)
+        for name, val in (("image_start", 11), ("image_newline", 13), ("image_end", 17))
     }
     state = VisionState(
         weights,
@@ -617,6 +1204,34 @@ def test_vision_inputs_and_state_persistence_and_inject_validation(monkeypatch):
         sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
     )
     assert (tuple(state.arena.shape), torch.bfloat16) in calls
+    state.feature_slot.fill_(0)
+    state.prefill.vision_token_indices.copy_(
+        torch.tensor([-1, 0, -1], dtype=torch.int32)
+    )
+    state.arena[0, 0].fill_(3)
+
+    # Fallback must handle 2D [N, H], 3D [N, 1, H] (N > 1), and 3D [N, S, H] cleanly.
+    expected_2d = torch.tensor([[1] * 4, [3] * 4, [11] * 4], dtype=torch.bfloat16)
+    emb_2d = torch.ones((3, 4), dtype=torch.bfloat16)
+    state.inject(req_inputs, emb_2d)
+    assert torch.equal(emb_2d, expected_2d)
+
+    emb_3d_s1 = torch.ones((3, 1, 4), dtype=torch.bfloat16)
+    state.inject(req_inputs, emb_3d_s1)
+    assert torch.equal(emb_3d_s1, expected_2d[:, None, :])
+
+    emb_3d_s2 = torch.ones((3, 2, 4), dtype=torch.bfloat16)
+    state.inject(req_inputs, emb_3d_s2)
+    assert torch.equal(emb_3d_s2, expected_2d[:, None, :].expand(-1, 2, -1))
+
+    emb_rows_3d_s1 = torch.ones((2, 1, 4), dtype=torch.bfloat16)
+    state.inject_rows(
+        req_inputs, emb_rows_3d_s1, torch.tensor([2, 1], dtype=torch.int64)
+    )
+    assert torch.equal(
+        emb_rows_3d_s1,
+        torch.tensor([[[11] * 4], [[3] * 4]], dtype=torch.bfloat16),
+    )
 
     # _inject_impl validates row_indices and embedding row counts.
     with pytest.raises(ValueError, match="do not match token_ids count"):
@@ -661,19 +1276,29 @@ def test_readiness_timings_disabled_compat_cpu(monkeypatch):
     disabled_empty = SimpleNamespace(
         intervals=4, timestamps=torch.empty((0, 0), dtype=torch.int64)
     )
-    disabled_none = SimpleNamespace(intervals=4, timestamps=None)
+    enabled_exact = SimpleNamespace(
+        intervals=4, timestamps=torch.zeros((2, 12), dtype=torch.int64)
+    )
     legacy = SimpleNamespace(timestamps=torch.zeros((2, 12), dtype=torch.int64))
+    disabled_none = SimpleNamespace(intervals=4, timestamps=None)
+    undersized = SimpleNamespace(
+        intervals=4, timestamps=torch.zeros((2, 9), dtype=torch.int64)
+    )
 
     assert _readiness_max_intervals(disabled_empty) == 4
-    assert _readiness_max_intervals(disabled_none) == 4
+    assert _readiness_max_intervals(enabled_exact) == 4
     assert _readiness_max_intervals(legacy) == 4
+    with pytest.raises(ValueError, match="tensor timestamps buffer"):
+        _readiness_max_intervals(disabled_none)
+    with pytest.raises(ValueError, match="too small for the declared intervals"):
+        _readiness_max_intervals(undersized)
 
     with FakeTensorMode():
         weight = (
             torch.empty((16, 128), dtype=torch.float8_e4m3fn, device="cuda:0"),
             torch.empty((16, 1), dtype=torch.int32, device="cuda:0"),
         )
-        for timings in (disabled_empty, disabled_none, legacy):
+        for timings in (disabled_empty, enabled_exact, legacy):
             proj = DeliveredFP8Projection(
                 weight, ready=ready_a, timings=timings, interval=3
             )
@@ -684,10 +1309,19 @@ def test_readiness_timings_disabled_compat_cpu(monkeypatch):
                     weight, ready=ready_a, timings=timings, interval=4
                 )
 
+        with pytest.raises(ValueError, match="tensor timestamps buffer"):
+            DeliveredFP8Projection(
+                weight, ready=ready_a, timings=disabled_none, interval=0
+            )
+        with pytest.raises(ValueError, match="too small for the declared intervals"):
+            DeliveredFP8Projection(
+                weight, ready=ready_a, timings=undersized, interval=0
+            )
+
         split = DeliveredFP8Projection(
             weight,
             ready_parts=(ready_a, ready_b),
-            timings=disabled_none,
+            timings=disabled_empty,
             intervals=(0, 3),
         )
         assert split.intervals == (0, 3)
@@ -697,6 +1331,13 @@ def test_readiness_timings_disabled_compat_cpu(monkeypatch):
             DeliveredFP8Projection(
                 weight,
                 ready_parts=(ready_a, ready_b),
-                timings=disabled_none,
+                timings=disabled_empty,
                 intervals=(0, 4),
+            )
+        with pytest.raises(ValueError, match="tensor timestamps buffer"):
+            DeliveredFP8Projection(
+                weight,
+                ready_parts=(ready_a, ready_b),
+                timings=disabled_none,
+                intervals=(0, 1),
             )

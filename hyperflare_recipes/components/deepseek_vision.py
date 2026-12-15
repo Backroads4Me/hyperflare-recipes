@@ -202,12 +202,12 @@ class VisionInputs:
             pixel_values,
             pzeros((patches, 2), torch.int64),
             pzeros((patches // 9, 9)),
-            pzeros(2),
-            pzeros(1),
-            pzeros(1),
-            persistent_empty(1, torch.int32, device).fill_(-1),
-            pzeros(1, torch.int64),
-            pzeros(1),
+            pzeros((2,)),
+            pzeros((1,)),
+            pzeros((1,)),
+            persistent_empty((1,), torch.int32, device).fill_(-1),
+            pzeros((1,), torch.int64),
+            pzeros((1,)),
         )
 
     def buffers(self):
@@ -321,7 +321,7 @@ class PreparedVision:
         self.position_limit = self.capacity
         tokens, device = scratch.patches.shape[0], scratch.patches.device
         self.frequencies = persistent_copy(10000 ** (-torch.arange(0, 32, 2, dtype=torch.float32, device=device) / 32))
-        cu = persistent_zeros(2, torch.int32, device)
+        cu = torch.zeros((2,), dtype=torch.int32, device=device)
         self.staged, self.kernel_copy = bool(stage_weights), bool(kernel_copy)
         bound = weights
         if self.staged:
@@ -516,8 +516,8 @@ class PrefillVisionInputs:
     def allocate(cls, tokens, device):
         return cls(
             persistent_empty((tokens,), torch.int32, device).fill_(-1),
-            persistent_zeros(tokens, torch.int32, device),
-            persistent_zeros(tokens, torch.int32, device),
+            persistent_zeros((tokens,), torch.int32, device),
+            persistent_zeros((tokens,), torch.int32, device),
             persistent_empty((1,), torch.int32, device).fill_(-1),
         )
 
@@ -535,6 +535,7 @@ def _vision_inject_kernel(
     Arena,
     Sentinels,
     N_ROWS,
+    N_TOKENS,
     ARENA_SLOTS,
     ARENA_FEATURES,
     NUM_SENTINELS,
@@ -549,6 +550,10 @@ def _vision_inject_kernel(
     if row >= N_ROWS:
         return
     src_row = tl.load(RowIndices + row).to(tl.int64) if HAS_ROW_INDICES else row.to(tl.int64)
+    if src_row < 0:
+        return
+    if src_row >= N_TOKENS:
+        return
     tok = tl.load(Tokens + src_row).to(tl.int64)
     # Early-return on text tokens before touching host-mapped Arena over PCIe.
     if tok < TOKEN_BASE:
@@ -587,8 +592,8 @@ class VisionState:
               or not arena.is_contiguous()):
             raise ValueError("image feature arena must be contiguous BF16 storage with the prepared shape and device")
         self.arena = arena
-        self.generation = persistent_zeros(requests.capacity, torch.int64, device)
-        self.count = persistent_zeros(requests.capacity, torch.int32, device)
+        self.generation = persistent_zeros((requests.capacity,), torch.int64, device)
+        self.count = persistent_zeros((requests.capacity,), torch.int32, device)
         self.sentinels = persistent_copy(torch.stack([weights[name] for name in sentinel_names]))
 
     def visible(self, metadata):
@@ -655,6 +660,7 @@ class VisionState:
                 self.arena,
                 self.sentinels,
                 rows,
+                tokens_full.numel(),
                 self.arena.shape[0],
                 self.arena.shape[1],
                 self.sentinels.shape[0],
@@ -680,7 +686,7 @@ class VisionState:
             self.arena[slot, index],
             self.sentinels[(tokens - self.token_base).clamp(0, self.sentinels.shape[0] - 1)],
         )
-        if streams > 1:
+        if embedding.ndim == 3:
             value = value[:, None, :].expand(-1, streams, -1)
             mask = is_vision[:, None, None]
         else:
