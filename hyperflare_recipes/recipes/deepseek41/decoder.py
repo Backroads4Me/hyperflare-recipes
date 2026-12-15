@@ -3311,6 +3311,19 @@ class PreparedDecoder:
         self.staging_shape = None if self.window_commit is None else tuple(self.window_commit.staging.shape)
         if self.window_commit is not None:
             self.window_commit.functional()
+        table_layers = getattr(self.table_requests, "layer_ids", ())
+        self._first_engram_layer = table_layers[0] if table_layers else None
+        self.defer_l15_engram_publish = bool(
+            mode in ("decode", "verify")
+            and not self.encoder_only
+            and lookahead_inputs is None
+            and len(getattr(self.table_requests, "operations", ())) > 1
+            and self._first_engram_layer is not None
+            and 0 <= self._first_engram_layer < len(self.layers)
+            and all(layer_id > self._first_engram_layer for layer_id in table_layers[1:])
+            and not self.engram_overlaps
+            and not self.ffn_engram_overlaps
+        )
         register_finalizer(session, self.release_outputs)
 
     def _prepare_head(self, *, vocabulary_parallel, vocabulary_runtime, coordinator, session, name, workspace=None):
@@ -3398,11 +3411,17 @@ class PreparedDecoder:
         draft_ctx: torch.Tensor | None = None,
         draft_surv: torch.Tensor | None = None,
         skip_embed_prefetch: bool = False,
+        prepublished_raw_history: torch.Tensor | None = None,
     ):
         source_metadata = metadata
         if getattr(self.weights, "steering", None) is not None and getattr(metadata, "steering_scale", None) is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
-        raw_history = self.table_requests(metadata)
+        if prepublished_raw_history is not None:
+            raw_history = prepublished_raw_history
+        elif getattr(self, "defer_l15_engram_publish", False):
+            raw_history = self.table_requests.publish_first_layer(metadata)
+        else:
+            raw_history = self.table_requests(metadata)
         tokens = (metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
                   if self.vision is not None else metadata.token_ids)
         embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
@@ -3599,6 +3618,13 @@ class PreparedDecoder:
                 column = self.index_capture_layers.index(index)
                 auxiliary[:, column, :].copy_(selection[0])
             records.append(record)
+            if (
+                getattr(self, "defer_l15_engram_publish", False)
+                and index == getattr(self, "_first_engram_layer", None)
+            ):
+                self.table_requests.publish_remaining_layers(
+                    source_metadata, raw_history, dependencies=(incoming[0],),
+                )
         if self.encoder_only:
             self.encoder_boundary(incoming, pre_mix, metadata, indices)
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)

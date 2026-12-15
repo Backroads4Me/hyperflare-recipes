@@ -514,6 +514,23 @@ def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> i
     return min(max_drafts, packed_tokens - 1)
 
 
+@dataclass(frozen=True)
+class _DecodePolicy:
+    """Decode prologue fusion policy passed to SpeculativePreparation."""
+
+    fuse_decode_prologue: bool = True
+
+
+@dataclass(frozen=True)
+class _SpeculationPolicy:
+    """Speculation policy container read by parallel draft and packed speculation."""
+
+    decode: _DecodePolicy = _DecodePolicy()
+
+
+_SPECULATION_POLICY = _SpeculationPolicy()
+
+
 def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                                  forward_inputs, host_allocate, device):
     if speculation is None:
@@ -2012,7 +2029,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     None if config.is_dfly2 else PreparedMarkov,
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
-                logit_offset=1 if config.is_dfly2 else 0)
+                logit_offset=1 if config.is_dfly2 else 0,
+                logprob_single_exchange=True,
+                policy=_SPECULATION_POLICY)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
@@ -2095,6 +2114,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
                             input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
                             validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
+                            fuse_decode_prologue=(mode == "decode"),
                             )
                         ctx_factory = (
                             (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
