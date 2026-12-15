@@ -898,3 +898,77 @@ def test_cuda_lcm12_canonical_csf_resident_repack_bit_exact_tp3_and_tp4(tmp_path
         finally:
             tuning_graphs["w4a8_resident_repack"].graph.reset()
             packer.close()
+
+
+def test_deepseek_weight_loader_load_attention_output_forwards_kwargs(monkeypatch):
+    """DeepSeekWeightLoader.load_attention_output must forward **kwargs to BlockFP8WeightLoader."""
+    from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
+    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
+
+    captured: list[tuple[str, object, bool, dict[str, object]]] = []
+
+    def _fake_super_load(self, prefix, groups, *, pad=False, **kwargs):
+        captured.append((prefix, groups, pad, dict(kwargs)))
+        return ("sentinel", prefix, groups, pad, kwargs)
+
+    monkeypatch.setattr(BlockFP8WeightLoader, "load_attention_output", _fake_super_load)
+
+    loader = DeepSeekWeightLoader.__new__(DeepSeekWeightLoader)
+    loader.config = SimpleNamespace(is_exl3=False)
+    loader._sources = {}
+
+    result = loader.load_attention_output(
+        "model.layers.0.self_attn",
+        (0, 24),
+        pad=True,
+        temporary=True,
+        precompact_wob=True,
+    )
+    assert result[0] == "sentinel"
+    assert captured == [
+        (
+            "model.layers.0.self_attn",
+            (0, 24),
+            True,
+            {"temporary": True, "precompact_wob": True},
+        )
+    ]
+
+
+def test_canonical_resident_atoms_skip_non_primary_tuning_replicas(tmp_path):
+    """Only primary replica (tuning_replica is None or index == 0) packs canonical atoms."""
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap
+
+    params = DeepSeek41Parameters()
+    atom_dir = tmp_path / "lcm-atoms"
+
+    def _forbid_cap():
+        raise AssertionError("device_capability must not be queried on non-primary tuning replicas")
+
+    # Primary cases: tuning_replica=None and tuning_replica.index==0 enable canonical atoms.
+    for replica in (None, SimpleNamespace(index=0, count=4)):
+        resolved = bootstrap._resolve_resident_canonical_offload_params(
+            params.tiered_moe_offload,
+            lcm_shards=12,
+            lcm_atom_dir=atom_dir,
+            tmx_source=None,
+            device_capability=(12, 0),
+            tuning_replica=replica,
+        )
+        assert resolved.extents_dir == str(atom_dir / "canonical-mxfp4-extents")
+        assert resolved.auto_extents_dir is True
+        assert resolved.uses_shared_extents is True
+
+    # Non-primary tuning replicas (index > 0) skip canonical atom packing without touching CUDA.
+    for idx in (1, 2, 3):
+        skipped = bootstrap._resolve_resident_canonical_offload_params(
+            params.tiered_moe_offload,
+            lcm_shards=12,
+            lcm_atom_dir=atom_dir,
+            tmx_source=None,
+            device_capability=_forbid_cap,
+            tuning_replica=SimpleNamespace(index=idx, count=4),
+        )
+        assert skipped is params.tiered_moe_offload
+        assert skipped.extents_dir is None
+        assert skipped.uses_shared_extents is False

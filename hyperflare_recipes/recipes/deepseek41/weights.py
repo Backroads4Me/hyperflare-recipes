@@ -387,7 +387,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             prefix, rows=rows, columns=columns, pad=pad, temporary=temporary, k_alignment=k_alignment
         )
 
-    def load_attention_output(self, prefix, groups, *, pad=False):
+    def load_attention_output(self, prefix, groups, *, pad=False, **kwargs):
         if getattr(self.config, "is_exl3", False):
             names = self._manifest_names()
             has_sliced_wo_a = self._has_sliced_wo_a(prefix)
@@ -405,7 +405,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 from .exl3 import load_exl3_attention_output
 
                 return load_exl3_attention_output(self, prefix, groups, pad=pad)
-        return super().load_attention_output(prefix, groups, pad=pad)
+        return super().load_attention_output(prefix, groups, pad=pad, **kwargs)
 
     def load_tensor(self, name: str, *, dtype: torch.dtype | None = None, extent=None, temporary=False) -> torch.Tensor:
         if getattr(self.config, "is_exl3", False) and name.endswith(".weight"):

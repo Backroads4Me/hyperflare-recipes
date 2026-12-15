@@ -1469,6 +1469,7 @@ def _resolve_resident_canonical_offload_params(
     tmx_source: object | None,
     device_capability: tuple[int, int] | Callable[[], tuple[int, int]] | None,
     is_exl3: bool = False,
+    tuning_replica: object | None = None,
 ) -> TieredMoeOffloadParameters:
     """Enable canonical LCM MXFP4 atom sharing under ignition's ``lcm_atom_dir`` for pure-resident multi-TP exports.
 
@@ -1478,7 +1479,8 @@ def _resolve_resident_canonical_offload_params(
     SM120/SM121 without mutating ``config.parameters`` or leaking into ``reproduction_args()``.
     """
     if (
-        offload_params.enabled
+        (tuning_replica is not None and getattr(tuning_replica, "index", 0) > 0)
+        or offload_params.enabled
         or offload_params.extents_dir is not None
         or is_exl3
         or tmx_source is not None
@@ -1841,6 +1843,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         tmx_source=tmx_source,
         device_capability=lambda: torch.cuda.get_device_capability(device),
         is_exl3=is_exl3,
+        tuning_replica=config.tuning_replica,
     )
     tiered = TieredMoeAttachment.configure(
         offload_params,
