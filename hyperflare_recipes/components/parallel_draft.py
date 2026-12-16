@@ -612,7 +612,7 @@ class PreparedParallelDraftRound:
         self.full_proposal = None
 
     def _is_private_round(self) -> bool:
-        return getattr(self.owner, "study_width", None) is not None or self.owner.completion is None
+        return getattr(self.owner, "study_width", None) is not None or getattr(self.owner, "completion", None) is None
 
     def prepare(self):
         if self.operations is not None:

@@ -6716,6 +6716,13 @@ class PreparedLayer:
         pre_mix_a, pre_mix_b = pre_mix
         if self.has_image_mask:
             if isinstance(image_mask, tuple):
+                if len(image_mask) != 2 or any(
+                    half_mask is not None and (half_mask.ndim != 1 or half_mask.shape[0] != s_tok)
+                    for half_mask in image_mask
+                ):
+                    raise ValueError(
+                        f"pre-sharded row_shard_dma image_mask must be a 2-tuple of 1D length-{s_tok} tensors or None"
+                    )
                 mask_a, mask_b = image_mask
             else:
                 if image_mask is None:
@@ -10532,6 +10539,7 @@ def configure_engram_side(
 
 class PreparedDecoder:
     host_rows = None
+    packing = None
     glue_pass2 = concatenated_feedback = False
     mma_pad_layouts = ()
     _mma_pads = None
@@ -12209,7 +12217,12 @@ class PreparedDecoder:
                     torch.index_select(metadata.requests, 0, ra).to(torch.int32).contiguous(),
                     torch.index_select(metadata.requests, 0, rb).to(torch.int32).contiguous(),
                 )
-                if not _compressed_mla_supports_request_ids():
+                needs_req_pt = any(
+                    getattr(getattr(layer, "attention", None), "mla_uses_request_page_table", False)
+                    or getattr(getattr(layer, "attention", None), "use_request_page_table", False)
+                    for layer in self.layers[: self.weights.config.decoder_start]
+                )
+                if not _compressed_mla_supports_request_ids() or not needs_req_pt:
                     pt_a = _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, ra)
                     pt_b = (
                         pt_a
@@ -12544,7 +12557,9 @@ class PreparedDecoder:
                 hidden = hidden[samples]
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
         context_angles = (
-            indices.angles.get((False, 0)) if self.mode == "verify" and self.packing is None and indices.angles else None
+            indices.angles.get((False, 0))
+            if self.mode == "verify" and self.packing is None and indices is not None and indices.angles
+            else None
         )
         return hidden, logits, auxiliary, (staging, tuple(records), raw_history, context_angles)
 
@@ -12557,8 +12572,8 @@ class PreparedDecoder:
             (layer.attention.global_kv.compressor, record[1])
             for layer, record in zip(self.layers, layers, strict=True)
             if (
-                layer.attention.mode == "verify"
-                and layer.attention.global_kv is not None
+                getattr(layer.attention, "mode", None) == "verify"
+                and getattr(layer.attention, "global_kv", None) is not None
                 and layer.attention.global_kv.compressor.ratio == 2
             )
         ]

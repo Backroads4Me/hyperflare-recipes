@@ -288,6 +288,7 @@ def test_compressed_mla_attend_call_and_benchmark_enforce_split_swa_contract(mon
         lambda *args: attend_calls.append((args[-2], args[-1])),
     )
     monkeypatch.setattr(compressed_mla, "_attend_mxfp8", lambda *args: None)
+    monkeypatch.setattr(compressed_mla, "_attend_mxfp8_wo", lambda *args: None)
 
     def _make_stub_op(*, functional: bool, swa_history_present: bool | None = None, fused_mxfp8_wo: bool = False):
         op = object.__new__(compressed_mla.PreparedCompressedMLA)

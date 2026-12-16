@@ -2548,15 +2548,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         )
     base_offload_params = offload_params
     export_opts = core_snapshot._OPTIONS.get()
-    offload_params = _resolve_resident_canonical_offload_params(
-        offload_params,
-        lcm_shards=lcm_shards,
-        lcm_atom_dir=None if export_opts is None else getattr(export_opts, "lcm_atom_dir", None),
-        tmx_source=tmx_source,
-        device_capability=lambda: torch.cuda.get_device_capability(device),
-        is_exl3=is_exl3,
-        tuning_replica=config.tuning_replica,
-    )
+    if config.tuning_replica is None or config.tuning_replica.index == 0:
+        offload_params = _resolve_resident_canonical_offload_params(
+            offload_params,
+            lcm_shards=lcm_shards,
+            lcm_atom_dir=None if export_opts is None else getattr(export_opts, "lcm_atom_dir", None),
+            tmx_source=tmx_source,
+            device_capability=lambda: torch.cuda.get_device_capability(device),
+            is_exl3=is_exl3,
+            tuning_replica=config.tuning_replica,
+        )
     tiered = TieredMoeAttachment.configure(
         offload_params,
         model_tag=model_tag,

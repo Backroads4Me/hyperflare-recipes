@@ -65,11 +65,13 @@ def test_token_page_table_slicing_guards_both_strides_across_attention_and_decod
 
     def fake_attend(query, win_idx, win_len, *, indexed_indices, indexed_lengths, page_table, **kw):
         seen_pts.append(("mla", page_table))
-        return None, torch.zeros((st, 16), dtype=torch.bfloat16)
+        return torch.zeros((st, 16), dtype=torch.bfloat16)
 
-    attn._attend_and_project = fake_attend
+    attn._attend_and_project = lambda *a, **kw: (None, fake_attend(*a, **kw))
+    attn.attention = fake_attend
+    attn.output_projection = lambda attended, **_kw: attended
     attn.selectors = (
-        lambda iq, iw, page_table, length, active: (
+        lambda iq, iw, page_table, length, active, **_kw: (
             seen_pts.append(("idx", page_table)) or torch.zeros((st, 4), dtype=torch.int32)
         ),
     )

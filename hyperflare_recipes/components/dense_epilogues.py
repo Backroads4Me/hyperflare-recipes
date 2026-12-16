@@ -840,6 +840,7 @@ class PreparedFusedSwiGLUDown:
     """
 
     is_fused_swiglu_down = True
+    streamk_nbytes: int = 0
 
     def __init__(
         self,

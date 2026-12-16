@@ -939,19 +939,19 @@ class PreparedTableRequests:
         for operation, mailbox in self.lookahead_ops:
             operation.publish_lookahead(la_tokens, la_qsl, next_history, la_live_counts, la_live_rows, mailbox)
 
+    def _map_history(self, metadata, raw_history):
+        columns = torch.arange(3, device=metadata.starts.device)
+        raw = torch.where(columns >= 3 - metadata.starts[:, None].long(), raw_history, 2)
+        text = (raw >= 0) & (raw < self.token_map.numel())
+        return torch.where(text, self.token_map[raw.clamp(0, self.token_map.numel() - 1)], -1)
+
     def __call__(self, metadata):
         m = metadata
         raw_history = torch.empty((m.starts.numel(), 3), dtype=torch.int64, device=m.starts.device)
         gather_rows(self.pool.region("engram_history"), m.state_rows, raw_history)
         self._publish_lookahead(m, raw_history)
         if self.operations:
-            columns = torch.arange(3, device=m.starts.device)
-            history = torch.where(columns >= 3 - m.starts[:, None].long(), raw_history, 2)
-            history = torch.where(
-                (history >= 0) & (history < self.token_map.numel()),
-                self.token_map[history.clamp(0, self.token_map.numel() - 1)],
-                -1,
-            )
+            history = self._map_history(m, raw_history)
             for operation in self.operations:
                 operation(m.token_ids, m.query_start_loc, history, m.live_counts)
             return raw_history
@@ -979,13 +979,7 @@ class PreparedTableRequests:
         gather_rows(self.pool.region("engram_history"), m.state_rows, raw_history)
         self._publish_lookahead(m, raw_history)
         if self.operations:
-            columns = torch.arange(3, device=m.starts.device)
-            history = torch.where(columns >= 3 - m.starts[:, None].long(), raw_history, 2)
-            history = torch.where(
-                (history >= 0) & (history < self.token_map.numel()),
-                self.token_map[history.clamp(0, self.token_map.numel() - 1)],
-                -1,
-            )
+            history = self._map_history(m, raw_history)
             self.operations[0](m.token_ids, m.query_start_loc, history, m.live_counts)
             return raw_history
         if self.layer_specs:
@@ -1013,13 +1007,7 @@ class PreparedTableRequests:
         if self.operations:
             if len(self.operations) <= 1:
                 return
-            columns = torch.arange(3, device=m.starts.device)
-            history = torch.where(columns >= 3 - m.starts[:, None].long(), raw_history, 2)
-            history = torch.where(
-                (history >= 0) & (history < self.token_map.numel()),
-                self.token_map[history.clamp(0, self.token_map.numel() - 1)],
-                -1,
-            )
+            history = self._map_history(m, raw_history)
             if order_deps:
                 order_barrier(history, order_deps)
             for operation in self.operations[1:]:

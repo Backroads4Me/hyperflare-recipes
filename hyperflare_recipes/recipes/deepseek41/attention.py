@@ -4035,6 +4035,12 @@ class PreparedAttention:
             if shard_inputs is not None and shard_inputs.page_table is not None:
                 pt_sh = shard_inputs.page_table[half_idx]
                 req_sh = None
+            elif (
+                not getattr(self, "use_request_page_table", False)
+                and getattr(metadata, "token_page_table", None) is not None
+            ):
+                pt_sh = _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, shard_rows)
+                req_sh = None
             elif metadata.page_table.shape[0] == 1:
                 pt_sh = None
                 req_sh = None
