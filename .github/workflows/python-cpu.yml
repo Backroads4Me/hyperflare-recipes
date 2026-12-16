@@ -186,6 +186,7 @@ jobs:
             tests/components/test_deepseek_vision_state.py \
             tests/components/test_weight_gather_and_vision_staging.py \
             tests/components/test_sm120_pdl_fusion_wave.py \
+            tests/components/test_vram_diet_main_allocs.py \
             tests/components/test_sm120_shared_components_fixes.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
