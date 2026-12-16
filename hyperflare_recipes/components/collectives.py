@@ -225,6 +225,8 @@ def create_dma_all_reduce_runtime(
     hidden_size,
     ipc=None,
     element_bytes=2,
+    use_memop_sync: bool = False,
+    sym_ag_fast_mode: int | None = None,
 ):
     """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
     from b12x.comm.pcie import DmaAllReduce
@@ -233,12 +235,36 @@ def create_dma_all_reduce_runtime(
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
-    return DmaAllReduce(
+    if not isinstance(use_memop_sync, bool):
+        raise ValueError(f"use_memop_sync must be a bool, got {use_memop_sync!r}")
+    if sym_ag_fast_mode is not None and (type(sym_ag_fast_mode) is not int or sym_ag_fast_mode < 0):
+        raise ValueError(
+            f"sym_ag_fast_mode must be a non-negative integer or None, got {sym_ag_fast_mode!r}"
+        )
+    kwargs = dict(
         exchange_group=group,
         device=device,
         max_bytes=max_tokens * hidden_size * element_bytes,
         ipc=ipc,
     )
+    try:
+        params = inspect.signature(DmaAllReduce.__init__).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = False
+    if use_memop_sync:
+        if "use_memop_sync" not in params and not has_var_kw:
+            raise TypeError(
+                "use_memop_sync=True requires a b12x.comm.pcie.DmaAllReduce build "
+                "that accepts use_memop_sync"
+            )
+        kwargs["use_memop_sync"] = True
+    elif "use_memop_sync" in params or has_var_kw:
+        kwargs["use_memop_sync"] = False
+    if sym_ag_fast_mode is not None and ("sym_ag_fast_mode" in params or has_var_kw):
+        kwargs["sym_ag_fast_mode"] = sym_ag_fast_mode
+    return DmaAllReduce(**kwargs)
 
 
 def create_prefill_dma_all_reduce_runtime(
@@ -250,6 +276,8 @@ def create_prefill_dma_all_reduce_runtime(
     ipc=None,
     element_bytes=2,
     async_transfer_enabled: bool = False,
+    use_memop_sync: bool = False,
+    sym_ag_fast_mode: int | None = None,
 ):
     """Allocate a copy-engine prefill all-reduce runtime, or return None when AsyncTransfer is active.
 
@@ -266,6 +294,8 @@ def create_prefill_dma_all_reduce_runtime(
         hidden_size=hidden_size,
         ipc=ipc,
         element_bytes=element_bytes,
+        use_memop_sync=use_memop_sync,
+        sym_ag_fast_mode=sym_ag_fast_mode,
     )
 
 

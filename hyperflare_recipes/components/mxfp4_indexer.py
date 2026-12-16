@@ -4,6 +4,7 @@
 
 """Prepared MXFP4 sparse selection and hierarchical candidate sharing."""
 
+import dataclasses
 from functools import partial
 import inspect
 
@@ -37,6 +38,16 @@ def supports_wide_mxfp4_indexer() -> bool:
 def supports_mxfp4_request_ids() -> bool:
     """Return True when public ``b12x.attention.dsa_indexer.bind`` accepts ``request_ids``."""
     return _bind_accepts_request_ids(dsa.bind)
+
+
+def _dsa_caps_supports_max_kv_len() -> bool:
+    """Return True when public ``b12x.attention.dsa_indexer.Caps`` accepts ``max_kv_len``."""
+    if dataclasses.is_dataclass(dsa.Caps):
+        return any(field.name == "max_kv_len" for field in dataclasses.fields(dsa.Caps))
+    try:
+        return "max_kv_len" in inspect.signature(dsa.Caps).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _state_uses_multiquery(state) -> bool:
@@ -108,7 +119,9 @@ def _select_fake(query, scales, weights, cache, pages, lengths, active, output, 
 class PreparedMXFP4Indexer:
     def __init__(self, query, weights, cache, pages, lengths, active, output, *, page_size,
                  session, name, workspace, candidates=None, counts=None, candidates_out=None, counts_out=None,
-                 request_ids=None, token_pages=None, buffers=None, mode="decode"):
+                 request_ids=None, token_pages=None, buffers=None, mode="decode", max_kv_len: int = 0):
+        if isinstance(max_kv_len, bool) or not isinstance(max_kv_len, int) or max_kv_len < 0:
+            raise ValueError(f"max_kv_len must be a non-negative integer, got {max_kv_len!r}")
         self.has_request_ids = request_ids is not None
         self.uses_multiquery = False
         self._device = query.device
@@ -138,10 +151,14 @@ class PreparedMXFP4Indexer:
         else:
             self.packed = buffers.zeros(packed, torch.uint8)
             self.scales = buffers.full(scales, 127, torch.uint8)
+        caps_extra: dict[str, object] = {}
+        if max_kv_len > 0 and _dsa_caps_supports_max_kv_len():
+            caps_extra["max_kv_len"] = max_kv_len
         caps = dsa.Caps(device=query.device, num_q_heads=query.shape[1], max_q_rows=query.shape[0],
             max_page_table_width=pages.shape[1], topk=512, page_size=page_size, cache_format="mxfp4", mode=mode,
             max_candidates=0 if candidates is None else candidates.shape[1],
-            candidate_topk_blocks=0 if candidates_out is None else candidates_out.shape[1] // 8)
+            candidate_topk_blocks=0 if candidates_out is None else candidates_out.shape[1] // 8,
+            **caps_extra)
         self.arguments = dict(q_mxfp4=self.packed, q_scales=self.scales, query_weights=weights,
             index_k_cache=cache, page_table=pages, cache_lengths=lengths, active_width=active,
             output_indices=output, candidate_indices=candidates, candidate_lengths=counts,

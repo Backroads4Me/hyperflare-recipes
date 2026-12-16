@@ -106,9 +106,15 @@ class Inputs:
 
 def acquire_inputs(state, arguments, session):
     cap_bytes = resolve_benchmark_cache_bytes(session)
-    key = tuple((name, None if value is None else
-        (value.shape if name != "index_k_cache" else value.shape[1:], value.dtype, value.device))
-        for name, value in arguments.items())
+    caps = state.caps
+    key = (
+        caps.max_page_table_width,
+        caps.page_size,
+        int(getattr(caps, "max_kv_len", 0) or 0),
+        tuple((name, None if value is None else
+            (value.shape if name != "index_k_cache" else value.shape[1:], value.dtype, value.device))
+            for name, value in arguments.items()),
+    )
     return benchmark_resource(
         session,
         ("mxfp4_indexer", key, cap_bytes),
