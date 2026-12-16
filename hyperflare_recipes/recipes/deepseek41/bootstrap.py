@@ -56,13 +56,17 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 from ignition.preparation.compile_pool import worker_device_bytes_override
 try:
-    from ignition.preparation.examples import (
-        flush_declaration_pool,
-        retire_declaration_pools,
-        set_declaration_pool,
-    )
+    from ignition.preparation.examples import set_declaration_pool
 except ImportError:
-    flush_declaration_pool = retire_declaration_pools = set_declaration_pool = None
+    set_declaration_pool = None
+try:
+    from ignition.preparation.examples import flush_declaration_pool, retire_declaration_pools
+except ImportError:
+    flush_declaration_pool = retire_declaration_pools = None
+try:
+    from ignition.preparation.examples import declaration_summary
+except ImportError:
+    declaration_summary = None
 from ignition.preparation.execution import (
     GraphSignature,
     TunedBinding,
@@ -199,6 +203,28 @@ def _dma_all_reduce_capable_target():
     return None, None
 
 
+def _dma_runtime_kwargs(target, *, use_memop_sync: bool, sym_ag_fast_mode: int = 1) -> dict[str, object]:
+    """Return ``use_memop_sync`` / ``sym_ag_fast_mode`` kwargs accepted by ``target``."""
+    kwargs: dict[str, object] = {}
+    try:
+        callable_obj = target.__init__ if isinstance(target, type) else target
+        params = inspect.signature(callable_obj).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "use_memop_sync" in params or has_var_kw:
+            kwargs["use_memop_sync"] = bool(use_memop_sync)
+        if "sym_ag_fast_mode" in params or has_var_kw:
+            kwargs["sym_ag_fast_mode"] = int(sym_ag_fast_mode)
+    except (TypeError, ValueError):
+        pass
+    return kwargs
+
+
+def _dma_memop_sync_kwargs(target, use_memop_sync: bool) -> dict[str, bool]:
+    """Return ``{"use_memop_sync": bool}`` when accepted by ``target``."""
+    kw = _dma_runtime_kwargs(target, use_memop_sync=use_memop_sync)
+    return {"use_memop_sync": bool(kw["use_memop_sync"])} if "use_memop_sync" in kw else {}
+
+
 def prefill_collective_all_reduce_capable(config, *, dma_ar_mode=None) -> bool:
     """Return False when single-host PCIe allocates ``prefill_collective`` with ``all_reduce_capable=False``."""
     world = len(config.devices)
@@ -262,7 +288,10 @@ def vocabulary_channels(config, sample_rows):
     parallel = config.vocabulary_parallel_sampling
     rows = sample_rows
     if parallel and (policy is None or policy.memory.trim_vocab_gather):
-        if config.dspark and config.mtp_only and policy is not None and policy.memory.trim_vocab_gather:
+        if policy is not None and policy.memory.trim_vocab_gather:
+            # Under vocabulary-parallel sampling, decode/verify/prefill heads never gather logits
+            # (gather=False), and PreparedResume chunks its gather by runtime.max_batch_size,
+            # so a 1-row channel packs cleanly inside small_peer_slab (-16 MiB PeerStorage).
             rows = 1
         else:
             rows = min(sample_rows, max(1, *config.batch_capacities))
@@ -315,7 +344,39 @@ class _PushV2Inbox:
             pass
 
 
-def _allocate_push_v2_inbox(policy: DeepSeek41TP3Policy | None, *, group, coordinator, device, core_storage, world: int):
+def _push_v2_inbox_aligned_bytes(policy: DeepSeek41TP3Policy | None, world: int) -> int:
+    """Return 256-byte-aligned Push-v2 inbox byte size, or 0 when inactive/unsupported."""
+    if (
+        policy is None
+        or not policy.decode.use_cute_megakernel
+        or not policy.decode.cute_megakernel_full_layer
+        or world <= 1
+    ):
+        return 0
+    try:
+        from b12x.moe.persistent import PUSH_V2_SUPPORTED_WORLD_SIZES, persistent_layer_inbox_nbytes
+        from hyperflare_recipes.components.ds41_trellismx_megakernel import (
+            supported_trellismx_layer_world_sizes,
+        )
+    except ImportError:
+        return 0
+    supported_worlds = set(PUSH_V2_SUPPORTED_WORLD_SIZES) | set(supported_trellismx_layer_world_sizes())
+    if world not in supported_worlds:
+        return 0
+    max_rows = int(policy.decode.cute_megakernel_max_rows)
+    return ((int(persistent_layer_inbox_nbytes(max_rows, world, hidden=5120)) + 255) // 256) * 256
+
+
+def _allocate_push_v2_inbox(
+    policy: DeepSeek41TP3Policy | None,
+    *,
+    group,
+    coordinator,
+    device,
+    core_storage,
+    world: int,
+    small_ipc=None,
+):
     """Allocate per-rank IPC-exchanged Push-v2 inboxes when full-layer CuTe megakernel is active."""
     if (
         policy is None
@@ -343,7 +404,7 @@ def _allocate_push_v2_inbox(policy: DeepSeek41TP3Policy | None, *, group, coordi
         return None
     import torch.distributed as dist
 
-    ipc = core_storage.peer_storage
+    ipc = core_storage.peer_storage if small_ipc is None else small_ipc
     max_rows = int(policy.decode.cute_megakernel_max_rows)
     nbytes = ((int(persistent_layer_inbox_nbytes(max_rows, world, hidden=5120)) + 255) // 256) * 256
     local_ptr = int(ipc.cudaMalloc(nbytes))
@@ -1014,12 +1075,50 @@ def _prefill_dma_tokens(config) -> int:
 
 
 def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int:
-    """Estimate 2 MiB-aligned PeerSlab capacity packing small collectives + context_collective."""
+    """Compute exact 2 MiB-aligned PeerSlab capacity packing small collectives + Push-v2 inbox.
+
+    Uses ``b12x.comm.pcie.pcie_dcp_a2a._staging_layout`` (including WordExchange chunk banks and
+    per-entry 256-byte PeerSlab alignment) so ``push_v2_inbox`` never overflows the slab into an
+    extra 16 MiB VMM chunk.
+    """
     from .weights import main_projection_partition
 
+    def _align256(nbytes: int) -> int:
+        return ((int(nbytes) + 255) // 256) * 256
+
+    try:
+        from b12x.comm.pcie import pcie_dcp_a2a as _dcp_mod
+    except ImportError:
+        _dcp_mod = None
+
     def _dcp_bytes(rows: int, cols: int) -> int:
+        if _dcp_mod is not None and hasattr(_dcp_mod, "_staging_layout") and cols % (world * 64) == 0:
+            signal_bytes = int(getattr(_dcp_mod, "_SIGNAL_BYTES", 266240))
+            try:
+                from b12x.comm.pcie import pcie_oneshot as _oneshot_mod
+
+                loader = getattr(_oneshot_mod, "_load_extension", None)
+                if callable(loader):
+                    mod = loader()
+                    if mod is not None and hasattr(mod, "meta_size"):
+                        signal_bytes = max(signal_bytes, int(mod.meta_size()))
+            except Exception:
+                pass
+            layout = _dcp_mod._staging_layout(
+                signal_bytes=signal_bytes,
+                world_size=world,
+                max_batch_size=rows,
+                total_heads=cols // 64,
+                head_dim=64,
+            )
+            return _align256(int(layout.slab_bytes))
         per_bank = rows * cols * 2 + rows * (cols // 64) * 4 + 4096
-        return 2 * per_bank + (288 << 10)
+        local_elems = cols // world
+        ex_words = min(8192 if world == 8 else 4096, rows * local_elems // 2) if world in (2, 3, 4, 8) else 0
+        ex_chunks = (ex_words + 63) // 64
+        per_bank += ex_chunks * world * 64 * 8
+        counter_bytes = _align256(ex_chunks * 4) if ex_chunks else 0
+        return _align256(2 * per_bank + counter_bytes + (288 << 10))
 
     sample_rows = max(verification_samples, config.request_capacity * config.draft_block_size)
     vocab_rows, _ = vocabulary_channels(config, sample_rows)
@@ -1029,7 +1128,7 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
     if vocab_rows == 1:
         total += _dcp_bytes(1, local_vocab * world * 2)
     if config.dspark:
-        total += 320 << 10  # result_collective
+        total += _align256(320 << 10)  # result_collective
         part = main_projection_partition(5120, TensorParallelShard(0, world))
         if part is not None:
             total += _dcp_bytes(
@@ -1054,8 +1153,11 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
         else:
             max_kv_shard_rows = config.prefill_chunk_size // (2 * world)
         if max_kv_shard_rows > 0:
-            shard_bytes = ((max_kv_shard_rows * 512 * 2 + 255) // 256) * 256
-            total += (world - 1) * shard_bytes + 272 * 128 + 4096
+            shard_bytes = _align256(max_kv_shard_rows * 512 * 2)
+            total += _align256((world - 1) * shard_bytes + 272 * 128 + 4096)
+    push_v2_bytes = _push_v2_inbox_aligned_bytes(policy, world)
+    if push_v2_bytes > 0:
+        total += _align256(push_v2_bytes)
     if total <= 0:
         return 2 << 20
     gran = 2 << 20
@@ -1150,15 +1252,20 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
                 dma_tokens = ((config.prefill_chunk_size + 63) // 64) * 64 + row_pad
             else:
                 dma_tokens = _prefill_dma_tokens(config) + row_pad
+            use_memop_sync = bool(policy is not None and getattr(policy.prefill, "use_memop_sync", False))
+            sym_ag_fast_mode = 1 if policy is None else int(getattr(policy.prefill, "sym_ag_fast_mode", 1))
             if rs_only_prefill and dma_ar_mode == "wrapper":
                 prefill = dma_ar_target(group, device,
-                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc, all_reduce_capable=False)
+                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc, all_reduce_capable=False,
+                    **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
             elif rs_only_prefill and dma_ar_mode == "direct":
                 prefill = dma_ar_target(exchange_group=group, device=device,
-                    max_bytes=dma_tokens * 5120 * 2, ipc=ipc, all_reduce_capable=False)
+                    max_bytes=dma_tokens * 5120 * 2, ipc=ipc, all_reduce_capable=False,
+                    **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
             else:
                 prefill = create_dma_all_reduce_runtime(group, device,
-                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
+                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc,
+                    **_dma_runtime_kwargs(create_dma_all_reduce_runtime, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
         else:
             prefill = None
     _, local_vocab = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
@@ -1185,6 +1292,65 @@ def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) ->
         session.release_example_owners()
     if hasattr(session, "reclaim_programs"):
         session.reclaim_programs()
+
+
+# Side-stream purposes in DeepSeek-V4.1 that may invoke cuBLAS during warmup/capture:
+# - `ds41-index`: IndexSideChain runs `UnquantizedProjection` (`project_gates`, `index_weight`).
+# - `dspark-context`: PreparedContext side stream runs MXFP8 projections with `activation_mode="auto"`.
+# All other DS41 side streams (`ds41-engram`, `ds41-prefill-shared`, `mhc`, `ds41-logprobs`,
+# `ds41-host-embed`, `ds41-csf-decode`, `ds41-wgather-unpack`, `ds41-kv-p2p`) never invoke cuBLAS;
+# excluding them avoids allocating dead 8 MiB workspace blocks per stream in `_cublas_workspace_pool`.
+_CUBLAS_AUX_SIDE_STREAM_PURPOSES: tuple[str, ...] = ("ds41-index", "dspark-context")
+
+
+def _register_cublas_auxiliary_streams(session, device, *, policy) -> None:
+    """Register only cuBLAS-using DS41 side streams and skip unused arena aux cuBLAS seeding."""
+    from hyperflare_recipes.components import side_streams as _side_streams
+
+    session.add_auxiliary_streams(
+        _side_streams.streams_on(device, _CUBLAS_AUX_SIDE_STREAM_PURPOSES)
+    )
+    if policy is not None and policy.decode.index_side_stream:
+        # When `index_side_stream` is active, `ConcurrentAttentionAux` omits `index_weight`
+        # from `arena._auxiliary_stream`, leaving no cuBLAS callers on the arena aux stream.
+        if hasattr(session, "set_skip_arena_aux_cublas_seed"):
+            session.set_skip_arena_aux_cublas_seed(True)
+        else:
+            session._skip_arena_aux_cublas_seed = True
+
+
+def _flush_examples_declaration_pools(
+    examples: dict,
+    examples_pools: list,
+    *,
+    next_pool_factory=None,
+) -> None:
+    """Flush declaration example pools across both new and unmodified flare 0.7.4 ABIs."""
+    if not examples_pools:
+        return
+    if flush_declaration_pool is not None:
+        if next_pool_factory is not None:
+            flush_declaration_pool(examples, next_pool=next_pool_factory())
+            for _ep in examples_pools[:-1]:
+                if _ep.pool is not None and not _ep.unbacked:
+                    _ep.release_backing()
+        else:
+            flush_declaration_pool(examples)
+            for _ep in examples_pools:
+                if _ep.pool is not None and not _ep.unbacked:
+                    _ep.release_backing()
+    else:
+        for _stale_key in examples.pop(("declaration_tensor.pool_keys",), ()):
+            examples.pop(_stale_key, None)
+        examples.pop(("declaration_tensor.pool",), None)
+        if next_pool_factory is None:
+            examples.pop(("declaration_tensor.pool_factory",), None)
+        examples[("declaration_tensor.pool_bytes",)] = 0
+        for _ep in examples_pools:
+            if _ep.pool is not None and not _ep.unbacked:
+                _ep.release_backing()
+        if next_pool_factory is not None:
+            examples[("declaration_tensor.pool",)] = next_pool_factory()
 
 
 def _release_core_storage_preparation_caches(
@@ -1946,6 +2112,7 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage, pref
         return None
     defer_mode = "off" if policy is None else policy.prefill.defer_cr_mlp1_mode
     if prefill_collective is not None and defer_mode != "off":
+        use_memop_sync = bool(policy is not None and getattr(policy.prefill, "use_memop_sync", False))
         dma_ar_mode, dma_ar_target = _dma_all_reduce_capable_target()
         kv_hidden = 1024 if defer_mode == "all" else 512
         kv_ipc = small_ipc if (small_ipc is not None and kv_hidden == 512) else core_storage.peer_storage
@@ -1954,12 +2121,14 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage, pref
                 group, device,
                 max_tokens=world * max_kv_shard_rows, hidden_size=kv_hidden,
                 ipc=kv_ipc, all_reduce_capable=False,
+                **_dma_memop_sync_kwargs(dma_ar_target, use_memop_sync),
             )
         if dma_ar_mode == "direct":
             return dma_ar_target(
                 exchange_group=group, device=device,
                 max_bytes=world * max_kv_shard_rows * kv_hidden * 2,
                 ipc=kv_ipc, all_reduce_capable=False,
+                **_dma_memop_sync_kwargs(dma_ar_target, use_memop_sync),
             )
     if prefill_collective is not None and policy is not None and policy.prefill.share_kv_on_prefill:
         return None
@@ -1973,6 +2142,20 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage, pref
     return create_all_gather_runtime(
         group, device, max_rows=5 * max_kv_shard_rows,
         columns=512 * world, ipc=core_storage.peer_storage)
+
+
+def _graph_instantiation_flags_for_kind(kind: str | None) -> int:
+    """Return CUDA graph instantiation flags for ``kind``.
+
+    All stream-overlapped graphs preserve per-node stream priority attributes
+    (``AUTO_FREE_ON_LAUNCH (1) | USE_NODE_PRIORITY (8) = 9``): prefill uses
+    high-priority weight-gather/Engram lookup1 and low-priority shared-down/
+    host-embed-B, while decode/speculative graphs rely on ``low_priority=True``
+    on ``ds41-engram`` so Engram projection yields SMs to main-stream attention
+    and mHC kernels.
+    """
+    del kind
+    return 9
 
 
 def _w4a8_resident_repack_chunk_experts(world_size: int) -> int:
@@ -2614,7 +2797,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 ipc=small_ipc))
         push_v2_inbox = _allocate_push_v2_inbox(
             policy, group=group, coordinator=coordinator, device=device,
-            core_storage=core_storage, world=shard.world_size,
+            core_storage=core_storage, world=shard.world_size, small_ipc=small_ipc,
         )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective
@@ -2670,10 +2853,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 examples_pools.append(sp)
                 return sp
 
+            try:
+                _decl_params = inspect.signature(set_declaration_pool).parameters
+            except (TypeError, ValueError):
+                _decl_params = {}
+            _decl_kw = {}
+            if "pool_factory" in _decl_params:
+                _decl_kw["pool_factory"] = _new_examples_pool
+                _decl_kw["flush_bytes"] = examples_flush
             set_declaration_pool(
                 examples,
                 _new_examples_pool(),
                 exclude_prefixes=("vision.", "ds41_wgather."),
+                **_decl_kw,
             )
         else:
             def _new_examples_pool():
@@ -2962,11 +3154,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields,
                             enabled=enabled, encoder_only=encoder_only)
             if examples_pools:
-                if flush_declaration_pool is not None:
-                    flush_declaration_pool(examples, next_pool=_new_examples_pool())
-                for _ep in examples_pools[:-1]:
-                    if _ep.pool is not None and not _ep.unbacked:
-                        _ep.release_backing()
+                _flush_examples_declaration_pools(
+                    examples, examples_pools, next_pool_factory=_new_examples_pool
+                )
                 release_unused()
                 torch.cuda.empty_cache()
             packed_meta_ctx = _new_examples_pool() if (packed_shapes and examples_flush > 0) else contextlib.nullcontext()
@@ -3023,11 +3213,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 )
         examples_released = False
         if examples_pools:
-            if flush_declaration_pool is not None:
-                flush_declaration_pool(examples)
-            for _ep in examples_pools:
-                if _ep.pool is not None and not _ep.unbacked:
-                    _ep.release_backing()
+            _flush_examples_declaration_pools(examples, examples_pools)
             examples_released = True
             release_unused()
             torch.cuda.empty_cache()
@@ -3189,14 +3375,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         torch.cuda.empty_cache()
         if core_storage is not None and hasattr(core_storage, "seal_low_window"):
             core_storage.seal_low_window()
-        from hyperflare_recipes.components import side_streams as _side_streams
-
-        session.add_auxiliary_streams(
-            _side_streams.streams_on(
-                device,
-                ("ds41-index", "ds41-engram", "dspark-context", "ds41-prefill-shared", "mhc", "ds41-logprobs"),
-            )
-        )
+        _register_cublas_auxiliary_streams(session, device, policy=policy)
         _before_run = None
         if tight_tp3_resident:
             def _before_run(_name):
@@ -3216,10 +3395,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 materialize=materialize, warmup_storage=core_storage, before_run=_before_run,
                 compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
         if core_storage is not None and config.stream_overlap and config.retain_graphs:
-            # Preserve per-node stream priority attributes: AUTO_FREE_ON_LAUNCH (1) | USE_NODE_PRIORITY (8).
-            for graph in graphs.values():
+            for g_name, graph in graphs.items():
                 if hasattr(graph, "raw_cuda_graph") and graph.raw_cuda_graph():
-                    set_graph_instantiation_flags(graph, 9)
+                    sig = signatures.get(g_name)
+                    kind = None if sig is None else getattr(sig, "kind", None)
+                    set_graph_instantiation_flags(graph, _graph_instantiation_flags_for_kind(kind))
         repack_tuning_graphs = None
         repack_tuned_bindings = None
         repack_scratch = None
@@ -3366,7 +3546,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, push_v2_inbox, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:
