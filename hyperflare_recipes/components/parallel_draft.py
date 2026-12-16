@@ -1665,46 +1665,91 @@ class PreparedParallelDraftRound:
         target, _, verify, commit = self.operations
         row_slots = o.inputs.row_slot_ids[:b]
         query_limits = o.inputs.query_lengths[:b] if token_limits is None else token_limits
-        if (
+        steering_scales = getattr(o.inputs, "steering_scales", None)
+        can_fuse_verify_pack = bool(
             getattr(self, "fuse_decode_prologue", False)
             and row_slots.is_cuda
             and 0 < b <= 64
+            and 0 < self.target_token_capacity <= 96
+            and 0 < w <= 16
             and row_slots.is_contiguous()
             and proposal.active.is_contiguous()
             and query_limits.is_contiguous()
             and (proposal_valid is None or proposal_valid.is_contiguous())
-        ):
-            safe = torch.empty((b,), dtype=torch.int64, device=row_slots.device)
-            limits = torch.empty((b,), dtype=query_limits.dtype, device=row_slots.device)
-            states = torch.empty((b,), dtype=o.inputs.request_state_rows.dtype, device=row_slots.device)
-            torch.library.wrap_triton(_verify_prologue_kernel)[(1,)](
+            and proposal.before.is_contiguous()
+            and proposal.candidates.is_contiguous()
+            and o.inputs.live_rows.is_contiguous()
+            and o.inputs.page_tables.stride(1) == 1
+            and (proposal.rotary_offsets is None or proposal.rotary_offsets.is_contiguous())
+            and (
+                steering_scales is None
+                or (
+                    steering_scales.ndim == 1
+                    and steering_scales.dtype == torch.float32
+                    and steering_scales.shape[0] >= b
+                    and steering_scales.is_contiguous()
+                )
+            )
+        )
+        if can_fuse_verify_pack:
+            metadata = Metadata.pack_verify(
+                proposal.before,
                 row_slots,
                 proposal.active,
-                proposal.active if proposal_valid is None else proposal_valid,
+                proposal_valid,
                 query_limits,
                 o.inputs.request_state_rows,
-                safe,
-                limits,
-                states,
-                o.inputs.request_state_rows.stride(0),
-                B=b,
-                CAPACITY=o.requests.capacity,
-                BLOCK_B=max(16, triton.next_power_of_2(b)),
-                HAS_PROPOSAL_VALID=proposal_valid is not None,
-                num_warps=1,
+                o.requests.capacity,
+                o.inputs.page_tables,
+                proposal.candidates,
+                o.inputs.live_rows,
+                token_capacity=self.target_token_capacity,
+                sample_count=b * w,
+                max_query_tokens=w,
+                rotary_offset=proposal.rotary_offsets,
+                steering_scales=steering_scales,
             )
         else:
-            slots = row_slots.long()
-            safe = slots.clamp(0, o.requests.capacity - 1)
-            active = proposal.active if proposal_valid is None else proposal.active & proposal_valid
-            limits = torch.where(active, query_limits, 0)
-            states = o.inputs.request_state_rows[safe, 0]
-        metadata = Metadata.pack(proposal.before, limits, states, o.inputs.page_tables,
-            proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
-            sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
-            steering_scales=getattr(o.inputs, "steering_scales", None),
-            page_row_indices=safe,
-            fuse_decode_prologue=self.fuse_decode_prologue)
+            if (
+                getattr(self, "fuse_decode_prologue", False)
+                and row_slots.is_cuda
+                and 0 < b <= 64
+                and row_slots.is_contiguous()
+                and proposal.active.is_contiguous()
+                and query_limits.is_contiguous()
+                and (proposal_valid is None or proposal_valid.is_contiguous())
+            ):
+                safe = torch.empty((b,), dtype=torch.int64, device=row_slots.device)
+                limits = torch.empty((b,), dtype=query_limits.dtype, device=row_slots.device)
+                states = torch.empty((b,), dtype=o.inputs.request_state_rows.dtype, device=row_slots.device)
+                torch.library.wrap_triton(_verify_prologue_kernel)[(1,)](
+                    row_slots,
+                    proposal.active,
+                    proposal.active if proposal_valid is None else proposal_valid,
+                    query_limits,
+                    o.inputs.request_state_rows,
+                    safe,
+                    limits,
+                    states,
+                    o.inputs.request_state_rows.stride(0),
+                    B=b,
+                    CAPACITY=o.requests.capacity,
+                    BLOCK_B=max(16, triton.next_power_of_2(b)),
+                    HAS_PROPOSAL_VALID=proposal_valid is not None,
+                    num_warps=1,
+                )
+            else:
+                slots = row_slots.long()
+                safe = slots.clamp(0, o.requests.capacity - 1)
+                active = proposal.active if proposal_valid is None else proposal.active & proposal_valid
+                limits = torch.where(active, query_limits, 0)
+                states = o.inputs.request_state_rows[safe, 0]
+            metadata = Metadata.pack(proposal.before, limits, states, o.inputs.page_tables,
+                proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
+                sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
+                steering_scales=steering_scales,
+                page_row_indices=safe,
+                fuse_decode_prologue=self.fuse_decode_prologue)
         gd = getattr(target, "grammar_delivery", None)
         row_offsets = metadata.query_start_loc[:b] if gd is not None else None
         if gd is not None:
