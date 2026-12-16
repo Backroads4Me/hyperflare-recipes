@@ -929,11 +929,13 @@ def _cute_megakernel_sig(layer) -> tuple:
         bool(getattr(mega, "csf_inline", False)),
         int(getattr(mega, "cps", 0)),
         bool(getattr(mega, "has_image_mask", False)),
+        bool(getattr(mega, "uses_pool_workspace", False)),
         bool(getattr(mega, "has_valid_tokens", False)),
         int(getattr(mega, "sh_dn_k_stride", 0)),
         int(getattr(mega, "world_size", 1)),
         getattr(mega, "score_func", "sqrtsoftplus"),
         bool(getattr(mega, "use_pdl", True)),
+        str(getattr(mega, "weight_pack", "standard")),
         int(getattr(mega, "p8_scratch_nbytes", 0)),
         bool(getattr(mega, "_p8_supports_prepacked", True)),
     )

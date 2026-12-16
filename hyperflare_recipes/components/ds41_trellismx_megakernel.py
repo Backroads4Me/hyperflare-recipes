@@ -1182,8 +1182,10 @@ class PreparedDS41TrellisMXLayerMegakernel:
         out_qkv_bases=None,
         out_pre_mix: torch.Tensor | None = None,
         token_scale=None,
+        workspace: torch.Tensor | None = None,
     ):
         """Run Pre-FFN -> TrellisMX P8 FC1/FC2 -> Post-FFN + fused Post-FFN mHC + next Pre-Attn RMSNorm."""
+        _ = workspace
         if token_scale is not None:
             raise ValueError("TrellisMX persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)
@@ -1324,7 +1326,9 @@ class PreparedDS41TrellisMXLayerMegakernel:
         num_valid_tokens: torch.Tensor | None = None,
         out=None,
         token_scale=None,
+        workspace: torch.Tensor | None = None,
     ):
+        _ = workspace
         if token_scale is not None:
             raise ValueError("TrellisMX persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)

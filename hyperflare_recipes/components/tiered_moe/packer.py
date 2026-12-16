@@ -371,6 +371,84 @@ def _w4a8_n64_perm_indices(size_n: int, group_rows: int, q_cols: int) -> tuple[t
     return fwd_idx, inv_idx
 
 
+_VALID_W4A8_WEIGHT_PACKS: tuple[str, ...] = ("standard", "canonical_presplit")
+
+
+def _normalize_w4a8_weight_pack(weight_pack: str | None) -> str:
+    if weight_pack is None:
+        return "standard"
+    if not isinstance(weight_pack, str):
+        raise TypeError(f"weight_pack must be a str, got {type(weight_pack).__name__}")
+    norm = weight_pack.strip().lower()
+    if norm not in _VALID_W4A8_WEIGHT_PACKS:
+        raise ValueError(
+            f"unsupported W4A8 weight_pack {weight_pack!r}; expected one of {_VALID_W4A8_WEIGHT_PACKS}"
+        )
+    return norm
+
+
+def _apply_w4a8_canonical_lane_u32(words_c4: torch.Tensor) -> torch.Tensor:
+    """Apply canonical ``[4c..4c+3, 16+4c..16+4c+3]`` lane alignment along axis -2 (size 4)."""
+    u = words_c4.to(torch.int64) & 0xFFFFFFFF
+    w0 = u[..., 0, :]
+    w1 = u[..., 1, :]
+    w2 = u[..., 2, :]
+    w3 = u[..., 3, :]
+    c0 = (w0 & 0xFFFF) | ((w2 & 0xFFFF) << 16)
+    c1 = ((w0 >> 16) & 0xFFFF) | (((w2 >> 16) & 0xFFFF) << 16)
+    c2 = (w1 & 0xFFFF) | ((w3 & 0xFFFF) << 16)
+    c3 = ((w1 >> 16) & 0xFFFF) | (((w3 >> 16) & 0xFFFF) << 16)
+    stacked = torch.stack((c0, c1, c2, c3), dim=-2)
+    return torch.where(stacked >= 0x80000000, stacked - 0x100000000, stacked).to(torch.int32)
+
+
+def _invert_w4a8_canonical_lane_u32(words_c4: torch.Tensor) -> torch.Tensor:
+    """Invert :func:`_apply_w4a8_canonical_lane_u32` along axis -2 (size 4)."""
+    u = words_c4.to(torch.int64) & 0xFFFFFFFF
+    c0 = u[..., 0, :]
+    c1 = u[..., 1, :]
+    c2 = u[..., 2, :]
+    c3 = u[..., 3, :]
+    w0 = (c0 & 0xFFFF) | ((c1 & 0xFFFF) << 16)
+    w1 = (c2 & 0xFFFF) | ((c3 & 0xFFFF) << 16)
+    w2 = ((c0 >> 16) & 0xFFFF) | (((c1 >> 16) & 0xFFFF) << 16)
+    w3 = ((c2 >> 16) & 0xFFFF) | (((c3 >> 16) & 0xFFFF) << 16)
+    stacked = torch.stack((w0, w1, w2, w3), dim=-2)
+    return torch.where(stacked >= 0x80000000, stacked - 0x100000000, stacked).to(torch.int32)
+
+
+def _apply_w4a8_nibble_split_u32(words: torch.Tensor) -> torch.Tensor:
+    """Permute every int32 word's 8 FP4 nibbles ``[n0..n7] -> [n0,n4,n1,n5,n2,n6,n3,n7]``."""
+    u = words.to(torch.int64) & 0xFFFFFFFF
+    out = (
+        (u & 0x0000000F)
+        | ((u & 0x000000F0) << 4)
+        | ((u & 0x00000F00) << 8)
+        | ((u & 0x0000F000) << 12)
+        | ((u & 0x000F0000) >> 12)
+        | ((u & 0x00F00000) >> 8)
+        | ((u & 0x0F000000) >> 4)
+        | (u & 0xF0000000)
+    )
+    return torch.where(out >= 0x80000000, out - 0x100000000, out).to(torch.int32)
+
+
+def _invert_w4a8_nibble_split_u32(words: torch.Tensor) -> torch.Tensor:
+    """Invert :func:`_apply_w4a8_nibble_split_u32` (``[n0,n4,n1,n5,n2,n6,n3,n7] -> [n0..n7]``)."""
+    u = words.to(torch.int64) & 0xFFFFFFFF
+    out = (
+        (u & 0x0000000F)
+        | ((u & 0x00000F00) >> 4)
+        | ((u & 0x000F0000) >> 8)
+        | ((u & 0x0F000000) >> 12)
+        | ((u & 0x000000F0) << 12)
+        | ((u & 0x0000F000) << 8)
+        | ((u & 0x00F00000) << 4)
+        | (u & 0xF0000000)
+    )
+    return torch.where(out >= 0x80000000, out - 0x100000000, out).to(torch.int32)
+
+
 def repack_w4a8_weight(
     logical: torch.Tensor,
     *,
@@ -378,8 +456,10 @@ def repack_w4a8_weight(
     size_k: int,
     n64_repack: bool,
     group_rows: int | None = None,
+    weight_pack: str = "standard",
 ) -> torch.Tensor:
     """Repack logical MXFP4 ``[E, size_n, size_k // 2]`` uint8 into b12x W4A8 int32 storage."""
+    resolved_pack = _normalize_w4a8_weight_pack(weight_pack)
     if type(size_n) is not int or size_n <= 0:
         raise ValueError(f"size_n must be a positive integer, got {size_n!r}")
     if type(size_k) is not int or size_k <= 0 or size_k % 8 != 0:
@@ -398,7 +478,14 @@ def repack_w4a8_weight(
         fwd_idx, _ = _w4a8_n64_perm_indices(size_n, g_rows, q_cols)
         if fwd_idx.device != src_i32.device:
             fwd_idx = fwd_idx.to(device=src_i32.device)
-        return src_i32.reshape(E, size_n * q_cols).index_select(1, fwd_idx).contiguous()
+        out = src_i32.reshape(E, size_n * q_cols).index_select(1, fwd_idx).contiguous()
+        if resolved_pack == "canonical_presplit":
+            # Every (group, nt, kt, k32, n32) block has inner shape (r8=8, cgrp=4, n8=4).
+            out_c4 = out.reshape(E, -1, 4, 4)
+            out_c4 = _apply_w4a8_canonical_lane_u32(out_c4)
+            out_c4 = _apply_w4a8_nibble_split_u32(out_c4)
+            out = out_c4.reshape(E, size_n * q_cols).contiguous()
+        return out
 
     nt = -(-size_n // 256)
     kt = -(-size_k // 128)
@@ -417,12 +504,11 @@ def repack_w4a8_weight(
     else:
         padded = torch.zeros((E, padded_n, padded_k_words), dtype=torch.int32, device=src_i32.device)
         padded[:, :size_n, :q_cols].copy_(src_i32)
-    return (
-        padded.reshape(E, nt, 8, 4, 8, kt, 4, 4)
-        .permute(0, 1, 5, 6, 2, 4, 7, 3)
-        .contiguous()
-        .reshape(E, nt, kt, 4, 8, 32, 4)
-    )
+    b_perm = padded.reshape(E, nt, 8, 4, 8, kt, 4, 4).permute(0, 1, 5, 6, 2, 4, 7, 3)
+    if resolved_pack == "canonical_presplit":
+        b_perm = _apply_w4a8_canonical_lane_u32(b_perm)
+        b_perm = _apply_w4a8_nibble_split_u32(b_perm)
+    return b_perm.contiguous().reshape(E, nt, kt, 4, 8, 32, 4)
 
 
 def unrepack_w4a8_weight(
@@ -432,8 +518,10 @@ def unrepack_w4a8_weight(
     size_k: int,
     n64_repack: bool,
     group_rows: int | None = None,
+    weight_pack: str = "standard",
 ) -> torch.Tensor:
     """Invert b12x W4A8 repacked int32 storage back to logical ``[E, size_n, size_k // 2]`` uint8."""
+    resolved_pack = _normalize_w4a8_weight_pack(weight_pack)
     if type(size_n) is not int or size_n <= 0:
         raise ValueError(f"size_n must be a positive integer, got {size_n!r}")
     if type(size_k) is not int or size_k <= 0 or size_k % 8 != 0:
@@ -451,10 +539,16 @@ def unrepack_w4a8_weight(
             raise ValueError(
                 f"N64 repacked weight word count {dst_i32.numel()} != expected {expected_words}"
             )
+        flat = dst_i32.reshape(E, size_n * q_cols)
+        if resolved_pack == "canonical_presplit":
+            flat_c4 = flat.reshape(E, -1, 4, 4)
+            flat_c4 = _invert_w4a8_nibble_split_u32(flat_c4)
+            flat_c4 = _invert_w4a8_canonical_lane_u32(flat_c4)
+            flat = flat_c4.reshape(E, size_n * q_cols).contiguous()
         _, inv_idx = _w4a8_n64_perm_indices(size_n, g_rows, q_cols)
-        if inv_idx.device != dst_i32.device:
-            inv_idx = inv_idx.to(device=dst_i32.device)
-        logical_i32 = dst_i32.reshape(E, size_n * q_cols).index_select(1, inv_idx).contiguous()
+        if inv_idx.device != flat.device:
+            inv_idx = inv_idx.to(device=flat.device)
+        logical_i32 = flat.index_select(1, inv_idx).contiguous()
         return logical_i32.view(torch.uint8).reshape(E, size_n, size_k // 2)
 
     nt = -(-size_n // 256)
@@ -464,9 +558,12 @@ def unrepack_w4a8_weight(
         raise ValueError(
             f"W4A8 RP repacked weight word count {dst_i32.numel()} != expected {expected_words}"
         )
+    dst_perm = dst_i32.reshape(E, nt, kt, 4, 8, 8, 4, 4)
+    if resolved_pack == "canonical_presplit":
+        dst_perm = _invert_w4a8_nibble_split_u32(dst_perm)
+        dst_perm = _invert_w4a8_canonical_lane_u32(dst_perm)
     logical_i32 = (
-        dst_i32.reshape(E, nt, kt, 4, 8, 8, 4, 4)
-        .permute(0, 1, 4, 7, 5, 2, 3, 6)
+        dst_perm.permute(0, 1, 4, 7, 5, 2, 3, 6)
         .contiguous()
         .reshape(E, nt * 256, kt * 16)
     )
@@ -489,14 +586,17 @@ def unrepack_w4a8_to_logical(
     hidden_size: int,
     intermediate_size: int,
     n64_repack: bool,
+    weight_pack: str = "standard",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Recover canonical logical ``(w3_up, w1_gate, w2_down)`` uint8 tensors from b12x W4A8 storage."""
+    resolved_pack = _normalize_w4a8_weight_pack(weight_pack)
     w13_u8 = unrepack_w4a8_weight(
         w13_rp,
         size_n=2 * intermediate_size,
         size_k=hidden_size,
         n64_repack=n64_repack,
         group_rows=intermediate_size,
+        weight_pack=resolved_pack,
     )
     w2_u8 = unrepack_w4a8_weight(
         w2_rp,
@@ -504,6 +604,7 @@ def unrepack_w4a8_to_logical(
         size_k=intermediate_size,
         n64_repack=n64_repack,
         group_rows=hidden_size,
+        weight_pack=resolved_pack,
     )
     return (
         w13_u8[:, :intermediate_size, :].contiguous(),
@@ -1112,6 +1213,7 @@ class ExpertSlabLayout:
     atom_bytes: int = 0
     sfb_aligned_bytes: int = 0
     n64_repack: bool = False
+    weight_pack: str = "standard"
     i_atom: int = 0
     first_atom: int = 0
     lcm_shards: int = 0
@@ -1836,6 +1938,9 @@ class TieredExpertExtentPacker:
         sfb_aligned_bytes = 0 if csf_resident else _round_up(b_w1s + b_w2s, ALIGN_4K)
         slab_bytes = C * atom_bytes + sfb_aligned_bytes
         n64_repack = bool(getattr(impl.representation.value, "n64_repack", False))
+        weight_pack = _normalize_w4a8_weight_pack(
+            getattr(impl.representation.value, "weight_pack", "standard")
+        )
         if n64_repack:
             _validate_n64_geometry(2 * I_local, I_local, H // 8, label="canonical N64 w13")
             _validate_n64_geometry(H, H, I_local // 8, label="canonical N64 w2")
@@ -1866,6 +1971,7 @@ class TieredExpertExtentPacker:
             atom_bytes=atom_bytes,
             sfb_aligned_bytes=sfb_aligned_bytes,
             n64_repack=n64_repack,
+            weight_pack=weight_pack,
             i_atom=i_atom,
             first_atom=first_atom,
             lcm_shards=M,
@@ -1999,6 +2105,7 @@ class TieredExpertExtentPacker:
                             hidden_size=H,
                             intermediate_size=I_local,
                             n64_repack=layout.n64_repack,
+                            weight_pack=layout.weight_pack,
                         )
                         w3_out[e0:e1].copy_(w3_c.to(device="cpu") if w3_c.is_cuda else w3_c)
                         w1_out[e0:e1].copy_(w1_c.to(device="cpu") if w1_c.is_cuda else w1_c)
