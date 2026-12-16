@@ -149,6 +149,63 @@ def _transition_bias(Embed, Head, HeadScale, row, token, inside,
 
 
 @triton.jit
+def _slab64_transition_bias(Head, base_row, embedding, valid_local, RANK: tl.constexpr):
+    tok = base_row + tl.arange(0, 64)
+    col = tl.arange(0, RANK)
+    inside = tok < valid_local
+    weights = tl.load(
+        Head + tok[:, None].to(tl.int64) * RANK + col[None, :],
+        inside[:, None],
+        other=0.0,
+        eviction_policy="evict_last",
+    ).to(tl.float32)
+    return tl.sum(weights * embedding[None, :], 1)
+
+
+@triton.jit
+def _transition_bias_fullrow(
+    Embed,
+    Head,
+    HeadScale,
+    row,
+    tile,
+    local_id,
+    inside,
+    valid_local,
+    RANK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FP8: tl.constexpr,
+):
+    """Compute transition bias by streaming contiguous 64 x RANK slabs of ``Head``.
+
+    Reading complete rows (64 x 256 = 16 KiB per slab for E4M3 rank-256 heads)
+    eliminates strided 32-byte column-chunk passes across vocabulary rows while
+    bounding per-thread register usage to avoid local-memory spills and pinning
+    the head in L2 with ``evict_last`` across sequential proposal steps.
+    """
+    col = tl.arange(0, RANK)
+    embedding = tl.load(Embed + row.to(tl.int64) * RANK + col).to(tl.float32)
+    base = tile * BLOCK
+    if BLOCK == 256:
+        q0 = _slab64_transition_bias(Head, base + 0, embedding, valid_local, RANK)
+        q1 = _slab64_transition_bias(Head, base + 64, embedding, valid_local, RANK)
+        q2 = _slab64_transition_bias(Head, base + 128, embedding, valid_local, RANK)
+        q3 = _slab64_transition_bias(Head, base + 192, embedding, valid_local, RANK)
+        h0 = tl.reshape(tl.trans(tl.join(q0, q1)), (128,))
+        h1 = tl.reshape(tl.trans(tl.join(q2, q3)), (128,))
+        bias = tl.reshape(tl.trans(tl.join(h0, h1)), (256,))
+    elif BLOCK == 128:
+        h0 = _slab64_transition_bias(Head, base + 0, embedding, valid_local, RANK)
+        h1 = _slab64_transition_bias(Head, base + 64, embedding, valid_local, RANK)
+        bias = tl.reshape(tl.trans(tl.join(h0, h1)), (128,))
+    else:
+        bias = _slab64_transition_bias(Head, base, embedding, valid_local, RANK)
+    if FP8:
+        bias *= tl.load(HeadScale + local_id, inside, other=0.0).to(tl.float32)
+    return bias
+
+
+@triton.jit
 def _row_scaled_projection(Source, Head, HeadScale, Output, V: tl.constexpr,
                            RANK: tl.constexpr, BLOCK: tl.constexpr, CHUNK: tl.constexpr):
     block, row = tl.program_id(0), tl.program_id(1)

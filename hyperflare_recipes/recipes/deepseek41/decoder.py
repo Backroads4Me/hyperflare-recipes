@@ -101,6 +101,7 @@ from .attention import (
     _split_kv_pack_r1_views3,
     _split_kv_pack_r2,
     _split_kv_pack_r2_views3,
+    collapse_rmsnorm,
     commit_compressor_pending_3l,
     normalize,
     query_dep_tensor,
@@ -2338,118 +2339,19 @@ def initial_mix(rows, device, *, functional=False):
     return (torch.arange(4, device=device) == 0).to(torch.float32).expand(rows, 4).contiguous()
 
 
-@triton.jit
-def _collapse_rms_norm_kernel(
-    Res,
-    Mix,
-    Samples,
-    W,
-    Out,
-    CollapsedOut,
-    RES_ROW_STRIDE,
-    RES_STREAM_STRIDE,
-    MIX_STRIDE,
-    OUT_STRIDE,
-    COLLAPSED_STRIDE,
-    WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
-    EPS: tl.constexpr,
-    INDEXED: tl.constexpr,
-    SAVE_COLLAPSED: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    src_row = tl.load(Samples + pid).to(tl.int64) if INDEXED else pid
-    mix_base = Mix + src_row * MIX_STRIDE
-    m0 = tl.load(mix_base + 0)
-    m1 = tl.load(mix_base + 1)
-    m2 = tl.load(mix_base + 2)
-    m3 = tl.load(mix_base + 3)
-    res_base = Res + src_row * RES_ROW_STRIDE
-    sq = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in tl.static_range(0, WIDTH, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        mask = cols < WIDTH
-        r0 = tl.load(res_base + 0 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r1 = tl.load(res_base + 1 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r2 = tl.load(res_base + 2 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r3 = tl.load(res_base + 3 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        a0 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r0, m0], dtype=tl.float32, is_pure=True, pack=1)
-        a1 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r1, m1], dtype=tl.float32, is_pure=True, pack=1)
-        a2 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r2, m2], dtype=tl.float32, is_pure=True, pack=1)
-        a3 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r3, m3], dtype=tl.float32, is_pure=True, pack=1)
-        s01 = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [a0, a1], dtype=tl.float32, is_pure=True, pack=1)
-        s012 = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [s01, a2], dtype=tl.float32, is_pure=True, pack=1)
-        c_bf = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [s012, a3], dtype=tl.float32, is_pure=True, pack=1).to(tl.bfloat16)
-        if SAVE_COLLAPSED:
-            tl.store(CollapsedOut + pid * COLLAPSED_STRIDE + cols, c_bf, mask=mask)
-        c = c_bf.to(tl.float32)
-        sq += c * c
-    inv = tl.extra.cuda.libdevice.rsqrt(tl.sum(sq, 0) / WIDTH + EPS)
-    out_base = Out + pid * OUT_STRIDE
-    for start in tl.static_range(0, WIDTH, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        mask = cols < WIDTH
-        r0 = tl.load(res_base + 0 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r1 = tl.load(res_base + 1 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r2 = tl.load(res_base + 2 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r3 = tl.load(res_base + 3 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        a0 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r0, m0], dtype=tl.float32, is_pure=True, pack=1)
-        a1 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r1, m1], dtype=tl.float32, is_pure=True, pack=1)
-        a2 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r2, m2], dtype=tl.float32, is_pure=True, pack=1)
-        a3 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r3, m3], dtype=tl.float32, is_pure=True, pack=1)
-        s01 = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [a0, a1], dtype=tl.float32, is_pure=True, pack=1)
-        s012 = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [s01, a2], dtype=tl.float32, is_pure=True, pack=1)
-        c = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [s012, a3], dtype=tl.float32, is_pure=True, pack=1).to(tl.bfloat16).to(tl.float32)
-        w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out_base + cols, (c * inv * w).to(Out.dtype.element_ty), mask=mask)
-
-
 def _collapse_and_normalize(residual, pre_mix, weight, eps, *, samples=None, return_collapsed=False):
-    width = residual.shape[-1]
-    rows = residual.shape[0] if samples is None else samples.numel()
-    if (
-        residual.is_cuda
-        and residual.ndim == 3
-        and residual.shape[1] == 4
-        and residual.stride(2) == 1
-        and pre_mix.stride(1) == 1
-        and weight.is_contiguous()
-    ):
-        out = torch.empty((rows, width), dtype=torch.bfloat16, device=residual.device)
-        collapsed = (
-            torch.empty((rows, width), dtype=torch.bfloat16, device=residual.device)
-            if return_collapsed
-            else torch.empty((1, 1), dtype=torch.bfloat16, device=residual.device)
-        )
-        if rows > 0:
-            block = min(1024, triton.next_power_of_2(width))
-            idx = residual if samples is None else samples
-            torch.library.wrap_triton(_collapse_rms_norm_kernel)[(rows,)](
-                residual,
-                pre_mix,
-                idx,
-                weight,
-                out,
-                collapsed,
-                residual.stride(0),
-                residual.stride(1),
-                pre_mix.stride(0),
-                out.stride(0),
-                collapsed.stride(0),
-                WIDTH=width,
-                BLOCK=block,
-                EPS=float(eps),
-                INDEXED=samples is not None,
-                SAVE_COLLAPSED=return_collapsed,
-                num_warps=4,
-            )
-        return (out, collapsed) if return_collapsed else out
-    head_residual = residual if samples is None else residual[samples]
-    head_mix = pre_mix if samples is None else pre_mix[samples]
-    collapsed = (head_residual.float() * head_mix[:, :, None]).sum(1).bfloat16()
-    out = torch.empty_like(collapsed)
-    normalize(collapsed, weight, out, eps)
-    return (out, collapsed) if return_collapsed else out
+    result = collapse_rmsnorm(
+        residual,
+        pre_mix,
+        weight,
+        eps,
+        indices=samples,
+        write_unnormed=return_collapsed,
+    )
+    if return_collapsed:
+        collapsed, out = result
+        return out, collapsed
+    return result
 
 
 @triton.jit
@@ -2886,7 +2788,7 @@ class PreparedDecoderBoundary:
                 p
                 for p in (
                     getattr(self.mhc, "plan", None),
-                    self.global_kv.compressor.project_values.plan,
+                    getattr(self.global_kv.compressor.project_values, "plan", None),
                 )
                 if p is not None
             )
