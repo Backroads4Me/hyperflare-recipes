@@ -65,11 +65,11 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     requires SM120/SM121 and rejects `--native-dense-activations`.
   - `--expert-scale-compression csf`: losslessly compresses NVFP4 routed-expert
     scales on SM120/SM121 with shared per-rank scratch. Works alongside
-    `--enable-offload` on W4A4 NVFP4 paths by keeping compressed CSF scales
-    resident in VRAM and offloading 2-tensor FP4 expert slabs (using zero-copy
-    direct-pool kernels when rank-local intermediate width is divisible by 128
-    and staged per-layer CSF scale expansion otherwise); incompatible with
-    `--force-moe-decode-a16` when offload is active.
+    `--enable-offload` (including with `--force-moe-decode-a16`) by keeping
+    compressed CSF scales resident in VRAM and offloading 2-tensor FP4 expert
+    slabs (using zero-copy direct-pool kernels on W4A4 paths when rank-local
+    intermediate width is divisible by 128 and staged per-layer CSF scale
+    expansion otherwise).
   - `--enable-offload` (`--offload-only`, `--offload-predictor`): exports a
     unified fixed-residency + 3-tier MoE offload core on SM120/SM121.
   - `--shard-hyperconnections`: partitions the 320-wide hyperconnection

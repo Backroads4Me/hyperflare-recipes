@@ -1686,6 +1686,8 @@ class TieredMoeAttachment:
                 fields["tiered_moe_atoms_per_expert"] = str(int(trellis_layout.atoms_per_expert))
         if self.packer is not None and self.packer.layout is not None and self.packer.layout.csf_resident_scales:
             fields["tiered_moe_csf_resident"] = "1"
+            if int(self.packer.layout.csf_destination) != 0:
+                fields["tiered_moe_csf_destination"] = str(int(self.packer.layout.csf_destination))
         return fields
 
     def bind_weights(

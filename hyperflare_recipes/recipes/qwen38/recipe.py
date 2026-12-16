@@ -283,10 +283,6 @@ class Qwen38Parameters(RecipeParameters):
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
-            if self.tiered_moe_offload.uses_shared_extents and self.force_moe_decode_a16:
-                raise UsageError(
-                    "--expert-scale-compression cannot accompany --force-moe-decode-a16 with tiered MoE offload"
-                )
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
@@ -319,13 +315,12 @@ class Qwen38Parameters(RecipeParameters):
         ) and (self.speculation is None or self.speculation.method not in ("dflash2", "tether")):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2 or tether")
         if (
-            self.draft_quantization.draft_head_quantization is not None
-            and not tether_nvfp4_head(self.speculation.method, self.draft_quantization.draft_head_quantization)
+            self.draft_quantization.draft_head_quantization == "mxfp8"
             and isinstance(context.checkpoint, Qwen38Checkpoint)
             and context.checkpoint.mxfp8_lm_head
         ):
             raise UsageError(
-                "--draft-head-quantization requires BF16 checkpoint vocabulary weights; "
+                "--draft-head-quantization mxfp8 requires BF16 checkpoint vocabulary weights; "
                 "this checkpoint's lm_head is already MXFP8"
             )
         if (

@@ -213,20 +213,18 @@ def test_validate_and_preparation_config_reject_sm103_and_offload_a16():
     )
     offload_csf.validate(ctx_sm120)
     offload_csf_a16 = replace(offload_csf, force_moe_decode_a16=True)
-    with pytest.raises(UsageError, match="force-moe-decode-a16"):
-        offload_csf_a16.validate(ctx_sm120)
+    offload_csf_a16.validate(ctx_sm120)
 
     PreparationConfig(
         parameters=replace(offload_csf, speculation=None),
         geometry=QWEN4_35B_GEOMETRY,
         snapshot_budget_bytes=256 << 20,
     )
-    with pytest.raises(ValueError, match="force-moe-decode-a16"):
-        PreparationConfig(
-            parameters=replace(offload_csf_a16, speculation=None),
-            geometry=QWEN4_35B_GEOMETRY,
-            snapshot_budget_bytes=256 << 20,
-        )
+    PreparationConfig(
+        parameters=replace(offload_csf_a16, speculation=None),
+        geometry=QWEN4_35B_GEOMETRY,
+        snapshot_budget_bytes=256 << 20,
+    )
 
     with pytest.raises(ValueError, match="expert scale compression"):
         PreparationConfig(
@@ -244,16 +242,6 @@ def test_model_weights_load_and_loader_init_guards(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
     with pytest.raises(ValueError, match="SM120/121"):
         ModelWeights.load(SimpleNamespace(), torch.device("cuda:0"), expert_scale_compression="csf")
-
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    with pytest.raises(ValueError, match="force_moe_decode_a16"):
-        ModelWeights.load(
-            SimpleNamespace(),
-            torch.device("cuda:0"),
-            expert_scale_compression="csf",
-            force_moe_decode_a16=True,
-            tiered_packer=object(),
-        )
 
     with pytest.raises(ValueError, match="None or .csf."):
         QwenWeightLoader(

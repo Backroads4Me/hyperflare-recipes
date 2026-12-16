@@ -138,8 +138,6 @@ class ModelWeights:
         if expert_scale_compression is not None:
             if capability not in ((12, 0), (12, 1)):
                 raise ValueError("expert_scale_compression requires SM120/121 GPUs")
-            if tiered_packer is not None and force_moe_decode_a16:
-                raise ValueError("expert_scale_compression cannot accompany force_moe_decode_a16 with tiered MoE offload")
         free_bytes, _ = device_memory_info(device)
         excluded = excluded_weight_components(language_model_only=language_model_only)
         stored = sum(tensor.nbytes for tensor in manifest.tensors.values()

@@ -738,7 +738,7 @@ def test_inspect_replacement_tracks_mxfp8_lm_head_and_device_bytes(tmp_path):
 
 
 @pytest.mark.parametrize("draft_head_quant", ["nvfp4", "mxfp8"])
-def test_validate_and_bootstrap_reject_draft_head_quantization_on_mxfp8_lm_head(monkeypatch, draft_head_quant):
+def test_validate_and_bootstrap_draft_head_quantization_on_mxfp8_lm_head(monkeypatch, draft_head_quant):
     from hyperflare_recipes.recipes.qwen38 import bootstrap
 
     base_ckpt = QWEN4_35B_RECIPE.checkpoints[0]
@@ -773,7 +773,10 @@ def test_validate_and_bootstrap_reject_draft_head_quantization_on_mxfp8_lm_head(
         gpus=(),
         world_size=1,
     )
-    with pytest.raises(UsageError, match="--draft-head-quantization requires BF16"):
+    if draft_head_quant == "mxfp8":
+        with pytest.raises(UsageError, match="--draft-head-quantization mxfp8 requires BF16"):
+            dflash_params.validate(ctx_mxfp8)
+    else:
         dflash_params.validate(ctx_mxfp8)
 
     # Without --draft-head-quantization, DFlash2 validates cleanly on an MXFP8-head checkpoint.
@@ -786,7 +789,7 @@ def test_validate_and_bootstrap_reject_draft_head_quantization_on_mxfp8_lm_head(
     # On a BF16-head checkpoint, --draft-head-quantization remains valid.
     dflash_params.validate(replace(ctx_mxfp8, checkpoint=bf16_ckpt))
 
-    # bootstrap.prepare_model fails fast after inspection before ModelWeights.load.
+    # bootstrap.prepare_model rejects mxfp8 fast before ModelWeights.load, while allowing nvfp4.
     load_called = []
     monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
     monkeypatch.setattr(
@@ -797,20 +800,29 @@ def test_validate_and_bootstrap_reject_draft_head_quantization_on_mxfp8_lm_head(
             quantized_layers={"lm_head": {"quant_algo": "MXFP8", "group_size": 32}},
         ),
     )
-    monkeypatch.setattr(
-        bootstrap.ModelWeights,
-        "load",
-        classmethod(lambda cls, *a, **kw: load_called.append(True)),
-    )
+
+    class _StopAfterLoad(RuntimeError):
+        pass
+
+    def _fake_load(cls, *a, **kw):
+        load_called.append(True)
+        raise _StopAfterLoad()
+
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", classmethod(_fake_load))
     cfg = bootstrap.PreparationConfig(
         parameters=dflash_params,
         geometry=QWEN4_35B_GEOMETRY,
         draft_snapshot="/tmp/fake-draft",
         snapshot_budget_bytes=256 << 20,
     )
-    with pytest.raises(ValueError, match="draft head conversion requires BF16"):
-        bootstrap.prepare_model("/tmp/fake-snap", cfg)
-    assert load_called == []
+    if draft_head_quant == "mxfp8":
+        with pytest.raises(ValueError, match="MXFP8 draft head conversion requires BF16"):
+            bootstrap.prepare_model("/tmp/fake-snap", cfg)
+        assert load_called == []
+    else:
+        with pytest.raises(_StopAfterLoad):
+            bootstrap.prepare_model("/tmp/fake-snap", cfg)
+        assert load_called == [True]
 
 
 @pytest.mark.parametrize("shortlist_only", [True, False], ids=["shortlist_only", "full_gather"])

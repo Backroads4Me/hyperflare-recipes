@@ -1706,8 +1706,7 @@ def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(
         force_moe_decode_a16=True,
         tiered_moe_offload=replace(qwen_csf_shared.tiered_moe_offload, enabled=True),
     )
-    with pytest.raises(UsageError, match="--force-moe-decode-a16"):
-        qwen_csf_offload_a16.validate(replace(qwen_ctx, root=qwen_csf_offload_a16))
+    qwen_csf_offload_a16.validate(replace(qwen_ctx, root=qwen_csf_offload_a16))
 
 
 def _with_shadow_ctx_keys(
