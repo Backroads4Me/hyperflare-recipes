@@ -133,10 +133,17 @@ def test_parallel_draft_fused_gather_tracks_active_early_embed_prefetcher(monkey
     source.decoder = None
     source.distribution_confidence = False
 
+    prefetcher_probes = 0
+
+    def _probe_prefetcher(_self):
+        nonlocal prefetcher_probes
+        prefetcher_probes += 1
+        return (lambda *a, **kw: True) if has_prefetcher else None
+
     monkeypatch.setattr(
         PreparedParallelDraftRound,
         "_early_embed_prefetcher",
-        property(lambda self: (lambda *a, **kw: True) if has_prefetcher else None),
+        property(_probe_prefetcher),
     )
 
     class StubOp:
@@ -164,6 +171,7 @@ def test_parallel_draft_fused_gather_tracks_active_early_embed_prefetcher(monkey
     confidence_out = StubDeviceTensor((2, b, depth), torch.float32)
 
     op = PreparedPackedSpeculativeRound(source, target, limits, confidence_out, name="round")
+    assert prefetcher_probes == 1
     assert op.fuse_decode_prologue is True
     assert op.early_engram_publish is True
     assert op._can_defer_early_prefetch is has_prefetcher

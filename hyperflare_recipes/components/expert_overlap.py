@@ -306,10 +306,10 @@ class ConcurrentSharedExpert:
             if refreshed:
                 self.bound_encoded = refreshed
 
-    def start(self, source, *, anchors=(), dependencies=()):
+    def start(self, source, *, anchors=()):
         seen: set[int] = set()
         dep_list = [
-            tensor for tensor in (*dependencies, *anchors)
+            tensor for tensor in anchors
             if id(tensor) not in seen and not seen.add(id(tensor))
         ]
         if self.outputs is None:

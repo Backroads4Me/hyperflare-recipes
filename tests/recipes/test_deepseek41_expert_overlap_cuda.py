@@ -69,7 +69,7 @@ def test_shared_expert_join_precedes_input_and_scratch_reuse(expert_weights, row
             shared_buffers.output, session=session, name="shared", workspace=arena,
             swiglu_limit=config["swiglu_limit"], round_silu=False, activation_mode="auto")
         concurrent = ConcurrentSharedExpert(shared, parallel_plans=(router.plan, experts.plan),
-            session=session, workspace=arena, defer_launch=True)
+            session=session, workspace=arena, defer_launch=(rows <= 4) or (rows > 64))
         projection.functional(session=session)
         router.functional(session=session)
         experts.functional(session=session)

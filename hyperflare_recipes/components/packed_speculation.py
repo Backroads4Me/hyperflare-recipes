@@ -28,6 +28,8 @@ from .causal_prefix import PreparedCausalPrefixAllocation
 from .paged_batch import pack_engram_metadata
 from .split_draft import PreparedDraftConfidence
 
+_MISSING = object()
+
 
 @triton.jit
 def _packed_round_prologue_kernel(
@@ -334,8 +336,10 @@ class PreparedPackedSpeculativeRound:
         )
         self.on_tokens_ready = on_tokens_ready
         can_defer_early_prefetch = callable(getattr(s, "run_deferred_early_embed_prefetch", None))
-        if can_defer_early_prefetch and hasattr(s, "_early_embed_prefetcher"):
-            can_defer_early_prefetch = s._early_embed_prefetcher is not None
+        if can_defer_early_prefetch:
+            prefetcher = getattr(s, "_early_embed_prefetcher", _MISSING)
+            if prefetcher is not _MISSING:
+                can_defer_early_prefetch = prefetcher is not None
         self._can_defer_early_prefetch = can_defer_early_prefetch
         slots = torch.empty((b,), dtype=torch.int64, device=device)
         submitted, source_valid, admitted = (torch.empty((b,), dtype=torch.bool, device=device) for _ in range(3))

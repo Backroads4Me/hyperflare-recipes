@@ -334,13 +334,12 @@ def _supports_prequant_mxfp8_tuning(
     source: torch.Tensor,
     *,
     activation_mode: str | None,
-    prequantized_input: bool,
     has_route_inputs: bool,
     a4_prefill: bool,
     is_p8: bool,
 ) -> bool:
     """Return True when caller-supplied MXFP8 activations can feed W4A8 tuning trials."""
-    if prequantized_input or has_route_inputs or a4_prefill or is_p8:
+    if has_route_inputs or a4_prefill or is_p8:
         return False
     if source.ndim != 2 or source.dtype != torch.bfloat16 or source.shape[1] % 32 != 0:
         return False
@@ -487,7 +486,6 @@ class PreparedRoutedExperts:
                 experts,
                 source,
                 activation_mode=activation_mode,
-                prequantized_input=self.prequantized_input,
                 has_route_inputs=bool(self.route_inputs),
                 a4_prefill=bool(self.precision.get("a4_prefill")),
                 is_p8=is_p8,
@@ -500,7 +498,7 @@ class PreparedRoutedExperts:
             invocation_entries["prequant_mxfp8"] = True
         invocation = (
             scale_invocation
-            if len(invocation_entries) == len(scale_invocation)
+            if a4_prefill_terms is None and not self.prequant_mxfp8_tuning
             else FrozenMapping(invocation_entries)
         )
         self.p8_reserve_sms_active = bool(is_p8 and reserve_sms > 0 and _b12x_p8_supports_reserve_sms())

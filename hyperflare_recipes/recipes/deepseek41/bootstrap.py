@@ -516,7 +516,11 @@ def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> i
 
 @dataclass(frozen=True)
 class _DecodePolicy:
-    """Decode prologue fusion policy passed to SpeculativePreparation."""
+    """Decode prologue fusion policy passed to SpeculativePreparation.
+
+    ``fuse_decode_prologue=True`` also sets the default for
+    ``early_engram_publish`` in ``PreparedPackedSpeculativeRound``.
+    """
 
     fuse_decode_prologue: bool = True
 
