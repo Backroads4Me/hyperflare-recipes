@@ -309,6 +309,17 @@ def test_vision_inject_rows_parity_and_oob_early_return_cuda(streams):
     assert torch.equal(emb_oob[2].cpu(), base[2])
     assert torch.equal(emb_oob[3].cpu(), base[3])
 
+    # Non-contiguous CUDA embedding exercises the Torch fallback and must match OOB behavior bitwise.
+    padded = torch.empty(
+        (*shape[:-1], shape[-1] + 8), dtype=torch.bfloat16, device=device
+    )
+    noncontig_oob = padded[..., : shape[-1]]
+    noncontig_oob.copy_(base.to(device))
+    assert not noncontig_oob.is_contiguous()
+    state_gpu.inject_rows(inputs_gpu, noncontig_oob, oob_rows)
+    torch.cuda.synchronize(device)
+    assert torch.equal(noncontig_oob.cpu(), emb_oob.cpu())
+
 
 @pytest.mark.parametrize("kernel_copy", [False, True])
 @torch.no_grad()

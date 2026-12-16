@@ -373,7 +373,9 @@ def _exec_gather(
         segments = (op.precompacted_src,)
     elif op.use_segmented_dma and op.compact_spec is not None:
         segments = _pair_prefix_segments(source, op.compact_spec)
-    elif op.compact_spec is not None and compact_buf is not None:
+    elif op.compact_spec is not None:
+        if compact_buf is None:
+            raise RuntimeError("asymmetric weight gather requires compact_buf on last rank")
         source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
     src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
     dst_bf16 = _slice_dst_for_op(op, dst)
@@ -1533,6 +1535,8 @@ def _weight_dma_gather_unpack_qb_views(
         )
         _run_on_aux_direct_dst_targets(op, source, compact_buf, targets, stream_handle, handoff_ev, done_ev)
         return
+    # On rank W-1, _exec_gather_to_scratch passes uncompacted local_view=src_bf16 (scales at
+    # compact_spec[2] == full_v_bytes); peer ranks have compact_spec=None and read compacted scratch.
     last_sc_off = op.compact_spec[2] if (op.use_segmented_dma and op.compact_spec is not None) else None
     _run_on_aux_scratch_views(
         op, source, compact_buf,
@@ -1596,6 +1600,8 @@ def _weight_dma_gather_unpack_woa_views(
         )
         _run_on_aux_direct_dst_targets(op, source, compact_buf, targets, stream_handle, handoff_ev, done_ev)
         return
+    # On rank W-1, _exec_gather_to_scratch passes uncompacted local_view=src_bf16 (scales at
+    # compact_spec[2] == full_v_bytes); peer ranks have compact_spec=None and read compacted scratch.
     last_sc_off = op.compact_spec[2] if (op.use_segmented_dma and op.compact_spec is not None) else None
     _run_on_aux_scratch_views(
         op, source, compact_buf,
@@ -5961,8 +5967,7 @@ class DS41AttentionWeightGatherer:
                 woa_sc_out=woa_sc_out,
                 woa_packed=woa_w2_packed,
                 wob_packed=False,
-                pack_bufs=pack_bufs,
-                extra_raw_bufs=extra_raw,
+                woa_pack_bufs=(*pack_bufs, *extra_raw),
                 static_wob=static_wob,
                 woa_waited=woa_waited,
             )
@@ -6326,6 +6331,24 @@ class _BoundLayerWeightGather(DS41AttentionWeightGatherer):
         self.all_wob_replicated = bool(
             self._cur.static_wob is not None
             and (self._nxt is None or self._nxt.static_wob is not None)
+        )
+
+    def functional(self, *, session=None):
+        raise TypeError(
+            "_BoundLayerWeightGather is a per-layer forward facade; "
+            "call functional() on the parent DS41AttentionWeightGatherer"
+        )
+
+    def register_parallel(self, session) -> None:
+        raise TypeError(
+            "_BoundLayerWeightGather is a per-layer forward facade; "
+            "call register_parallel() on the parent DS41AttentionWeightGatherer"
+        )
+
+    def bind_layer(self, cur_layer: int, next_layer: int | None = None, **kwargs):
+        raise TypeError(
+            "_BoundLayerWeightGather is already bound to a layer pair; "
+            "call bind_layer() on the parent DS41AttentionWeightGatherer"
         )
 
     def _layer_slot(self, layer_index: int) -> _BoundLayerSlot:

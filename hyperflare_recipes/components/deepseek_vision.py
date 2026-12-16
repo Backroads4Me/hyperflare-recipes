@@ -673,13 +673,23 @@ class VisionState:
                 num_warps=4,
             )
             return
-        tokens = tokens_full if row_indices is None else torch.index_select(tokens_full, 0, row_indices)
+        if rows == 0 or tokens_full.numel() == 0:
+            return
+        if row_indices is None:
+            tokens = tokens_full
+            in_bounds = None
+        else:
+            safe_rows = row_indices.clamp(0, tokens_full.numel() - 1)
+            tokens = torch.index_select(tokens_full, 0, safe_rows)
+            in_bounds = (row_indices >= 0) & (row_indices < tokens_full.numel())
         is_vision = tokens >= self.token_base
+        if in_bounds is not None:
+            is_vision = is_vision & in_bounds
         if not torch.compiler.is_compiling() and not bool(is_vision.any()):
             return
         slot = self.feature_slot.long().clamp(0, self.arena.shape[0] - 1)
         index = (
-            indices_full if row_indices is None else torch.index_select(indices_full, 0, row_indices)
+            indices_full if row_indices is None else torch.index_select(indices_full, 0, safe_rows)
         ).long().clamp(0, self.arena.shape[1] - 1)
         value = torch.where(
             (tokens == self.feature_token)[:, None],

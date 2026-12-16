@@ -47,10 +47,17 @@ from hyperflare_recipes.components.weight_gather import (
     WeightGatherCapabilities,
     WeightGatherPolicy,
     _WeightGatherOp,
+    _exec_gather,
+    _extract_ds41_shard_views,
     _precompact_wob_config,
+    _prepack_pair_u8,
     _resolve_runtime_capabilities,
     _run_on_aux_scratch_views_dma_only,
+    _weight_dma_gather_unpack_qb_views,
+    _weight_dma_gather_unpack_woa_views,
     _weight_dma_unpack_wob_views_on_aux,
+    full_ds41_attention_template,
+    is_gatherable_ds41_attention,
     reconstruct_ds41_attention_asymmetric_packed,
     reconstruct_ds41_attention_from_rank_shards,
     reconstruct_ds41_attention_scratch_views,
@@ -832,6 +839,248 @@ def test_bound_layer_weight_gather_copies_policy_and_runs_inherited_paths(monkey
     assert unpack_woa_calls[-1][17] == 0
     assert unpack_woa_calls[-1][-1] is False
 
+    # Preparation-time methods fail closed on _BoundLayerWeightGather with a clear TypeError.
+    with pytest.raises(TypeError, match="parent DS41AttentionWeightGatherer"):
+        bound.functional(session=None)
+    with pytest.raises(TypeError, match="parent DS41AttentionWeightGatherer"):
+        bound.register_parallel(None)
+    with pytest.raises(TypeError, match="parent DS41AttentionWeightGatherer"):
+        bound.bind_layer(0)
+
+
+def test_segmented_dma_views_last_sc_offset_rank0_and_last_rank_cpu():
+    """Verify segmented-DMA last_sc_offset_bytes contract on both peer rank 0 and last rank W-1."""
+    shards, cfg, ref = _make_synthetic_ds41_shards(
+        world=3, num_heads=5, o_groups=5, seed=53
+    )
+    g = DS41AttentionWeightGatherer._build_geometry(shards[0], cfg, 3)
+    rank_views = [_extract_ds41_shard_views(attn, g) for attn in shards]
+
+    qb_uncompacted = [_prepack_pair_u8(rv[0], rv[1]) for rv in rank_views]
+    woa_uncompacted = [_prepack_pair_u8(rv[2], rv[3]) for rv in rank_views]
+
+    last_qb_v = (g.full_q_rows - 2 * g.local_q_rows) * g.q_lora_rank
+    full_qb_v = g.local_q_rows * g.q_lora_rank
+    last_qb_s = (g.full_q_m_tiles - 2 * g.local_q_m_tiles) * g.q_k_tiles * 512
+    qb_spec = ("pair_prefix", last_qb_v, full_qb_v, last_qb_s)
+
+    last_woa_v = (g.o_groups - 2 * g.local_groups) * g.o_lora_rank * g.group_width
+    full_woa_v = g.local_groups * g.o_lora_rank * g.group_width
+    last_woa_s = (
+        (g.o_groups - 2 * g.local_groups) * g.wo_a_m_tiles * g.wo_a_k_tiles * 512
+    )
+    woa_spec = ("pair_prefix", last_woa_v, full_woa_v, last_woa_s)
+
+    def _poisoned_compacted(
+        uncompacted_u8: torch.Tensor, spec: tuple[str, int, int, int]
+    ) -> torch.Tensor:
+        _, lv, fv, ls = spec
+        buf = torch.full_like(uncompacted_u8, 0xA5)
+        buf[:lv].copy_(uncompacted_u8[:lv])
+        buf[lv : lv + ls].copy_(uncompacted_u8[fv : fv + ls])
+        return buf.view(torch.bfloat16)
+
+    qb_compacted_last = _poisoned_compacted(qb_uncompacted[2], qb_spec)
+    woa_compacted_last = _poisoned_compacted(woa_uncompacted[2], woa_spec)
+
+    for rank in (0, 2):
+        releases = []
+        seg_calls = []
+
+        class _StubSegRuntime:
+            def __init__(
+                self, r: int, peer_views: tuple[torch.Tensor, ...], expected_spec
+            ):
+                self.rank = r
+                self.world_size = 3
+                self._peer_views = peer_views
+                self._expected_spec = expected_spec
+
+            def all_gather_to_scratch(
+                self, src_bf16, *, plan, shard_bytes_per_rank=None
+            ):
+                assert self.rank == 0
+                assert src_bf16.data_ptr() == self._peer_views[0].data_ptr()
+                return self._peer_views
+
+            def all_gather_segments_to_scratch(
+                self,
+                segments,
+                *,
+                shard_shape,
+                dtype,
+                plan,
+                shard_bytes_per_rank=None,
+                local_view=None,
+            ):
+                assert self.rank == 2
+                _, lv, fv, ls = self._expected_spec
+                assert len(segments) == 2
+                assert segments[0].numel() == lv and segments[1].numel() == ls
+                assert local_view is not None
+                seg_calls.append((lv, fv, ls))
+                # Matches b12x pcie_dma.py: views[rank] is uncompacted local_view=src_bf16.
+                return (self._peer_views[0], self._peer_views[1], local_view)
+
+            def release_all_gather_scratch(self, *, plan):
+                releases.append(plan)
+
+        # 1. q_b segmented DMA views3
+        qb_peer_views = (
+            qb_uncompacted[0].view(torch.bfloat16),
+            qb_uncompacted[1].view(torch.bfloat16),
+            qb_compacted_last,
+        )
+        qb_rt = _StubSegRuntime(rank, qb_peer_views, qb_spec)
+        qb_src = qb_uncompacted[rank].view(torch.bfloat16)
+        qb_op = _WeightGatherOp(
+            SimpleNamespace(
+                runtime=qb_rt, plan="qb_plan", single=False, dma=True, pcie=True
+            ),
+            tuple(qb_src.shape),
+            (3, *qb_src.shape),
+            compact_spec=qb_spec if rank == 2 else None,
+            use_segmented_dma=True,
+        )
+        qb_v_out = torch.empty(
+            (g.full_q_rows, g.q_lora_rank), dtype=torch.float8_e4m3fn
+        )
+        qb_s_out = torch.empty(
+            (1, g.full_q_m_tiles, g.q_k_tiles, 32, 4, 4), dtype=torch.uint8
+        )
+        tok = torch.zeros((1,), dtype=torch.int32)
+        _weight_dma_gather_unpack_qb_views(
+            qb_src,
+            None,
+            qb_v_out,
+            qb_s_out,
+            tok,
+            [],
+            qb_op.handle,
+            3,
+            g.full_q_rows,
+            g.local_q_rows,
+            g.q_lora_rank,
+            g.full_q_m_tiles,
+            g.local_q_m_tiles,
+            g.q_k_tiles,
+            0,
+            -1,
+            -1,
+            True,
+        )
+        assert torch.equal(qb_v_out.view(torch.uint8), ref["qb_vals"])
+        assert torch.equal(qb_s_out.permute(3, 4, 1, 5, 2, 0), ref["qb_sc"])
+
+        # 2. wo_a segmented DMA views3
+        woa_peer_views = (
+            woa_uncompacted[0].view(torch.bfloat16),
+            woa_uncompacted[1].view(torch.bfloat16),
+            woa_compacted_last,
+        )
+        woa_rt = _StubSegRuntime(rank, woa_peer_views, woa_spec)
+        woa_src = woa_uncompacted[rank].view(torch.bfloat16)
+        woa_op = _WeightGatherOp(
+            SimpleNamespace(
+                runtime=woa_rt, plan="woa_plan", single=False, dma=True, pcie=True
+            ),
+            tuple(woa_src.shape),
+            (3, *woa_src.shape),
+            compact_spec=woa_spec if rank == 2 else None,
+            use_segmented_dma=True,
+        )
+        woa_v_out = torch.empty(
+            (g.o_groups, g.o_lora_rank, g.group_width), dtype=torch.float8_e4m3fn
+        )
+        woa_s_out = torch.empty(
+            (g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4), dtype=torch.uint8
+        )
+        _weight_dma_gather_unpack_woa_views(
+            woa_src,
+            None,
+            woa_v_out,
+            woa_s_out,
+            tok,
+            [],
+            woa_op.handle,
+            3,
+            g.o_groups,
+            g.local_groups,
+            g.o_lora_rank,
+            g.group_width,
+            g.wo_a_m_tiles,
+            g.wo_a_k_tiles,
+            0,
+            -1,
+            -1,
+            True,
+        )
+        assert torch.equal(
+            woa_v_out.permute(1, 2, 0).view(torch.uint8), ref["woa_vals"]
+        )
+        assert torch.equal(woa_s_out.permute(3, 4, 1, 5, 2, 0), ref["woa_sc"])
+        assert releases == ["qb_plan", "woa_plan"]
+        assert len(seg_calls) == (2 if rank == 2 else 0)
+
+
+def test_exec_gather_fails_closed_when_compact_buf_missing():
+    src = torch.zeros((16,), dtype=torch.bfloat16)
+    dst = torch.zeros((48,), dtype=torch.bfloat16)
+    op = _WeightGatherOp(
+        SimpleNamespace(runtime=None, plan=None, single=True),
+        (16,),
+        (48,),
+        compact_spec=("pair_prefix", 8, 16, 4),
+        use_segmented_dma=False,
+    )
+    with pytest.raises(RuntimeError, match="requires compact_buf"):
+        _exec_gather(op, src, dst, compact_buf=None)
+
+
+def test_is_gatherable_ds41_attention_and_full_template_cpu():
+    shards, cfg, _ = _make_synthetic_ds41_shards(
+        world=3, num_heads=5, o_groups=5, seed=61
+    )
+    assert is_gatherable_ds41_attention([]) is False
+    assert is_gatherable_ds41_attention(["not-a-dict"]) is False
+    assert is_gatherable_ds41_attention([{"q_b": None, "output": None}]) is False
+    assert is_gatherable_ds41_attention([shards[0]]) is True
+    assert is_gatherable_ds41_attention([SimpleNamespace(attention=shards[0])]) is True
+
+    # Default allocation (examples=None) and shared examples reuse.
+    tpl = full_ds41_attention_template(shards[0], cfg, device=torch.device("cpu"))
+    assert tuple(tpl["q_b_full"].weight.values.shape) == (5 * 128, 128)
+    assert torch.all(tpl["q_b_full"].weight.scale_mma.view(torch.uint8) == 127)
+    out_full = tpl["output_full"]
+    assert out_full.groups == 5
+    assert out_full.group_width == 128
+    assert out_full.rank == 128
+    assert out_full.hidden == 256
+    assert out_full.sfb_k_replicated is False
+    assert tuple(out_full.wo_a.values.shape) == (128, 128, 5)
+    assert tuple(out_full.wo_b.values.shape) == (256, 5 * 128)
+    assert torch.all(out_full.wo_a.scale_mma.view(torch.uint8) == 127)
+    assert torch.all(out_full.wo_b.scale_mma.view(torch.uint8) == 127)
+
+    examples: dict[str, torch.Tensor] = {}
+    tpl_a = full_ds41_attention_template(
+        shards[0], cfg, device=torch.device("cpu"), examples=examples
+    )
+    examples_after_a = len(examples)
+    assert examples_after_a >= 6
+    tpl_b = full_ds41_attention_template(
+        shards[0], cfg, device=torch.device("cpu"), examples=examples
+    )
+    assert len(examples) == examples_after_a
+    assert (
+        tpl_a["q_b_full"].weight.values.data_ptr()
+        == tpl_b["q_b_full"].weight.values.data_ptr()
+    )
+    assert (
+        tpl_a["output_full"].wo_b.values.data_ptr()
+        == tpl_b["output_full"].wo_b.values.data_ptr()
+    )
+
 
 def test_start_wob_static_wob_woa_w2_zero_orders_and_unpacks_on_main(monkeypatch):
     monkeypatch.setattr(weight_gather, "PreparedGatherShards", _CpuStubGatherShards)
@@ -898,6 +1147,53 @@ def test_start_wob_static_wob_woa_w2_zero_orders_and_unpacks_on_main(monkeypatch
     bufs = gatherer.wait_wob(pending, [dep2])
     assert len(bufs) == 2
     assert events == [("order_after", 2, [dep2])]
+
+    # When static_wob is set and woa_w2_groups > 0, pack_bufs/extra_raw route into woa_pack_bufs
+    # so raw_woa_buffers keeps them alive for finish_wo_a_only/finish_wo_only as well as wait_wob.
+    shards3, cfg3, _ = _make_synthetic_ds41_shards(
+        world=3, num_heads=5, o_groups=5, seed=37
+    )
+    gatherer3 = DS41AttentionWeightGatherer(
+        [shards3[0]],
+        cfg3,
+        world_size=3,
+        runtime=_make_stub_dma_runtime(world=3, rank=0),
+        coordinator=None,
+        session=None,
+        name="static_wob_w2_nonzero",
+        device=torch.device("cpu"),
+        replicated_wob={0: shards3[0]["output"].wo_b},
+    )
+    assert gatherer3.woa_w2_groups > 0
+    gatherer3.use_aux_stream = True
+    gatherer3.stream_handle = 6543
+    fake_pack = torch.zeros((4,), dtype=torch.uint8)
+    fake_w2 = torch.zeros((3, 8), dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        gatherer3,
+        "_launch_group",
+        lambda *a, **kw: ({"woa_vals_w2": (fake_w2,)}, {"woa_w2"}, (fake_pack,)),
+    )
+    p_qb_woa3 = PendingDS41QbWoaGather(
+        layer_index=0,
+        qb_vals_bufs=(),
+        qb_sc_bufs=(),
+        woa_vals_bufs=(raw_woa,),
+        woa_sc_bufs=(),
+        done_ev=gatherer3._ev_qb_woa_done[0],
+        woa_packed=True,
+    )
+    pending3 = gatherer3.start_wob(
+        0, [dep], channel_token=tok, pending_qb_woa=p_qb_woa3
+    )
+    assert pending3.woa_waited is False
+    assert pending3.pack_bufs == ()
+    assert pending3.extra_raw_bufs == ()
+    assert any(t is fake_pack for t in pending3.woa_pack_bufs)
+    assert any(t is raw_woa for t in pending3.woa_pack_bufs)
+    assert any(t is fake_pack for t in pending3.raw_woa_buffers)
+    assert any(t is raw_woa for t in pending3.raw_woa_buffers)
+    assert any(t is fake_w2 for t in pending3.raw_woa_buffers)
 
 
 @pytest.mark.parametrize(
@@ -1232,6 +1528,36 @@ def test_vision_inputs_and_state_persistence_and_inject_validation(monkeypatch):
         emb_rows_3d_s1,
         torch.tensor([[[11] * 4], [[3] * 4]], dtype=torch.bfloat16),
     )
+
+    # Fallback matches _vision_inject_kernel on negative/OOB row_indices and empty inputs.
+    oob_rows = torch.tensor([-1, 1, 3, 99], dtype=torch.int64)
+    emb_oob_2d = torch.full((4, 4), 7, dtype=torch.bfloat16)
+    state.inject_rows(req_inputs, emb_oob_2d, oob_rows)
+    assert torch.equal(
+        emb_oob_2d,
+        torch.tensor([[7] * 4, [3] * 4, [7] * 4, [7] * 4], dtype=torch.bfloat16),
+    )
+
+    emb_oob_3d = torch.full((4, 2, 4), 7, dtype=torch.bfloat16)
+    state.inject_rows(req_inputs, emb_oob_3d, oob_rows)
+    assert torch.equal(emb_oob_3d, emb_oob_2d[:, None, :].expand(-1, 2, -1))
+
+    emb_all_oob = torch.full((2, 4), 5, dtype=torch.bfloat16)
+    state.inject_rows(req_inputs, emb_all_oob, torch.tensor([-2, 3], dtype=torch.int64))
+    assert torch.equal(emb_all_oob, torch.full((2, 4), 5, dtype=torch.bfloat16))
+
+    emb_empty_rows = torch.empty((0, 4), dtype=torch.bfloat16)
+    state.inject_rows(req_inputs, emb_empty_rows, torch.empty((0,), dtype=torch.int64))
+    empty_inputs = SimpleNamespace(
+        token_ids=torch.empty((0,), dtype=torch.int64),
+        row_slot_ids=req_inputs.row_slot_ids,
+        row_generations=req_inputs.row_generations,
+    )
+    emb_empty_toks = torch.full((2, 4), 9, dtype=torch.bfloat16)
+    state.inject_rows(
+        empty_inputs, emb_empty_toks, torch.tensor([0, 1], dtype=torch.int64)
+    )
+    assert torch.equal(emb_empty_toks, torch.full((2, 4), 9, dtype=torch.bfloat16))
 
     # _inject_impl validates row_indices and embedding row counts.
     with pytest.raises(ValueError, match="do not match token_ids count"):
