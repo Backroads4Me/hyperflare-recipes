@@ -27,10 +27,16 @@ mismatches when loading rank-0 compiled forwards on ranks ``1..TP-1``.
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import weakref
 
 import torch
+
+try:
+    import cuda.bindings.driver as _cu_driver
+except ImportError:
+    _cu_driver = None
 
 from b12x.gemm.blockscaled import MXFP8LinearWeight
 try:
@@ -83,6 +89,111 @@ _HANDLES = itertools.count(1)
 _OWNERS: weakref.WeakValueDictionary[int, object] = weakref.WeakValueDictionary()
 _LOGGED_REJECTIONS: set[str] = set()
 _LOGGED_ACTIVATIONS: set[tuple] = set()
+_VALID_W4A8_WEIGHT_PACKS: tuple[str, ...] = ("standard", "canonical_presplit")
+
+
+def _resolve_w4a8_weight_pack(val) -> str | None:
+    """Extract and validate ``val.weight_pack`` (defaulting to ``'standard'`` when absent)."""
+    raw = getattr(val, "weight_pack", "standard")
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    return norm if norm in _VALID_W4A8_WEIGHT_PACKS else None
+
+
+def _fn_accepts_kwarg(fn, name: str) -> bool:
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+        return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        return False
+
+
+def supports_w4a8_canonical_presplit() -> bool:
+    """Return True when active b12x exposes W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT and weight_pack kwargs."""
+    if not _HAS_PERSISTENT_MOE:
+        return False
+    try:
+        from b12x.moe import fused_moe as _fused_moe
+    except ImportError:
+        _fused_moe = None
+    try:
+        from b12x.moe import persistent as _persistent
+    except ImportError:
+        _persistent = None
+    has_const = bool(
+        (_fused_moe is not None and hasattr(_fused_moe, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT"))
+        or (_persistent is not None and hasattr(_persistent, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT"))
+    )
+    if not has_const:
+        return False
+    return all(
+        _fn_accepts_kwarg(fn, "weight_pack")
+        for fn in (
+            compile_w4a8_persistent_ffn,
+            launch_w4a8_persistent_ffn,
+            compile_w4a8_persistent_layer,
+            launch_w4a8_persistent_layer,
+        )
+    )
+
+
+def _weight_pack_kwargs(fn, weight_pack: str) -> dict[str, str]:
+    """Return ``{'weight_pack': weight_pack}`` if accepted, or fail closed on unsupported canonical_presplit."""
+    if _fn_accepts_kwarg(fn, "weight_pack"):
+        return {"weight_pack": weight_pack}
+    if weight_pack != "standard":
+        raise ValueError(
+            f"W4A8 weight_pack={weight_pack!r} requires a FlashInfer/b12x build with "
+            "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT and weight_pack support"
+        )
+    return {}
+
+
+def select_pool_workspace_owner(layers):
+    """Return the full-layer megakernel needing the largest forward-local ``pool0`` workspace."""
+    best = None
+    best_nbytes = -1
+    for layer in layers:
+        if not getattr(layer, "cute_megakernel_full_layer", False):
+            continue
+        mega = getattr(layer, "cute_megakernel", None)
+        if mega is None or not getattr(mega, "uses_pool_workspace", False):
+            continue
+        nbytes = int(mega.workspace_nbytes)
+        if nbytes > best_nbytes:
+            best = mega
+            best_nbytes = nbytes
+    return best
+
+
+@torch.library.custom_op("flare::ds41_zero_layer_ws", mutates_args=("workspace",))
+def _zero_layer_ws(workspace: torch.Tensor) -> None:
+    """Zero a forward-local persistent-layer workspace via hardware cudaMemsetAsync."""
+    if (
+        _cu_driver is not None
+        and workspace.is_cuda
+        and workspace.is_contiguous()
+        and workspace.nbytes > 0
+    ):
+        with torch.cuda.device(workspace.device):
+            cu_stream = _cu_driver.CUstream(
+                torch.cuda.current_stream(workspace.device).cuda_stream
+            )
+            res = _cu_driver.cuMemsetD8Async(
+                workspace.data_ptr(), 0, workspace.nbytes, cu_stream
+            )
+        if res[0] != _cu_driver.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuMemsetD8Async failed for layer workspace: {res[0]}")
+        return
+    workspace.zero_()
+
+
+@_zero_layer_ws.register_fake
+def _zero_layer_ws_fake(workspace):
+    pass
 
 
 def _resolve_ffn_regime(tokens: int) -> int:
@@ -340,8 +451,20 @@ def _validate_ffn_weights(
     if inter not in valid_inters:
         return _reject(source.device, tokens, f"intermediate={inter}", tag=tag), 0
     expected_n64 = (inter % 128) == 64
+    weight_pack = _resolve_w4a8_weight_pack(val)
+    if weight_pack == "canonical_presplit" and not supports_w4a8_canonical_presplit():
+        return (
+            _reject(
+                source.device,
+                tokens,
+                "canonical_presplit requires b12x W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT support",
+                tag=tag,
+            ),
+            0,
+        )
     if (
-        bool(getattr(val, "n64_repack", False)) != expected_n64
+        weight_pack is None
+        or bool(getattr(val, "n64_repack", False)) != expected_n64
         or getattr(val, "source_format", None) != "fp4_e8m0_k32"
         or getattr(val, "hidden_size", None) != PERSISTENT_FFN_HIDDEN
         or getattr(val, "num_experts", None) != experts
@@ -352,8 +475,8 @@ def _validate_ffn_weights(
                 source.device,
                 tokens,
                 f"rep fmt={getattr(val, 'source_format', None)} H={getattr(val, 'hidden_size', None)} "
-                f"N={inter} n64={getattr(val, 'n64_repack', None)} E={getattr(val, 'num_experts', None)} "
-                f"layout={getattr(val, 'w13_layout', None)}",
+                f"N={inter} n64={getattr(val, 'n64_repack', None)} pack={getattr(val, 'weight_pack', None)!r} "
+                f"E={getattr(val, 'num_experts', None)} layout={getattr(val, 'w13_layout', None)}",
                 tag=tag,
             ),
             0,
@@ -593,6 +716,15 @@ class PreparedDS41Mxfp4Megakernel:
 
         impl = expert_weights.experts._impl
         rep_val = impl.representation.value
+        weight_pack = _resolve_w4a8_weight_pack(rep_val)
+        if weight_pack is None:
+            raise ValueError(f"unsupported W4A8 weight_pack {getattr(rep_val, 'weight_pack', None)!r}")
+        if weight_pack == "canonical_presplit" and not supports_w4a8_canonical_presplit():
+            raise ValueError(
+                "W4A8 weight_pack='canonical_presplit' requires FlashInfer/b12x with "
+                "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT support"
+            )
+        self.weight_pack = weight_pack
         self.intermediate = int(rep_val.intermediate_size)
         self.w13_rp = rep_val.w13_rp
         self.w2_rp = rep_val.w2_rp
@@ -652,6 +784,7 @@ class PreparedDS41Mxfp4Megakernel:
             self.intermediate,
             self.csf_inline,
             self.cps,
+            self.weight_pack,
         )
         if int(self.device.index or 0) == 0 and act_key not in _LOGGED_ACTIVATIONS:
             _LOGGED_ACTIVATIONS.add(act_key)
@@ -660,7 +793,8 @@ class PreparedDS41Mxfp4Megakernel:
                 f"M={self.tokens} (regime={self.max_rows}) N={self.intermediate} "
                 f"E={self.experts} K={self.top_k} csf_inline={self.csf_inline} "
                 f"cps={self.cps} has_img={self.has_image_mask} "
-                f"has_valid={self.has_valid_tokens} sh_dn_k={self.sh_dn_k_stride}",
+                f"has_valid={self.has_valid_tokens} sh_dn_k={self.sh_dn_k_stride} "
+                f"weight_pack={self.weight_pack}",
                 flush=True,
             )
 
@@ -676,6 +810,7 @@ class PreparedDS41Mxfp4Megakernel:
             use_pdl=self.use_pdl,
             score_func=self.score_func,
             csf_inline=self.csf_inline,
+            **_weight_pack_kwargs(compile_w4a8_persistent_ffn, self.weight_pack),
         )
 
     def _finalize(self):
@@ -738,6 +873,7 @@ class PreparedDS41Mxfp4Megakernel:
             use_pdl=self.use_pdl,
             score_func=self.score_func,
             csf_inline=self.csf_inline,
+            **_weight_pack_kwargs(launch_w4a8_persistent_ffn, self.weight_pack),
         )
 
     def __call__(
@@ -1350,6 +1486,15 @@ class PreparedDS41FullLayerMegakernel:
 
         impl = expert_weights.experts._impl
         rep_val = impl.representation.value
+        weight_pack = _resolve_w4a8_weight_pack(rep_val)
+        if weight_pack is None:
+            raise ValueError(f"unsupported W4A8 weight_pack {getattr(rep_val, 'weight_pack', None)!r}")
+        if weight_pack == "canonical_presplit" and not supports_w4a8_canonical_presplit():
+            raise ValueError(
+                "W4A8 weight_pack='canonical_presplit' requires FlashInfer/b12x with "
+                "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT support"
+            )
+        self.weight_pack = weight_pack
         self.intermediate = int(rep_val.intermediate_size)
         self.w13_rp = rep_val.w13_rp
         self.w2_rp = rep_val.w2_rp
@@ -1412,9 +1557,25 @@ class PreparedDS41FullLayerMegakernel:
             if t is not None:
                 record_numeric_tensor(t)
 
-        self.workspace = _shared_layer_workspace(
-            self.device, session, self.intermediate, self.max_rows, self.oa
+        self.workspace_nbytes = int(
+            persistent_layer_workspace_nbytes(
+                intermediate=self.intermediate,
+                max_rows=self.max_rows,
+                oa=self.oa,
+            )
         )
+        # On TP > 1 (world_size > 1), Push-v2 epochs live in the persistent IPC inbox rather
+        # than in `ws`, and each layer self-resets every control counter and atomic accumulator
+        # before returning. Allocate `ws` once per forward in graph-local `pool0` and zero it
+        # before Layer 0 via `flare::ds41_zero_layer_ws` (hardware `cudaMemsetAsync`),
+        # recovering ~46 MiB/rank of persistent VRAM with zero pool0 growth.
+        self.uses_pool_workspace = bool(self.world_size > 1)
+        if self.uses_pool_workspace:
+            self.workspace = None
+        else:
+            self.workspace = _shared_layer_workspace(
+                self.device, session, self.intermediate, self.max_rows, self.oa
+            )
         self._compiled = None
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
@@ -1432,13 +1593,15 @@ class PreparedDS41FullLayerMegakernel:
             self.oa,
             self.world_size,
             self.csf_inline,
+            self.weight_pack,
         )
         if int(self.device.index or 0) == 0 and act_key not in _LOGGED_ACTIVATIONS:
             _LOGGED_ACTIVATIONS.add(act_key)
             print(
                 f"[DS41-LAYER-MEGA] Activated native CuTe persistent FULL-LAYER megakernel: "
                 f"M={self.tokens} (regime={self.max_rows}) N={self.intermediate} oa={self.oa} "
-                f"TP={self.world_size} E={self.experts} K={self.top_k} csf_inline={self.csf_inline}",
+                f"TP={self.world_size} E={self.experts} K={self.top_k} csf_inline={self.csf_inline} "
+                f"weight_pack={self.weight_pack}",
                 flush=True,
             )
 
@@ -1459,6 +1622,7 @@ class PreparedDS41FullLayerMegakernel:
             world_size=self.world_size,
             fuse_post_mhc=eff_fuse,
             inbox_max_rows=LAYER_MAX_ROWS if self.world_size > 1 else self.max_rows,
+            **_weight_pack_kwargs(compile_w4a8_persistent_layer, self.weight_pack),
             device=int(self.device.index or 0),
         )
 
@@ -1469,6 +1633,12 @@ class PreparedDS41FullLayerMegakernel:
         load_programs(compiled)
         self._compiled = compiled
         self._compiled_fuse_post_mhc = bool(self.fuse_post_mhc)
+
+    def allocate_pool_workspace(self, device: torch.device) -> torch.Tensor:
+        """Allocate a forward-local layer workspace in ``pool0`` and zero it via cudaMemsetAsync."""
+        ws = torch.empty((self.workspace_nbytes,), dtype=torch.uint8, device=device)
+        _zero_layer_ws(ws)
+        return ws
 
     def functional(self, *, session=None):
         del session
@@ -1543,6 +1713,7 @@ class PreparedDS41FullLayerMegakernel:
             rank=self.rank,
             world_size=self.world_size,
             inbox_max_rows=LAYER_MAX_ROWS if self.world_size > 1 else self.max_rows,
+            **_weight_pack_kwargs(launch_w4a8_persistent_layer, self.weight_pack),
             compiled=compiled,
         )
 
@@ -1568,6 +1739,7 @@ class PreparedDS41FullLayerMegakernel:
         out_qkv_bases=None,
         out_pre_mix: torch.Tensor | None = None,
         token_scale=None,
+        workspace: torch.Tensor | None = None,
     ):
         """Run full-layer tail + fused Post-FFN mHC + next-layer Pre-Attn RMSNorm (+ optional MXFP8 quant)."""
         if token_scale is not None:
@@ -1575,6 +1747,9 @@ class PreparedDS41FullLayerMegakernel:
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
+        ws = self.workspace if workspace is None else workspace
+        if ws is None:
+            ws = self.allocate_pool_workspace(dev)
         combined_out = torch.empty((m, self.hidden), dtype=torch.bfloat16, device=dev)
         resid1 = torch.empty_like(residual)
         ffn_pre = torch.empty((m, 4), dtype=torch.float32, device=dev) if out_pre_mix is None else out_pre_mix
@@ -1629,7 +1804,7 @@ class PreparedDS41FullLayerMegakernel:
                 self.sh_gu_scale_mma,
                 self.sh_dn_vals,
                 self.sh_dn_scale_mma,
-                self.workspace,
+                ws,
                 next_norm,
                 combined_out,
                 resid1,
@@ -1673,7 +1848,7 @@ class PreparedDS41FullLayerMegakernel:
                 self.sh_gu_scale_mma,
                 self.sh_dn_vals,
                 self.sh_dn_scale_mma,
-                self.workspace,
+                ws,
                 next_norm,
                 combined_out,
                 resid1,
@@ -1703,12 +1878,16 @@ class PreparedDS41FullLayerMegakernel:
         num_valid_tokens: torch.Tensor | None = None,
         out=None,
         token_scale=None,
+        workspace: torch.Tensor | None = None,
     ):
         if token_scale is not None:
             raise ValueError("W4A8 persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
+        ws = self.workspace if workspace is None else workspace
+        if ws is None:
+            ws = self.allocate_pool_workspace(dev)
         if out is not None:
             combined_out, resid1, ffn_post, ffn_comb, ffn_pre = out
         else:
@@ -1750,7 +1929,7 @@ class PreparedDS41FullLayerMegakernel:
             self.sh_gu_scale_mma,
             self.sh_dn_vals,
             self.sh_dn_scale_mma,
-            self.workspace,
+            ws,
             combined_out,
             resid1,
             ffn_pre,
