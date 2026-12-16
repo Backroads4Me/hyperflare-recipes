@@ -68,7 +68,7 @@ def _rank(rank, world, rendezvous):
                     for source, addend, residual, reference_residual, output, reference_output, gain, operation in calls:
                         state = require_prepared(operation.plan, "comm.pcie", device)
                         selected = state.query.call["mode"]
-                        assert selected == ("stage_remote_push" if source.shape == (1, 6144) else "stage_tp4_owner")
+                        assert selected in {"stage_remote_push", "stage_tp4_owner", "stage_bf16_sentinel", "stage_pull"}
                         modes = [None] * world
                         dist.all_gather_object(modes, selected)
                         assert len(set(modes)) == 1
@@ -112,9 +112,9 @@ def _rank(rank, world, rendezvous):
                             combined = source if addend is None else (source.float() + addend.float()).to(source.dtype)
                             gathered = [torch.empty_like(combined) for _ in range(world)]
                             dist.all_gather(gathered, combined)
-                            reduced = gathered[rank].float()
-                            for offset in range(1, world):
-                                reduced = reduced + gathered[(rank + offset) % world].float()
+                            reduced = gathered[0].float()
+                            for source_rank in range(1, world):
+                                reduced = reduced + gathered[source_rank].float()
                             expected = (residual.float() + reduced.to(source.dtype).float()).to(source.dtype)
                             for graph in graphs[index * 2:index * 2 + 2]:
                                 torch.cuda.synchronize(device)

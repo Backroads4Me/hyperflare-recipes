@@ -124,6 +124,7 @@ class _DeterministicDecoder:
         self.logit_shape, self.logit_dtype = tuple(scratch.logits.shape), scratch.logits.dtype
         self.hidden_shape = tuple(scratch.hidden.shape)
         self.observed_hidden = torch.empty_like(scratch.hidden)
+        self.observed_token_ids = torch.empty_like(metadata.token_ids)
         self.logits = torch.full_like(scratch.logits, -torch.inf)
         columns = torch.arange(self.logits.shape[0], device="cuda") % metadata.max_query_tokens + 5
         self.logits.scatter_(1, columns[:, None], 8.)
@@ -131,6 +132,7 @@ class _DeterministicDecoder:
     def __call__(self, metadata):
         hidden = torch.ones(self.hidden_shape, device=self.logits.device)
         self.observed_hidden.copy_(hidden)
+        self.observed_token_ids.copy_(metadata.token_ids)
         return hidden, self.logits.clone(), None, None
 
     def release_outputs(self):
@@ -1138,7 +1140,7 @@ def _ordinary_generation_rank(rank, rendezvous):
                     assert torch.equal(records[1], first_records)
                     assert records[0, 0, 5].item() == 2
                     assert records[0, 0, 8].item() == 0
-                    assert metadata.token_ids.cpu()[0].item() == 5
+                    assert decoder.observed_token_ids.cpu()[0].item() == 5
                 state_bytes = {name: (str(value.dtype), tuple(value.shape),
                     value.contiguous().view(torch.uint8).numpy().tobytes()) for name, value in values.items()}
                 gathered = [None] * 4

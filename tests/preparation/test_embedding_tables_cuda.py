@@ -78,6 +78,9 @@ def _rank(rank, sockets, root):
                 records[:, 0, 1].copy_(sequence[0].expand(2))
                 records[:, 0, 4] = -1
                 records[:, 0, 5] = 1
+                records[:, 0, 12] = -1
+                records[:, 0, 15] = 1
+                records[:, 0, 16:] = -1
 
             compiled = compile_forward(forward)
             compiled()
@@ -86,13 +89,14 @@ def _rank(rank, sockets, root):
             with session.capture(), torch.cuda.graph(graph):
                 compiled()
             tables = Tables(geometry, tuple(range(32)), {1: sources}, {1: inputs}, {1: mailbox}, sequence,
-                TensorParallelShard(rank, 4),
+                TensorParallelShard(0, 1),
+                {},
                 torch.arange(6144, device=device))
             catalog = tables.resident_catalog()
             buffers = dict(tables.buffers(), output=output, live_count=count, frame_index=frame,
                 submission_sequence=sequence, completion_records=records)
             # These independent rank lookups do not capture an all-rank readiness reduction.
-            buffers.pop("readiness_timestamps")
+            buffers.pop("readiness_timestamps", None)
             execution = PreparedExecution(device=rank, graphs={"decode": graph}, buffers=buffers,
                 signatures={"decode": GraphSignature("decode", 4, 1, ("engram_1_hashes", "live_count"))},
                 max_active=4, resources=(tables, lookup, compiled, session), export_events=tables.events())

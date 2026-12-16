@@ -60,29 +60,39 @@ def _expected(values, rank, query):
         for value in values:
             bits = value.view(torch.int16)
             bits[bits == 0] = -32768
-    cyclic = []
-    for first in range(4):
-        value = values[first].float()
-        if bulk:
-            value = torch.zeros_like(value) + value
-        for offset in range(1, 4):
-            value = value + values[(first + offset) % 4].float()
-        cyclic.append(value.bfloat16())
-    if bulk or transport == "remote_push_rsag":
+    if bulk:
+        cyclic = []
+        for first in range(4):
+            value = torch.zeros_like(values[first].float()) + values[first].float()
+            for offset in range(1, 4):
+                value = value + values[(first + offset) % 4].float()
+            cyclic.append(value.bfloat16())
         elements = values[0].numel()
         assert elements % 8 == 0
         packs = elements // 8
-        shard = ((packs + 3) // 4 if bulk else packs // 4) * 8
+        shard = ((packs + 3) // 4) * 8
         parts = [cyclic[owner].flatten()[min(elements, owner * shard):
                  elements if owner == 3 else min(elements, (owner + 1) * shard)].clone()
                  for owner in range(4)]
-        if transport == "remote_push_rsag":
-            for owner, part in enumerate(parts):
-                if owner != rank:
-                    bits = part.view(torch.int16)
-                    bits[bits == 0] = -32768
         return torch.cat(parts).view_as(values[0])
-    return cyclic[rank]
+    reduced = values[0].float()
+    for source_rank in range(1, 4):
+        reduced = reduced + values[source_rank].float()
+    reduced = reduced.bfloat16()
+    if transport == "remote_push_rsag":
+        elements = values[0].numel()
+        assert elements % 8 == 0
+        packs = elements // 8
+        shard = (packs // 4) * 8
+        parts = [reduced.flatten()[min(elements, owner * shard):
+                 elements if owner == 3 else min(elements, (owner + 1) * shard)].clone()
+                 for owner in range(4)]
+        for owner, part in enumerate(parts):
+            if owner != rank:
+                bits = part.view(torch.int16)
+                bits[bits == 0] = -32768
+        return torch.cat(parts).view_as(values[0])
+    return reduced
 
 
 def test_collective_oracle_preserves_transport_zero_bits_and_rejects_unknown_transport():
@@ -125,11 +135,10 @@ def test_collective_oracle_preserves_pack_owners_and_cancellation_order(elements
     shard = (packs + 3) // 4 if mode.startswith("bulk_") else packs // 4
     owners = [min(pack // shard, 3) if shard else 3 for pack in range(packs)]
     for rank in range(4):
-        expected = torch.tensor([1 if owner % 2 == 0 else 0 for owner in owners], dtype=torch.bfloat16)
         if mode == "payload_rsag":
-            for index, owner in enumerate(owners):
-                if owner != rank and expected[index] == 0:
-                    expected.view(torch.int16)[index] = -32768
+            expected = torch.ones((packs,), dtype=torch.bfloat16)
+        else:
+            expected = torch.tensor([1 if owner % 2 == 0 else 0 for owner in owners], dtype=torch.bfloat16)
         assert torch.equal(_expected(values, rank, query).view(torch.int16),
                            expected.repeat_interleave(8).view(torch.int16))
 
@@ -228,7 +237,11 @@ def _rank(rank, rendezvous, directory, widths):
                 assert core.export_counts["modules"] > 0
                 exported = {(allocation.address, allocation.nbytes) for allocation in core.allocations
                             if allocation.memory == "peer"}
-                assert exported == set(peer.imported.items())
+                selected_surfaces = {query["surface"] for query in queries.values()}
+                assert exported <= set(peer.imported.items())
+                assert len(exported) >= 3 * len(selected_surfaces)
+                if len(selected_surfaces) >= 2:
+                    assert exported == set(peer.imported.items())
                 worker = bundle.start_executor()
                 names = list(graphs)
                 # Retain both capture epochs while interleaving all capacities.

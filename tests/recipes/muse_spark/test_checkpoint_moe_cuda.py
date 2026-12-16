@@ -78,7 +78,7 @@ def test_checkpoint_moe_e256_tp8_arithmetic(layer, tokens, valid):
     from hyperflare_recipes.recipes.muse_spark.weights import BF16Experts, MuseSparkWeightLoader
 
     checkpoint = Path(os.environ.get("FLARE_MUSE_SPARK_CHECKPOINT", CHECKPOINT))
-    if not checkpoint.is_dir():
+    if not (checkpoint / "model.safetensors.index.json").is_file():
         pytest.skip("Muse Spark checkpoint is unavailable")
     manifest = inspect_indexed_checkpoint(checkpoint)
     prefix = f"model.language_model.layers.{layer}.mlp"

@@ -161,24 +161,27 @@ def _layer_handoff_rank(rank, world, rendezvous):
                         reference_outputs = [[matrix(), matrix()] for _ in range(2)]
                         layers, canonical = [], []
                         for index in range(2):
-                            def attention(source, *, index=index, seen=seen, scratch=scratch, sources=sources):
+                            def attention(source, *, metadata=None, lengths=None, schedule_storage=None,
+                                          index=index, seen=seen, scratch=scratch, sources=sources):
                                 seen[index][0].copy_(source)
                                 scratch.attention.output.copy_(sources[index][0])
                                 return scratch.attention.output
 
-                            def feed_forward(source, *, combine_output=True, index=index, seen=seen, scratch=scratch, sources=sources):
+                            def feed_forward(source, *, metadata=None, combine_output=True, index=index,
+                                             seen=seen, scratch=scratch, sources=sources):
                                 seen[index][1].copy_(source)
                                 if index == 0:
                                     scratch.experts.copy_(sources[index][1])
                                     scratch.shared.output.copy_(sources[index][2])
                                     if not combine_output:
-                                        return scratch.experts
+                                        return scratch.experts, scratch.shared.output
                                     scratch.partial.copy_(scratch.experts.float() + scratch.shared.output.float())
                                     return scratch.partial
                                 scratch.dense.output.copy_(sources[index][1])
                                 return scratch.dense.output
 
                             feed_forward.experts = SimpleNamespace(output_source=scratch.experts)
+                            feed_forward.output_source = scratch.experts
                             weights = SimpleNamespace(input_norm=gains[index * 2],
                                 post_attention_norm=gains[index * 2 + 1], experts=object() if index == 0 else None)
                             layers.append(PreparedDecoderLayer(attention, feed_forward, weights, scratch,
@@ -199,11 +202,18 @@ def _layer_handoff_rank(rank, world, rendezvous):
 
                         def forward(initial=initial, scratch=scratch, layers=layers):
                             scratch.residual.copy_(initial)
-                            update = None
+                            residual, normalized, update = scratch.residual, None, None
                             for layer in layers:
-                                update = layer(layer.normalize(update))
+                                normalized = layer.normalize(residual, update, normalized)
+                                normalized, update = layer(
+                                    normalized,
+                                    residual,
+                                    metadata=None,
+                                    lengths=None,
+                                    schedule_storage=None,
+                                )
                             if update is not None:
-                                scratch.residual.add_(update)
+                                residual.add_(update)
 
                         cases.append((initial, scratch, sources, seen, reference_seen,
                                       reference_outputs, canonical, forward))

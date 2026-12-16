@@ -210,6 +210,100 @@ def _metadata_pack_kernel(
 
 
 @triton.jit
+def _verify_metadata_pack_kernel(
+    Starts,
+    RowSlotIds,
+    ProposalActive,
+    ProposalValid,
+    QueryLimits,
+    ReqStateRows,
+    Tokens,
+    LiveRows,
+    RotaryOffset,
+    SteeringScales,
+    SafeOut,
+    TokenIdsOut,
+    SampleIndicesOut,
+    QueryStartLocOut,
+    StateRowsOut,
+    StartsOut,
+    LengthsOut,
+    RequestsOut,
+    PositionsOut,
+    LiveCountsOut,
+    RotaryOut,
+    SteeringOut,
+    STATE_STRIDE,
+    ROWS: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    WIDTH: tl.constexpr,
+    TOKENS: tl.constexpr,
+    SAMPLE_COLS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    HAS_PROPOSAL_VALID: tl.constexpr,
+    HAS_ROTARY: tl.constexpr,
+    HAS_STEERING: tl.constexpr,
+):
+    """1-warp fused verify-prologue + Metadata.pack() (eliminates separate verify prologue launch)."""
+    r = tl.arange(0, BLOCK_R)
+    in_r = r < ROWS
+    slot = tl.load(RowSlotIds + r, mask=in_r, other=0).to(tl.int64)
+    safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
+    act = tl.load(ProposalActive + r, mask=in_r, other=0) != 0
+    if HAS_PROPOSAL_VALID:
+        act = act & (tl.load(ProposalValid + r, mask=in_r, other=0) != 0)
+    qlen = tl.load(QueryLimits + r, mask=in_r, other=0).to(tl.int32)
+    len_r = tl.where(in_r & act, qlen, 0).to(tl.int32)
+    sr_r = tl.load(ReqStateRows + safe * STATE_STRIDE, mask=in_r, other=0).to(tl.int64)
+    start_r = tl.load(Starts + r, mask=in_r, other=0).to(tl.int64)
+    end_r = tl.cumsum(len_r, axis=0)
+    beg_r = end_r - len_r
+    total_toks = tl.sum(len_r, axis=0)
+
+    tl.store(SafeOut + r, safe, mask=in_r)
+    tl.store(StartsOut + r, start_r, mask=in_r)
+    tl.store(LengthsOut + r, len_r, mask=in_r)
+    tl.store(StateRowsOut + r, tl.where(len_r > 0, sr_r, 0), mask=in_r)
+    tl.store(QueryStartLocOut + r + 1, end_r, mask=in_r)
+    tl.store(QueryStartLocOut, 0)
+    live_n = tl.minimum(tl.maximum(tl.load(LiveRows).to(tl.int32), 0), ROWS)
+    tl.store(LiveCountsOut, total_toks)
+    tl.store(LiveCountsOut + 1, live_n)
+    for c in tl.static_range(SAMPLE_COLS):
+        s_idx = tl.minimum(tl.maximum(beg_r + c, 0), TOKENS - 1).to(tl.int64)
+        tl.store(SampleIndicesOut + r * SAMPLE_COLS + c, s_idx, mask=in_r)
+
+    t = tl.arange(0, BLOCK_T)
+    in_t = t < TOKENS
+    req_t = tl.full((BLOCK_T,), ROWS - 1, tl.int64)
+    beg_t = tl.full((BLOCK_T,), 0, tl.int32)
+    cur_beg = tl.full((), 0, tl.int32)
+    for r_i in range(ROWS):
+        l_i = tl.sum(tl.where(r == r_i, len_r, 0), axis=0)
+        cur_end = cur_beg + l_i
+        hit = (t >= cur_beg) & (t < cur_end)
+        req_t = tl.where(hit, r_i, req_t)
+        beg_t = tl.where(hit, cur_beg, beg_t)
+        cur_beg = cur_end
+    live = in_t & (t < total_toks)
+    col_t = (t - beg_t).to(tl.int64)
+    st_t = tl.load(Starts + req_t, mask=live, other=0).to(tl.int64)
+    pos_t = tl.where(live, st_t + col_t, -1)
+    tok_idx = tl.minimum(tl.maximum(req_t * WIDTH + col_t, 0), ROWS * WIDTH - 1)
+    tok_t = tl.where(live, tl.load(Tokens + tok_idx, mask=live, other=0).to(tl.int64), 0)
+    tl.store(RequestsOut + t, req_t, mask=in_t)
+    tl.store(PositionsOut + t, pos_t, mask=in_t)
+    tl.store(TokenIdsOut + t, tok_t, mask=in_t)
+    if HAS_ROTARY:
+        rot_t = tl.load(RotaryOffset + req_t, mask=live, other=0).to(tl.int64)
+        tl.store(RotaryOut + t, tl.where(pos_t >= 0, pos_t + rot_t, -1), mask=in_t)
+    if HAS_STEERING:
+        sc = tl.load(SteeringScales + req_t, mask=in_t, other=0.0)
+        tl.store(SteeringOut + t, tl.where(pos_t >= 0, sc, 0.0), mask=in_t)
+
+
+@triton.jit
 def _metadata_pack_pages_kernel(
     SrcPages,
     RowIndices,
@@ -721,11 +815,15 @@ class Metadata:
             and (rotary_offset is None or rotary_offset.is_contiguous())
             and (
                 steering_scales is None
-                or (steering_scales.ndim == 1 and steering_scales.shape[0] >= rows and steering_scales.is_contiguous())
+                or (
+                    steering_scales.ndim == 1
+                    and steering_scales.dtype == torch.float32
+                    and steering_scales.shape[0] >= rows
+                    and steering_scales.is_contiguous()
+                )
             )
         )
         if can_fuse:
-            blocks = pages.shape[1]
             token_ids = torch.empty((token_capacity,), dtype=torch.int64, device=device)
             sample_indices = torch.empty((sample_count,), dtype=torch.int64, device=device)
             query_start_loc = torch.empty((rows + 1,), dtype=torch.int32, device=device)
@@ -774,30 +872,9 @@ class Metadata:
                 HAS_STEERING=steering_scales is not None,
                 num_warps=1,
             )
-            packed_pages = torch.empty((rows, blocks), dtype=torch.int32, device=device)
-            token_pages = (
-                torch.empty((token_capacity, blocks), dtype=torch.int32, device=device) if rows > 1 else packed_pages
+            packed_pages, token_pages = cls._pack_pages_fused(
+                pages, page_row_indices, request, rows, token_capacity
             )
-            grid_rows = rows + (token_capacity if rows > 1 else 0)
-            torch.library.wrap_triton(_metadata_pack_pages_kernel)[(triton.cdiv(blocks, 256), grid_rows)](
-                pages,
-                request if page_row_indices is None else page_row_indices,
-                request,
-                request,
-                packed_pages,
-                token_pages,
-                pages.stride(0),
-                BLOCKS=blocks,
-                ROWS=rows,
-                HAS_ROW_INDICES=page_row_indices is not None,
-                HAS_ACTIVE_MASK=False,
-                WRITE_TOKEN_PAGES=rows > 1,
-                BLOCK_B=256,
-                num_warps=4,
-            )
-            if rows == 1:
-                packed_pages = torch.ops.flare.snapshot(packed_pages)
-                token_pages = packed_pages.expand(token_capacity, -1)
             return cls(
                 token_ids,
                 sample_indices,
@@ -848,6 +925,210 @@ class Metadata:
         return replace(
             packed,
             rotary_positions=torch.where(positions >= 0, positions + rotary_offset[request], -1)[:, None],
+        )
+
+    @staticmethod
+    def _pack_pages_fused(
+        pages: torch.Tensor,
+        page_row_indices: torch.Tensor | None,
+        request: torch.Tensor,
+        rows: int,
+        token_capacity: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather per-row and per-token page tables for fused metadata packing."""
+        device = pages.device
+        blocks = pages.shape[1]
+        packed_pages = torch.empty((rows, blocks), dtype=torch.int32, device=device)
+        token_pages = (
+            torch.empty((token_capacity, blocks), dtype=torch.int32, device=device) if rows > 1 else packed_pages
+        )
+        grid_rows = rows + (token_capacity if rows > 1 else 0)
+        torch.library.wrap_triton(_metadata_pack_pages_kernel)[(triton.cdiv(blocks, 256), grid_rows)](
+            pages,
+            request if page_row_indices is None else page_row_indices,
+            request,
+            request,
+            packed_pages,
+            token_pages,
+            pages.stride(0),
+            BLOCKS=blocks,
+            ROWS=rows,
+            HAS_ROW_INDICES=page_row_indices is not None,
+            HAS_ACTIVE_MASK=False,
+            WRITE_TOKEN_PAGES=rows > 1,
+            BLOCK_B=256,
+            num_warps=4,
+        )
+        if rows == 1:
+            packed_pages = torch.ops.flare.snapshot(packed_pages)
+            token_pages = packed_pages.expand(token_capacity, -1)
+        return packed_pages, token_pages
+
+    @classmethod
+    def pack_verify(
+        cls,
+        starts,
+        row_slots,
+        proposal_active,
+        proposal_valid,
+        query_limits,
+        request_state_rows,
+        capacity: int,
+        pages,
+        tokens,
+        live_rows,
+        *,
+        token_capacity,
+        sample_count=None,
+        max_query_tokens=None,
+        rotary_offset=None,
+        steering_scales=None,
+    ):
+        """Fused verify-prologue and metadata packing in one single-warp Triton launch."""
+        if tokens.ndim != 2:
+            raise ValueError("packed tokens must be a 2D [rows, width] tensor")
+        rows, width = tokens.shape
+        if rows < 1 or width < 1 or type(token_capacity) is not int or token_capacity < 1:
+            raise ValueError("packed metadata requires positive row, token, and input capacities")
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("packed verify request capacity must be a positive integer")
+        if rotary_offset is not None and tuple(rotary_offset.shape) != (rows,):
+            raise ValueError("packed rotary offsets require one value per row")
+        sample_count = rows if sample_count is None else sample_count
+        if type(sample_count) is not int or sample_count < 1 or sample_count % rows:
+            raise ValueError("packed sample capacity must contain an equal positive number of columns per row")
+        query_capacity = (
+            (token_capacity + rows - 1) // rows if max_query_tokens is None else max_query_tokens
+        )
+        if type(query_capacity) is not int or query_capacity < 1:
+            raise ValueError("per-request query capacity must be a positive integer")
+        sample_cols = sample_count // rows
+        if rows > 64 or token_capacity > 96 or sample_cols > 16:
+            raise ValueError("Metadata.pack_verify supports rows <= 64, token_capacity <= 96, and sample_cols <= 16")
+        if (
+            starts.ndim != 1
+            or starts.shape[0] < rows
+            or row_slots.ndim != 1
+            or row_slots.shape[0] < rows
+            or proposal_active.ndim != 1
+            or proposal_active.shape[0] < rows
+            or query_limits.ndim != 1
+            or query_limits.shape[0] < rows
+            or (proposal_valid is not None and (proposal_valid.ndim != 1 or proposal_valid.shape[0] < rows))
+            or live_rows.numel() < 1
+        ):
+            raise ValueError("packed verify row inputs must cover all rows")
+        if pages.ndim != 2 or pages.shape[0] < capacity or pages.stride(1) != 1:
+            raise ValueError("packed verify pages must be a 2D row-major tensor covering request capacity")
+        if request_state_rows.ndim != 2 or request_state_rows.shape[0] < capacity or request_state_rows.shape[1] < 1:
+            raise ValueError("packed verify request_state_rows must be a 2D tensor covering request capacity")
+        if not (
+            starts.is_contiguous()
+            and row_slots.is_contiguous()
+            and proposal_active.is_contiguous()
+            and query_limits.is_contiguous()
+            and tokens.is_contiguous()
+            and live_rows.is_contiguous()
+            and (proposal_valid is None or proposal_valid.is_contiguous())
+            and (rotary_offset is None or rotary_offset.is_contiguous())
+        ):
+            raise ValueError("Metadata.pack_verify requires contiguous row and token inputs")
+        if steering_scales is not None and (
+            steering_scales.ndim != 1
+            or steering_scales.dtype != torch.float32
+            or steering_scales.shape[0] < rows
+            or not steering_scales.is_contiguous()
+        ):
+            raise ValueError("steering_scales must be a contiguous 1D FP32 tensor covering all rows")
+        device = tokens.device
+        if device.type != "cuda":
+            raise ValueError("Metadata.pack_verify requires CUDA tensors")
+        required_tensors = (
+            starts,
+            row_slots,
+            proposal_active,
+            query_limits,
+            request_state_rows,
+            pages,
+            live_rows,
+        )
+        optional_tensors = tuple(t for t in (proposal_valid, rotary_offset, steering_scales) if t is not None)
+        if any(t.device != device for t in required_tensors + optional_tensors):
+            raise ValueError("Metadata.pack_verify requires all tensor inputs on the same CUDA device")
+        safe_out = torch.empty((rows,), dtype=torch.int64, device=device)
+        token_ids = torch.empty((token_capacity,), dtype=torch.int64, device=device)
+        sample_indices = torch.empty((sample_count,), dtype=torch.int64, device=device)
+        query_start_loc = torch.empty((rows + 1,), dtype=torch.int32, device=device)
+        state_rows_out = torch.empty((rows,), dtype=torch.int64, device=device)
+        starts_out = torch.empty((rows,), dtype=torch.int64, device=device)
+        lengths_out = torch.empty((rows,), dtype=torch.int32, device=device)
+        request = torch.empty((token_capacity,), dtype=torch.int64, device=device)
+        token_positions = torch.empty((token_capacity,), dtype=torch.int64, device=device)
+        live_counts = torch.empty((2,), dtype=torch.int32, device=device)
+        rotary_out = (
+            torch.empty((token_capacity, 1), dtype=torch.int64, device=device)
+            if rotary_offset is not None
+            else token_positions
+        )
+        steering_out = (
+            torch.empty((token_capacity, 1), dtype=torch.float32, device=device)
+            if steering_scales is not None
+            else token_positions
+        )
+        torch.library.wrap_triton(_verify_metadata_pack_kernel)[(1,)](
+            starts,
+            row_slots,
+            proposal_active,
+            proposal_active if proposal_valid is None else proposal_valid,
+            query_limits,
+            request_state_rows,
+            tokens,
+            live_rows,
+            starts if rotary_offset is None else rotary_offset,
+            starts if steering_scales is None else steering_scales,
+            safe_out,
+            token_ids,
+            sample_indices,
+            query_start_loc,
+            state_rows_out,
+            starts_out,
+            lengths_out,
+            request,
+            token_positions,
+            live_counts,
+            rotary_out,
+            steering_out,
+            request_state_rows.stride(0),
+            ROWS=rows,
+            CAPACITY=capacity,
+            WIDTH=width,
+            TOKENS=token_capacity,
+            SAMPLE_COLS=sample_cols,
+            BLOCK_R=max(16, triton.next_power_of_2(rows)),
+            BLOCK_T=max(16, triton.next_power_of_2(token_capacity)),
+            HAS_PROPOSAL_VALID=proposal_valid is not None,
+            HAS_ROTARY=rotary_offset is not None,
+            HAS_STEERING=steering_scales is not None,
+            num_warps=1,
+        )
+        packed_pages, token_pages = cls._pack_pages_fused(
+            pages, safe_out, request, rows, token_capacity
+        )
+        return cls(
+            token_ids,
+            sample_indices,
+            query_start_loc,
+            state_rows_out,
+            starts_out,
+            lengths_out,
+            request,
+            token_positions,
+            packed_pages,
+            token_pages,
+            live_counts,
+            query_capacity,
+            rotary_positions=rotary_out if rotary_offset is not None else None,
+            steering_scale=steering_out if steering_scales is not None else None,
         )
 
     @staticmethod

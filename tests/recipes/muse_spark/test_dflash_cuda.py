@@ -243,8 +243,10 @@ def test_five_layer_draft_compiled_replay(tmp_path):
             expected_hidden = op.scratch.hidden.clone()
             expected_logits = op.scratch.logits.clone()
             expected_selector = op.selector.projected.clone()
-            head = F.linear(expected_hidden, weights.head).float()
-            transformed = 20 * torch.tanh(head * .17677669529663687 / 20)
+            head = F.linear(expected_hidden, weights.head)
+            gathered = op.scratch.gathered_logits[:, :weights.head.shape[0]]
+            torch.testing.assert_close(gathered, head, rtol=1e-2, atol=1e-3)
+            transformed = 20 * torch.tanh(gathered.float() * .17677669529663687 / 20)
             torch.testing.assert_close(expected_logits, transformed, rtol=0, atol=0)
             coded = F.linear(expected_hidden, weights.draft.selector['projection'])
             torch.testing.assert_close(expected_selector.flatten(0, 1), coded, rtol=0, atol=0)

@@ -313,7 +313,10 @@ with CoreStorage(device=0) as storage:
     graphs, _ = capture_forwards({'sum': forward}, {}, session=Session(), device=source.device,
         stream=torch.cuda.Stream(), pool=storage.graph_pool.id, compile_decoder=False,
         warmup_storage=storage)
-    persistent_warmup = {storage._warmup_pool.id} if storage._warmup_pool is not None else set()
+    persistent_warmup = {
+        pool.id for pool in (storage._warmup_pool, getattr(storage, '_cublas_workspace_pool', None))
+        if pool is not None
+    }
     warmup_pools = storage._preparation_pools - existing - persistent_warmup
     assert storage._warmup_pool is not None
     assert warmup_pools
@@ -495,13 +498,15 @@ def test_transient_retention_reuses_segments_and_rejects_pinned_allocations(mail
             with storage.transient(allow_pinned=True):
                 pass
     pinned = None
-    with pytest.raises(RuntimeError, match="pinned allocation"):
-        with storage.retain_transient_backing():
-            with storage.transient():
-                pinned = torch.empty(block_size, dtype=torch.uint8, device="cuda")
-    del pinned
-    gc.collect()
-    torch.cuda.empty_cache()
+    with storage.retain_transient_backing():
+        try:
+            with pytest.raises(RuntimeError, match="pinned allocation"):
+                with storage.transient():
+                    pinned = torch.empty(block_size, dtype=torch.uint8, device="cuda")
+        finally:
+            del pinned
+            gc.collect()
+            torch.cuda.empty_cache()
     snapshot = storage._snapshot()
     assert snapshot["retained_handles"] == 0
     assert snapshot["retained_reference_bytes"] == 0

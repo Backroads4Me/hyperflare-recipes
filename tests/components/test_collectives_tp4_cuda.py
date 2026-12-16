@@ -48,9 +48,19 @@ def _rank(rank, rendezvous):
                         operation = component(source, output, runtime=runtime, session=session,
                                               coordinator=coordinator, name=f"reduce.{rows}.{dtype}")
                         if rows != 4096:
-                            expected_surface = ("PCIeTwoShotBF16.all_reduce"
-                                if dtype == torch.bfloat16 and 8 <= rows <= 128 else "OneshotAllReduce.all_reduce")
-                            assert operation.plan.query.surface == expected_surface
+                            query = operation.plan.query
+                            if hasattr(query, "alternatives"):
+                                surface = query.alternatives[query.default.implementation]["surface"]
+                                if dtype == torch.bfloat16 and 8 <= rows <= 128:
+                                    assert "twoshot" in query.alternatives
+                                    assert query.alternatives["twoshot"]["surface"] == "PCIeTwoShotBF16.all_reduce"
+                                    assert surface in ("PCIeTwoShotBF16.all_reduce", "OneshotAllReduce.all_reduce")
+                                else:
+                                    assert surface == "OneshotAllReduce.all_reduce"
+                            else:
+                                expected_surface = ("PCIeTwoShotBF16.all_reduce"
+                                    if dtype == torch.bfloat16 and 8 <= rows <= 128 else "OneshotAllReduce.all_reduce")
+                                assert query.surface == expected_surface
                         expected = torch.stack(peers).float().sum(0).to(dtype).to(device)
                         operations.append((source, output, expected, operation))
                     session.tune(show_progress=False)

@@ -4,18 +4,176 @@
 
 """Prepared DeepSeek ViT, spatial aligner, and bounded image feature delivery."""
 
-from dataclasses import dataclass
+import copy
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from ignition.components.vision_delivery import PreparedFeaturePublication
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
+from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.weights import MLPWeights
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
+from ignition.preparation.tensor_metadata import NumericStorage, record_numeric_tensor
+from ignition.preparation.tuning import register_finalizer
+
+BLOCK_WEIGHTS = ("norm1.weight", "attn.wqkv.weight", "attn.wqkv.bias", "attn.wo.weight", "attn.wo.bias",
+                 "norm2.weight", "mlp.w1.weight", "mlp.w2.weight")
+RESIDENT_WEIGHTS = ("vision.patch_embed.proj.weight", "vision.patch_embed.proj.bias", "vision.norm.weight")
+ALIGNER_WEIGHTS = ("aligner.w1.weight", "aligner.w1.bias", "aligner.w2.weight", "aligner.w2.bias")
+VISION_BLOCKS = 32
+
+
+def _full(tensor):
+    return tensor if tensor._base is None else tensor._base
+
+
+def _storage_key(tensor):
+    return (tensor.device, tensor.untyped_storage().data_ptr())
+
+
+def _byte_range(tensor):
+    size = tensor.element_size()
+    start = tensor.storage_offset() * size
+    if tensor.numel() == 0:
+        return start, start
+    span = 1 + sum((dim - 1) * stride for dim, stride in zip(tensor.shape, tensor.stride()))
+    return start, start + span * size
+
+
+def _tensors_alias(first, second) -> bool:
+    if first.numel() == 0 or second.numel() == 0:
+        return False
+    if _storage_key(first) != _storage_key(second):
+        return False
+    a0, a1 = _byte_range(first)
+    b0, b1 = _byte_range(second)
+    return a0 < b1 and b0 < a1
+
+
+def _filter_disjoint_donors(candidates, excluded_scratch):
+    excluded_keys = {_storage_key(_full(tensor)) for tensor in excluded_scratch}
+    donors = []
+    seen = set()
+    for candidate in candidates:
+        full = _full(candidate)
+        key = _storage_key(full)
+        if key in excluded_keys or key in seen:
+            continue
+        seen.add(key)
+        donors.append(full)
+    return donors
+
+
+def staging_example_donors(scratch, block, resident, aligner):
+    block_scratch = (
+        scratch.residual, scratch.normalized, scratch.qkv, scratch.attended, scratch.projected,
+        scratch.mlp.gate_up, scratch.mlp.intermediate, scratch.mlp.output,
+    )
+    # vision.norm is prepared after vision blocks, so resident examples must also stay disjoint from block scratch.
+    resident_scratch = (scratch.patches, scratch.residual, scratch.normalized, *block_scratch)
+    aligner_scratch = (scratch.merged, scratch.aligned, scratch.activated, scratch.output)
+    return (
+        ({"block." + suffix: tensor for suffix, tensor in block.items()},
+         _filter_disjoint_donors(
+             (scratch.merged, scratch.aligned, scratch.activated, scratch.output), block_scratch)),
+        (dict(resident),
+         _filter_disjoint_donors(
+             (scratch.output, scratch.activated, scratch.aligned), resident_scratch)),
+        (dict(aligner),
+         _filter_disjoint_donors(
+             (scratch.mlp.gate_up, scratch.qkv, scratch.mlp.intermediate, scratch.projected, scratch.attended),
+             aligner_scratch)),
+    )
+
+
+def carve_examples(templates, donors, alignment=256, *, used=None):
+    cursors = {} if used is None else used
+    unique_donors = []
+    seen = set()
+    for donor in donors:
+        full = _full(donor)
+        key = _storage_key(full)
+        if key not in seen:
+            seen.add(key)
+            unique_donors.append((key, full))
+
+    views, fresh = {}, 0
+    for role, template in sorted(templates.items(), key=lambda item: -item[1].nbytes):
+        shape, dtype, nbytes = tuple(template.shape), template.dtype, template.nbytes
+        for key, donor in unique_donors:
+            start = -(-cursors.get(key, 0) // alignment) * alignment
+            if donor.is_contiguous() and donor.device == template.device and start + nbytes <= donor.nbytes:
+                flat = donor.reshape(-1).view(torch.uint8)
+                views[role] = flat[start:start + nbytes].view(dtype).view(shape)
+                cursors[key] = start + nbytes
+                break
+        else:
+            views[role] = torch.zeros(shape, dtype=dtype, device=template.device)
+            fresh += nbytes
+    return views, fresh
+
+
+def _validate_staged_examples_disjoint(examples, scratch, block_keys, resident_keys, aligner_keys):
+    role_tensors = []
+    for role in sorted(block_keys):
+        role_tensors.append(("block." + role, examples["vision.staging.block." + role]))
+    for role in sorted(resident_keys):
+        role_tensors.append((role, examples["vision.staging." + role]))
+    for role in sorted(aligner_keys):
+        role_tensors.append((role, examples["vision.staging." + role]))
+
+    for idx, (role_a, tensor_a) in enumerate(role_tensors):
+        for role_b, tensor_b in role_tensors[idx + 1 :]:
+            if _tensors_alias(tensor_a, tensor_b):
+                raise ValueError(
+                    f"vision staging examples {role_a!r} and {role_b!r} alias overlapping storage"
+                )
+
+    scratch_by_role = {
+        "vision.patch_embed.proj.weight": (scratch.patches, scratch.residual),
+        "vision.patch_embed.proj.bias": (scratch.patches, scratch.residual),
+        "vision.norm.weight": (scratch.residual, scratch.normalized),
+        "block.norm1.weight": (scratch.residual, scratch.normalized),
+        "block.attn.wqkv.weight": (scratch.normalized, scratch.qkv),
+        "block.attn.wqkv.bias": (scratch.normalized, scratch.qkv),
+        "block.attn.wo.weight": (scratch.attended, scratch.projected),
+        "block.attn.wo.bias": (scratch.attended, scratch.projected),
+        "block.norm2.weight": (scratch.residual, scratch.normalized),
+        "block.mlp.w1.weight": (scratch.normalized, scratch.mlp.gate_up, scratch.mlp.intermediate, scratch.mlp.output),
+        "block.mlp.w2.weight": (scratch.normalized, scratch.mlp.gate_up, scratch.mlp.intermediate, scratch.mlp.output),
+        "aligner.w1.weight": (scratch.merged, scratch.aligned),
+        "aligner.w1.bias": (scratch.merged, scratch.aligned),
+        "aligner.w2.weight": (scratch.activated, scratch.output),
+        "aligner.w2.bias": (scratch.activated, scratch.output),
+    }
+    for role, tensor in role_tensors:
+        for scratch_tensor in scratch_by_role.get(role, ()):
+            if _tensors_alias(tensor, scratch_tensor):
+                raise ValueError(
+                    f"vision staging example {role!r} aliases its projection input/output scratch storage"
+                )
+
+
+def _projection_with(projection, weight, bias):
+    rebound = copy.copy(projection)
+    rebound.weight, rebound.bias = weight, bias
+    return rebound
+
+
+def _mlp_with(mlp, gate_up, down):
+    rebound = copy.copy(mlp)
+    rebound.up_projection = _projection_with(mlp.up_projection, gate_up, None)
+    rebound.down_projection = _projection_with(mlp.down_projection, down, None)
+    return rebound
+
 
 @dataclass(frozen=True)
 class VisionInputs:
@@ -30,20 +188,26 @@ class VisionInputs:
     vision_feature_offset: torch.Tensor
 
     @classmethod
-    def allocate(cls, device, *, patches):
-        def zeros(shape, dtype=torch.int32):
-            return torch.zeros(shape, dtype=dtype, device=device)
+    def allocate(cls, device, *, patches, host_allocator=None):
+        def pzeros(shape, dtype=torch.int32):
+            return persistent_zeros(shape, dtype, device)
+
+        if host_allocator is not None:
+            pixel_values = host_allocator("vision_pixel_values", (patches, 588), torch.float32).device_view
+            pixel_values.zero_()
+        else:
+            pixel_values = pzeros((patches, 588), torch.float32)
 
         return cls(
-            zeros((patches, 588), torch.float32),
-            zeros((patches, 2), torch.int64),
-            zeros((patches // 9, 9)),
-            zeros(2),
-            zeros(1),
-            zeros(1),
-            zeros(1) - 1,
-            zeros(1, torch.int64),
-            zeros(1),
+            pixel_values,
+            pzeros((patches, 2), torch.int64),
+            pzeros((patches // 9, 9)),
+            pzeros((2,)),
+            pzeros((1,)),
+            pzeros((1,)),
+            persistent_empty((1,), torch.int32, device).fill_(-1),
+            pzeros((1,), torch.int64),
+            pzeros((1,)),
         )
 
     def buffers(self):
@@ -68,14 +232,73 @@ class VisionScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, patches, device, *, hidden):
+    def allocate(cls, patches, device, *, hidden, shared_slab: bool = False):
         def zeros(*shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
 
-        return cls(zeros(patches, 588), zeros(patches, 1024), zeros(patches, 1024),
-            zeros(patches, 3072), *(zeros(patches, 16, 64) for _ in range(3)),
-            zeros(patches, 1024), zeros(patches, 1024), MLPScratch.allocate(patches, 1024, 2816, device),
-            zeros(patches // 9, 9216), *(zeros(patches // 9, hidden) for _ in range(3)))
+        if not shared_slab:
+            return cls(zeros(patches, 588), zeros(patches, 1024), zeros(patches, 1024),
+                zeros(patches, 3072), *(zeros(patches, 16, 64) for _ in range(3)),
+                zeros(patches, 1024), zeros(patches, 1024), MLPScratch.allocate(patches, 1024, 2816, device),
+                zeros(patches // 9, 9216), *(zeros(patches // 9, hidden) for _ in range(3)))
+
+        from math import prod
+
+        def _align256(n: int) -> int:
+            return (n + 255) & ~255
+
+        def _bytes(shape) -> int:
+            return prod(shape) * 2
+
+        attn_bytes = sum(
+            _align256(_bytes(s))
+            for s in (
+                (patches, 3072), (patches, 16, 64), (patches, 16, 64),
+                (patches, 16, 64), (patches, 1024), (patches, 1024),
+            )
+        )
+        mlp_bytes = sum(
+            _align256(_bytes(s))
+            for s in ((patches, 2 * 2816), (patches, 2816), (patches, 1024))
+        )
+        head_bytes = sum(
+            _align256(_bytes(s))
+            for s in (
+                (patches // 9, 9216), (patches // 9, hidden),
+                (patches // 9, hidden), (patches // 9, hidden),
+            )
+        )
+        slab = torch.zeros(max(attn_bytes, mlp_bytes, head_bytes), dtype=torch.uint8, device=device)
+
+        def _slice(off, shape):
+            n = _bytes(shape)
+            return slab[off : off + n].view(torch.bfloat16).view(shape), _align256(off + n)
+
+        off = 0
+        qkv, off = _slice(off, (patches, 3072))
+        q, off = _slice(off, (patches, 16, 64))
+        k, off = _slice(off, (patches, 16, 64))
+        v, off = _slice(off, (patches, 16, 64))
+        attended, off = _slice(off, (patches, 1024))
+        projected, off = _slice(off, (patches, 1024))
+
+        off = 0
+        gu, off = _slice(off, (patches, 2 * 2816))
+        inter, off = _slice(off, (patches, 2816))
+        mlp_out, off = _slice(off, (patches, 1024))
+        mlp = MLPScratch(gu, inter, mlp_out)
+
+        off = 0
+        merged, off = _slice(off, (patches // 9, 9216))
+        aligned, off = _slice(off, (patches // 9, hidden))
+        activated, off = _slice(off, (patches // 9, hidden))
+        output, off = _slice(off, (patches // 9, hidden))
+
+        return cls(
+            zeros(patches, 588), zeros(patches, 1024), zeros(patches, 1024),
+            qkv, q, k, v, attended, projected, mlp,
+            merged, aligned, activated, output,
+        )
 
     def rows(self, patches):
         return type(self)(
@@ -91,24 +314,37 @@ class VisionScratch:
 
 
 class PreparedVision:
-    def __init__(self, weights, scratch, inputs, *, session, workspace, name):
+    def __init__(self, weights, scratch, inputs, *, session, workspace, name, stage_weights=False,
+                 kernel_copy=False, examples=None):
         self.inputs = inputs
         self.capacity = scratch.patches.shape[0]
         self.position_limit = self.capacity
         tokens, device = scratch.patches.shape[0], scratch.patches.device
         self.frequencies = persistent_copy(10000 ** (-torch.arange(0, 32, 2, dtype=torch.float32, device=device) / 32))
-        cu = torch.zeros(2, dtype=torch.int32, device=device)
+        cu = torch.zeros((2,), dtype=torch.int32, device=device)
+        self.staged, self.kernel_copy = bool(stage_weights), bool(kernel_copy)
+        bound = weights
+        if self.staged:
+            bound = self._prepare_staging(weights, scratch, {} if examples is None else examples)
 
         def project(key, source, out):
             return UnquantizedProjection(
                 source,
-                weights[key + ".weight"],
+                bound[key + ".weight"],
                 out,
-                bias=weights.get(key + ".bias"),
+                bias=bound.get(key + ".bias"),
                 session=session,
                 name=name + "." + key,
             ).functional(session=session)
 
+        # Isolate staging scratch slots from the outer checkpoint NumericStorage;
+        # the host-mapped source weights are recorded explicitly in _prepare_staging.
+        with NumericStorage() if self.staged else nullcontext():
+            self._prepare_kernels(bound, scratch, tokens, cu, project, session=session, workspace=workspace, name=name)
+        if self.staged:
+            register_finalizer(session, self._release_examples)
+
+    def _prepare_kernels(self, weights, scratch, tokens, cu, project, *, session, workspace, name):
         self.patch = project("vision.patch_embed.proj", scratch.patches, scratch.residual)
         self.blocks = []
         for index in range(32):
@@ -164,8 +400,76 @@ class PreparedVision:
         self.align1 = project("aligner.w1", scratch.merged, scratch.aligned)
         self.align2 = project("aligner.w2", scratch.activated, scratch.output)
 
+    def _prepare_staging(self, weights, scratch, examples):
+        self.block_sources = tuple(
+            {suffix: weights[f"vision.blocks.{index}.{suffix}"]
+             for suffix in BLOCK_WEIGHTS if f"vision.blocks.{index}.{suffix}" in weights}
+            for index in range(VISION_BLOCKS))
+        self.resident_sources = {name: weights[name] for name in RESIDENT_WEIGHTS if name in weights}
+        self.aligner_sources = {name: weights[name] for name in ALIGNER_WEIGHTS if name in weights}
+        first = self.block_sources[0]
+        if any(set(sources) != set(first) or any(sources[key].shape != first[key].shape
+                                                 or sources[key].dtype != first[key].dtype for key in first)
+               for sources in self.block_sources):
+            raise ValueError("vision weight staging requires every block to share one weight geometry")
+        for sources in (*self.block_sources, self.resident_sources, self.aligner_sources):
+            for tensor in sources.values():
+                record_numeric_tensor(tensor)
+
+        used: dict[tuple, int] = {}
+        self.staging_example_bytes = 0
+        for roles, donors in staging_example_donors(scratch, first, self.resident_sources, self.aligner_sources):
+            if all("vision.staging." + role in examples for role in roles):
+                continue
+            carved, fresh = carve_examples(roles, donors, used=used)
+            examples.update(("vision.staging." + role, value) for role, value in carved.items())
+            self.staging_example_bytes += fresh
+
+        def example(role, tensor):
+            value = examples["vision.staging." + role]
+            if value.shape != tensor.shape or value.dtype != tensor.dtype:
+                raise ValueError(f"vision staging example {role} does not match the parked geometry")
+            return value
+
+        _validate_staged_examples_disjoint(
+            examples, scratch, first.keys(), self.resident_sources.keys(), self.aligner_sources.keys()
+        )
+
+        bound = dict(weights)
+        for index in range(VISION_BLOCKS):
+            for suffix, tensor in self.block_sources[index].items():
+                bound[f"vision.blocks.{index}.{suffix}"] = example("block." + suffix, tensor)
+        for name, tensor in (*self.resident_sources.items(), *self.aligner_sources.items()):
+            bound[name] = example(name, tensor)
+        return bound
+
+    def _release_examples(self):
+        self.patch = _projection_with(self.patch, None, None)
+        self.blocks = [(replace(norm1, weight=None), _projection_with(qkv, None, None),
+                        _projection_with(output, None, None), replace(norm2, weight=None), _mlp_with(mlp, None, None))
+                       for norm1, qkv, output, norm2, mlp in self.blocks]
+        self.norm = replace(self.norm, weight=None)
+        self.align1 = _projection_with(self.align1, None, None)
+        self.align2 = _projection_with(self.align2, None, None)
+
+    @property
+    def staging_bytes(self):
+        if not self.staged:
+            return None
+
+        def size(sources):
+            return sum(tensor.nbytes for tensor in sources.values())
+
+        return size(self.block_sources[0]), size(self.resident_sources), size(self.aligner_sources)
+
     def __call__(self, pixels, positions, cu, indices):
-        residual = self.patch(pixels)
+        patch, norm, align1, align2 = self.patch, self.norm, self.align1, self.align2
+        if self.staged:
+            resident = stage_copies(pixels, self.resident_sources, kernel_copy=self.kernel_copy)
+            patch = _projection_with(patch, resident["vision.patch_embed.proj.weight"],
+                                     resident.get("vision.patch_embed.proj.bias"))
+            norm = replace(norm, weight=resident["vision.norm.weight"])
+        residual = patch(pixels)
         angles = (positions.float()[:, :, None] * self.frequencies).flatten(1)[:, None, :]
         cos, sin = angles.cos(), angles.sin()
 
@@ -173,14 +477,24 @@ class PreparedVision:
             a, b = source.float().chunk(2, dim=-1)
             return torch.cat((a * cos - b * sin, b * cos + a * sin), dim=-1).to(source.dtype)
 
-        for norm1, qkv, output, norm2, mlp in self.blocks:
+        for index, (norm1, qkv, output, norm2, mlp) in enumerate(self.blocks):
+            if self.staged:
+                slot = stage_copies(residual, self.block_sources[index], kernel_copy=self.kernel_copy)
+                norm1, norm2 = replace(norm1, weight=slot["norm1.weight"]), replace(norm2, weight=slot["norm2.weight"])
+                qkv = _projection_with(qkv, slot["attn.wqkv.weight"], slot.get("attn.wqkv.bias"))
+                output = _projection_with(output, slot["attn.wo.weight"], slot.get("attn.wo.bias"))
+                mlp = _mlp_with(mlp, slot["mlp.w1.weight"], slot["mlp.w2.weight"])
             q, k, v = qkv(norm1(residual)).view(-1, 3, 16, 64).unbind(1)
             attended = self.attention(rotate(q), rotate(k), v.contiguous(), cu).flatten(1)
             residual = residual + output(attended)
             residual = residual + mlp(norm2(residual))
-        normalized = self.norm(residual)
+        normalized = norm(residual)
         merged = merge_image_features(normalized, indices)
-        return self.align2(F.gelu(self.align1(merged)))
+        if self.staged:
+            aligner = stage_copies(merged, self.aligner_sources, kernel_copy=self.kernel_copy)
+            align1 = _projection_with(align1, aligner["aligner.w1.weight"], aligner.get("aligner.w1.bias"))
+            align2 = _projection_with(align2, aligner["aligner.w2.weight"], aligner.get("aligner.w2.bias"))
+        return align2(F.gelu(align1(merged)))
 
 
 def merge_image_features(features, indices):
@@ -201,14 +515,65 @@ class PrefillVisionInputs:
     @classmethod
     def allocate(cls, tokens, device):
         return cls(
-            torch.full((tokens,), -1, dtype=torch.int32, device=device),
-            torch.zeros(tokens, dtype=torch.int32, device=device),
-            torch.zeros(tokens, dtype=torch.int32, device=device),
-            torch.full((1,), -1, dtype=torch.int32, device=device),
+            persistent_empty((tokens,), torch.int32, device).fill_(-1),
+            persistent_zeros((tokens,), torch.int32, device),
+            persistent_zeros((tokens,), torch.int32, device),
+            persistent_empty((1,), torch.int32, device).fill_(-1),
         )
 
     def buffers(self):
         return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+@triton.jit
+def _vision_inject_kernel(
+    Embedding,
+    Tokens,
+    Indices,
+    RowIndices,
+    FeatureSlot,
+    Arena,
+    Sentinels,
+    N_ROWS,
+    N_TOKENS,
+    ARENA_SLOTS,
+    ARENA_FEATURES,
+    NUM_SENTINELS,
+    HIDDEN: tl.constexpr,
+    STREAMS: tl.constexpr,
+    TOKEN_BASE: tl.constexpr,
+    FEATURE_TOKEN: tl.constexpr,
+    HAS_ROW_INDICES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if row >= N_ROWS:
+        return
+    src_row = tl.load(RowIndices + row).to(tl.int64) if HAS_ROW_INDICES else row.to(tl.int64)
+    if src_row < 0:
+        return
+    if src_row >= N_TOKENS:
+        return
+    tok = tl.load(Tokens + src_row).to(tl.int64)
+    # Early-return on text tokens before touching host-mapped Arena over PCIe.
+    if tok < TOKEN_BASE:
+        return
+    if tok == FEATURE_TOKEN:
+        slot = tl.load(FeatureSlot).to(tl.int64)
+        slot = tl.maximum(tl.minimum(slot, ARENA_SLOTS - 1), 0)
+        idx = tl.load(Indices + src_row).to(tl.int64)
+        idx = tl.maximum(tl.minimum(idx, ARENA_FEATURES - 1), 0)
+        src_base = Arena + (slot * ARENA_FEATURES + idx) * HIDDEN
+    else:
+        s_idx = tl.maximum(tl.minimum(tok - TOKEN_BASE, NUM_SENTINELS - 1), 0)
+        src_base = Sentinels + s_idx * HIDDEN
+    emb_base = Embedding + row.to(tl.int64) * (STREAMS * HIDDEN)
+    for col0 in tl.static_range(0, HIDDEN, BLOCK):
+        offs = col0 + tl.arange(0, BLOCK)
+        mask = offs < HIDDEN
+        val = tl.load(src_base + offs, mask=mask)
+        for s in tl.static_range(STREAMS):
+            tl.store(emb_base + s * HIDDEN + offs, val, mask=mask)
 
 
 class VisionState:
@@ -222,13 +587,13 @@ class VisionState:
         self.feature_slot = prefill.vision_feature_slot
         shape = (image_capacity(requests.capacity, image_slots), features, weights["image_start"].numel())
         if arena is None:
-            arena = torch.zeros(shape, dtype=torch.bfloat16, device=device)
+            arena = persistent_zeros(shape, torch.bfloat16, device)
         elif (arena.shape != shape or arena.dtype != torch.bfloat16 or arena.device != device
               or not arena.is_contiguous()):
             raise ValueError("image feature arena must be contiguous BF16 storage with the prepared shape and device")
         self.arena = arena
-        self.generation = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
-        self.count = torch.zeros(requests.capacity, dtype=torch.int32, device=device)
+        self.generation = persistent_zeros((requests.capacity,), torch.int64, device)
+        self.count = persistent_zeros((requests.capacity,), torch.int32, device)
         self.sentinels = persistent_copy(torch.stack([weights[name] for name in sentinel_names]))
 
     def visible(self, metadata):
@@ -251,16 +616,99 @@ class VisionState:
         valid &= ~image | ((self.feature_slot >= 0) & (self.feature_slot < self.arena.shape[0]))
         return (~live | valid).all()
 
-    def inject(self, metadata, embedding):
+    def _inject_impl(self, metadata, embedding, row_indices=None):
+        if embedding.ndim == 2:
+            rows, hidden = embedding.shape
+            streams = 1
+        elif embedding.ndim == 3:
+            rows, streams, hidden = embedding.shape
+        else:
+            raise ValueError(
+                f"vision injection expects 2D [N, H] or 3D [N, S, H] embedding, got shape {tuple(embedding.shape)}"
+            )
+        if hidden != self.arena.shape[2]:
+            raise ValueError(f"vision injection hidden {hidden} does not match arena width {self.arena.shape[2]}")
+        tokens_full = metadata.token_ids
+        if row_indices is not None:
+            if row_indices.ndim != 1 or row_indices.numel() != rows:
+                raise ValueError(
+                    f"vision injection row_indices must be 1D with {rows} entries, got shape {tuple(row_indices.shape)}"
+                )
+        elif rows != tokens_full.numel():
+            raise ValueError(
+                f"vision injection embedding rows {rows} do not match token_ids count {tokens_full.numel()}"
+            )
+        indices_full = self.prefill.vision_token_indices[: tokens_full.numel()]
+        if (
+            embedding.is_cuda
+            and embedding.is_contiguous()
+            and self.arena.is_contiguous()
+            and self.sentinels.is_contiguous()
+            and tokens_full.is_contiguous()
+            and indices_full.is_contiguous()
+            and (row_indices is None or row_indices.is_contiguous())
+        ):
+            if rows == 0:
+                return
+            block = min(1024, triton.next_power_of_2(hidden))
+            torch.library.wrap_triton(_vision_inject_kernel)[(rows,)](
+                embedding,
+                tokens_full,
+                indices_full,
+                tokens_full if row_indices is None else row_indices,
+                self.feature_slot,
+                self.arena,
+                self.sentinels,
+                rows,
+                tokens_full.numel(),
+                self.arena.shape[0],
+                self.arena.shape[1],
+                self.sentinels.shape[0],
+                HIDDEN=hidden,
+                STREAMS=streams,
+                TOKEN_BASE=self.token_base,
+                FEATURE_TOKEN=self.feature_token,
+                HAS_ROW_INDICES=row_indices is not None,
+                BLOCK=block,
+                num_warps=4,
+            )
+            return
+        if rows == 0 or tokens_full.numel() == 0:
+            return
+        if row_indices is None:
+            tokens = tokens_full
+            in_bounds = None
+        else:
+            safe_rows = row_indices.clamp(0, tokens_full.numel() - 1)
+            tokens = torch.index_select(tokens_full, 0, safe_rows)
+            in_bounds = (row_indices >= 0) & (row_indices < tokens_full.numel())
+        is_vision = tokens >= self.token_base
+        if in_bounds is not None:
+            is_vision = is_vision & in_bounds
+        if not torch.compiler.is_compiling() and not bool(is_vision.any()):
+            return
         slot = self.feature_slot.long().clamp(0, self.arena.shape[0] - 1)
-        tokens = metadata.token_ids
-        index = self.prefill.vision_token_indices[: tokens.numel()].long().clamp(0, self.arena.shape[1] - 1)
+        index = (
+            indices_full if row_indices is None else torch.index_select(indices_full, 0, safe_rows)
+        ).long().clamp(0, self.arena.shape[1] - 1)
         value = torch.where(
             (tokens == self.feature_token)[:, None],
             self.arena[slot, index],
             self.sentinels[(tokens - self.token_base).clamp(0, self.sentinels.shape[0] - 1)],
         )
-        embedding.copy_(torch.where((tokens >= self.token_base)[:, None], value, embedding))
+        if embedding.ndim == 3:
+            value = value[:, None, :].expand(-1, streams, -1)
+            mask = is_vision[:, None, None]
+        else:
+            mask = is_vision[:, None]
+        embedding.copy_(torch.where(mask, value, embedding))
+
+    def inject(self, metadata, embedding):
+        self._inject_impl(metadata, embedding, row_indices=None)
+
+    def inject_rows(self, metadata, embedding, row_indices):
+        """Inject vision features/sentinels into a rank-sharded ``embedding`` slice (2D ``[N, H]`` or 3D ``[N, S, H]``)."""
+        self._inject_impl(metadata, embedding, row_indices=row_indices)
 
 
 class PreparedVisionGeneration:
@@ -290,8 +738,7 @@ class PreparedVisionGeneration:
         valid &= (~patch_live[:, None] | torch.isfinite(i.vision_pixel_values[:capacity])).all()
         valid &= (
             ~patch_live[:, None]
-            | ((i.vision_position_ids[:capacity] >= 0)
-               & (i.vision_position_ids[:capacity] < e.position_limit))
+            | ((i.vision_position_ids[:capacity] >= 0) & (i.vision_position_ids[:capacity] < e.position_limit))
         ).all()
         valid &= (s.feature_slot >= 0) & (s.feature_slot < s.arena.shape[0])
         errors = (~valid).to(torch.int32)

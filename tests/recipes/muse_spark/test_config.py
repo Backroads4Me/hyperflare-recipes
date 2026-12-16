@@ -18,7 +18,7 @@ CHECKPOINT = Path('/data/cache/huggingface/hub/models--meta-models--Muse-Spark-O
 
 @pytest.fixture
 def config():
-    if not CHECKPOINT.is_dir():
+    if not (CHECKPOINT / "config.json").is_file():
         pytest.skip("Muse Spark checkpoint configuration is unavailable")
     return ModelConfig.load(CHECKPOINT)
 

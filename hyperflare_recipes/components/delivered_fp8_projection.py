@@ -204,6 +204,23 @@ def _project_sm103_ll_fake(
     pass
 
 
+def _readiness_max_intervals(timings) -> int:
+    timestamps = getattr(timings, "timestamps", None)
+    if not isinstance(timestamps, torch.Tensor):
+        raise ValueError("delivered projection requires readiness timings with a tensor timestamps buffer")
+    intervals_attr = getattr(timings, "intervals", None)
+    if intervals_attr is not None:
+        if type(intervals_attr) is not int or intervals_attr <= 0:
+            raise ValueError("readiness timings intervals must be a positive integer")
+        if timestamps.numel() > 0:
+            if timestamps.ndim < 2 or timestamps.shape[1] // 3 < intervals_attr:
+                raise ValueError("readiness timestamps buffer is too small for the declared intervals")
+        return intervals_attr
+    if timestamps.ndim < 2:
+        raise ValueError("readiness timestamps buffer must be at least 2D")
+    return timestamps.shape[1] // 3
+
+
 class DeliveredFP8Projection(nn.Module):
     """Consume FP8/E8M0 row planes without a BF16 gather or activation recast.
 
@@ -223,7 +240,7 @@ class DeliveredFP8Projection(nn.Module):
                 or scales.dtype != torch.int32 or scales.device != values.device
                 or scales.shape != (values.shape[0], values.shape[1] // 128)):
             raise ValueError("delivered projection requires reference-packed FP8 weights and int32 scales")
-        max_intervals = timings.timestamps.shape[1] // 3
+        max_intervals = _readiness_max_intervals(timings)
         if ready_parts is not None or intervals is not None:
             if ready is not None or interval is not None or ready_parts is None or intervals is None:
                 raise ValueError("split delivered projection requires ready_parts and intervals without scalar ready/interval")

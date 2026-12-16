@@ -509,7 +509,7 @@ def test_forward_cache_rebuilds_forwards_whose_branch_composition_changed(tmp_pa
 @torch.no_grad()
 def test_parallel_forward_preparation_captures_and_restores_without_workers(tmp_path, monkeypatch):
     import ignition.preparation.aot as aot
-    from ignition.preparation.capture import capture_forwards
+    from ignition.preparation.capture import capture_forwards, reset_captured_graphs
     from ignition.preparation.compile_pool import CompilePool
     from ignition.preparation.execution import GraphSignature
 
@@ -537,8 +537,7 @@ def test_parallel_forward_preparation_captures_and_restores_without_workers(tmp_
             expected = forward.source + forward.handle + .25
             torch.testing.assert_close(forward.output, -expected if forward.negate else expected)
             torch.testing.assert_close(forward.before, forward.alias, rtol=0, atol=0)
-    for graph in graphs.values():
-        graph.reset()
+    reset_captured_graphs(graphs.values())
 
     def unexpected(*args, **kwargs):
         raise AssertionError("warm preparation must not trace or submit compilation")
@@ -554,6 +553,7 @@ def test_parallel_forward_preparation_captures_and_restores_without_workers(tmp_
         restored_graphs[name].replay()
         expected = forward.source + 19.25
         torch.testing.assert_close(forward.output, -expected if forward.negate else expected)
+    reset_captured_graphs(restored_graphs.values())
 
 
 @torch.no_grad()

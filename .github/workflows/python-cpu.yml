@@ -163,19 +163,27 @@ jobs:
           HF_HUB_OFFLINE: "1"
         run: |
           .venv/bin/python -m pytest -q -ra \
+            tests/components/test_megamoe_contracts.py \
             tests/components/test_sm103_decode_components_contracts.py \
             tests/components/test_cooperative_sm_contract.py \
             tests/components/test_collective_plan_choice.py \
+            tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
+            tests/components/test_paged_batch_verify_pack.py \
             tests/components/test_paged_nvfp4_contracts.py \
             tests/components/test_pin_sparse_index_planes.py \
             tests/components/test_dual_stream_overlap_ordering.py \
             tests/components/test_external_stream_anchoring.py \
+            tests/components/test_side_streams.py \
+            tests/components/test_host_embedding.py \
+            tests/components/test_ds41_canonical_presplit.py \
             tests/components/test_dense_epilogues_wiring.py \
+            tests/components/test_deepseek_vision_state.py \
+            tests/components/test_weight_gather_and_vision_staging.py \
             tests/components/test_sm120_shared_components_fixes.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
@@ -220,7 +228,11 @@ jobs:
             tests/recipes/test_deepseek41_hosts.py \
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_glm53_steering_sidecar.py \
-            tests/recipes/test_deepseek41_canonical_resident_csf.py
+            tests/recipes/test_deepseek41_canonical_resident_csf.py \
+            tests/recipes/test_deepseek41_tp3_clean_port.py \
+            tests/recipes/test_deepseek41_staged.py \
+            tests/recipes/test_deepseek41_zero_abi_vram_diet.py \
+            tests/recipes/test_ergo_sm103.py
       - name: Run CPU Kimi draft KV layout contracts
         env:
           CUDA_VISIBLE_DEVICES: ""

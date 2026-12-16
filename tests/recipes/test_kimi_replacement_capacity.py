@@ -124,11 +124,20 @@ def test_index_scale_plane_discriminator(tmp_path, suffixes, compressed):
 
 def test_required_non_kimi_scale_encoding_does_not_fall_back():
     model = resolve("deepseek-v4.1-flash", recipes=(DEEPSEEK41,))
-    # Exercise the declared default on a replacement without this capability.
-    replacement = replace(model, checkpoint=replace(model.checkpoint, scale_compressed_device_bytes={}))
+    # A replacement with no scale-compressed encodings (such as EXL3) clears the implicit CSF
+    # default while still rejecting an explicit `--expert-scale-compression csf`.
+    uncompressed = replace(model, checkpoint=replace(model.checkpoint, scale_compressed_device_bytes={}))
+    args = parse_args(["export", model.checkpoint.alias], recipes=(DEEPSEEK41,))
+    assert preparation.resolve_parameters(uncompressed, args).expert_scale_compression.encoding is None
+    args = parse_args(["export", model.checkpoint.alias, "--expert-scale-compression", "csf"], recipes=(DEEPSEEK41,))
+    with pytest.raises(UsageError, match="--expert-scale-compression csf"):
+        preparation.resolve_parameters(uncompressed, args)
+
+    # A replacement with a different scale encoding does not silently fall back from the default.
+    other = replace(model, checkpoint=replace(model.checkpoint, scale_compressed_device_bytes={"other": 1}))
     for flags in ([], ["--expert-scale-compression", "csf"]):
         args = parse_args(["export", model.checkpoint.alias, *flags], recipes=(DEEPSEEK41,))
         with pytest.raises(UsageError, match="--expert-scale-compression csf"):
-            preparation.resolve_parameters(replacement, args)
+            preparation.resolve_parameters(other, args)
     args = parse_args(["export", model.checkpoint.alias, "--expert-scale-compression", "native"], recipes=(DEEPSEEK41,))
-    assert preparation.resolve_parameters(replacement, args).expert_scale_compression.encoding is None
+    assert preparation.resolve_parameters(other, args).expert_scale_compression.encoding is None

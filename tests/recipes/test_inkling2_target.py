@@ -77,6 +77,7 @@ def test_ring_window_stage_aot_guards_exclude_compiled_kernel(monkeypatch, tmp_p
     ring.kv_heads = 1
     ring.dim = 4
     ring.staged_pages = 1
+    ring._stage_shape = (1, PAGE_TOKENS, 1, 4)
     ring._stage_prepared = True
     ring._stage_compiled = kernel
     ring._stage_grid = (1, PAGE_TOKENS, 1)

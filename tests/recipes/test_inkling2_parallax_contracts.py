@@ -2062,7 +2062,7 @@ def test_parallax_recipe_forwarding_and_dspark_mxfp8_support(monkeypatch):
         headroom_bytes=0,
         reserve_bytes=0,
         costs=SimpleNamespace(state_row_bytes=1024),
-        recipe=SimpleNamespace(context=1048576),
+        recipe=SimpleNamespace(context=1048576, preparation_capabilities=None),
         speculation=SimpleNamespace(mtp_only=False, token_capacity=256, graph_budget=32),
         parameters=fake_params,
         hbm_active_slots=232,

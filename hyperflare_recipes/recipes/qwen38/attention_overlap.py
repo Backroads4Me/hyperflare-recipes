@@ -39,7 +39,6 @@ class FunctionalQSA:
         self.read_names = tuple(name for name in attention.binding_kwargs if name not in _MUTABLE_BINDING_FIELDS)
         self.cache_only = attention.cache_only
         self.selection_only = attention.sparse is not None
-        self.groups_only = bool(getattr(attention, "_qsa_groups_only", False))
         self.handle = next(_HANDLES)
         _CONTEXTS[self.handle] = self
 
@@ -53,10 +52,8 @@ class FunctionalQSA:
         bindings = dict(zip(self.read_names, reads[:count], strict=True))
         bindings.update(zip(_MUTABLE_BINDING_FIELDS, writes, strict=True))
         binding = qsa.bind(self.plan, scratch=workspace, **bindings)
-        extra = {"groups_only": True} if self.groups_only else {}
         qsa.run(binding, **dict(zip(_DYNAMIC_FIELDS, reads[count:], strict=True)),
-                selection_only=self.selection_only, cache_only=self.cache_only,
-                **extra)
+                selection_only=self.selection_only, cache_only=self.cache_only)
 
 
 class ConcurrentAttention:

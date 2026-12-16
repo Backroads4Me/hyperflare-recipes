@@ -217,8 +217,8 @@ class _HiddenCaptureScoring:
     def __init__(self, target: torch.Tensor):
         self.target = target
 
-    def prepare(self, hidden, lm_head_weight, *, vocabulary, session, coordinator, name):
-        del hidden, lm_head_weight, vocabulary, session, coordinator, name
+    def prepare(self, hidden, lm_head_weight, *, vocabulary, valid_vocabulary=None, session, coordinator, name):
+        del hidden, lm_head_weight, vocabulary, valid_vocabulary, session, coordinator, name
         return _HiddenCaptureRecorder(self.target)
 
 

@@ -55,7 +55,7 @@ def _rank(rank, world, rendezvous, vocab, indexed=False, output_dtype=torch.bflo
     try:
         with RecordedPreparationSession(device=device, checkpoint="vocabulary-test",
                 workload_schema="column-gather-v1", numerical_policy="default", coordinator=coordinator,
-                compile_workers=2) as session:
+                compile_workers=max(2, world)) as session:
             for rows in (4, 1):
                 result = output if indexed else output[:min(rows, prefix or rows)]
                 heads[rows] = PreparedVocabularyProjection(source[:rows], weight, local[:rows], result,

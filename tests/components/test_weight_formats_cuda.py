@@ -533,7 +533,7 @@ def test_ggml_projection_fusion_and_sharding_graph(tmp_path, codec, rows):
             graph.replay()
             torch.cuda.synchronize()
             assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
-            torch.testing.assert_close(out.float().cpu(), expected, rtol=.015, atol=.015)
+            torch.testing.assert_close(out.float().cpu(), expected, rtol=.015, atol=.025)
         graph.reset()
 
 

@@ -18,15 +18,30 @@ ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = Path(os.environ.get("FLARE_NEMOTRON_CHECKPOINT", "/data/models/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB"))
 
 
+def _helios_manifest() -> Path:
+    import ignition
+
+    for base in (ROOT, Path(ignition.__file__).resolve().parents[1]):
+        manifest = base / "helios/Cargo.toml"
+        if manifest.is_file():
+            return manifest
+    pytest.skip("helios/Cargo.toml is unavailable outside a sibling hyperflare-inference checkout")
+
+
 @pytest.fixture(scope="module")
 def reference():
     if not CHECKPOINT.is_dir():
         pytest.skip("Nemotron Bolt checkpoint is unavailable")
+    manifest = _helios_manifest()
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
     cls = get_class_from_dynamic_module("image_processing_nemotron_h_omni.NemotronH_Omni_Reasoning_V3ImageProcessor", str(CHECKPOINT))
-    subprocess.run(["cargo", "build", "--quiet", "--manifest-path", str(ROOT / "helios/Cargo.toml"),
+    subprocess.run(["cargo", "build", "--quiet", "--manifest-path", str(manifest),
                     "--features", "server,test-tools", "--bin", "test_radio_images"], check=True)
-    return cls.from_pretrained(CHECKPOINT), Tokenizer.from_file(str(CHECKPOINT / "tokenizer.json"))
+    target = json.loads(subprocess.check_output([
+        "cargo", "metadata", "--format-version", "1", "--no-deps", "--manifest-path", str(manifest),
+    ], text=True))["target_directory"]
+    binary = Path(target) / "debug" / "test_radio_images"
+    return cls.from_pretrained(CHECKPOINT), Tokenizer.from_file(str(CHECKPOINT / "tokenizer.json")), binary
 
 
 @pytest.mark.parametrize("sizes,mode,format", [([(37, 29)], "RGB", "png"), ([(512, 512)], "RGB", "png"),
@@ -34,7 +49,8 @@ def reference():
     ([(149, 31)], "L", "png"), ([(503, 701), (149, 31)], "RGB", "png"), ([(512, 512)], "RGB", "jpeg")])
 def test_native_radio_images(reference, tmp_path, sizes, mode, format):
     from hyperflare_recipes.recipes.nemotron_h.contract import FRONTEND, VISION
-    processor, tokenizer = reference
+    from hyperflare_recipes.recipes.nemotron_h.frontend import chat_template_asset
+    processor, tokenizer, binary = reference
     images, inputs = [], []
     for i, (width, height) in enumerate(sizes):
         pixels = np.random.default_rng(41 + i).integers(0, 256, (height, width, 4), dtype=np.uint8)
@@ -49,7 +65,8 @@ def test_native_radio_images(reference, tmp_path, sizes, mode, format):
     case = tmp_path / "case.json"
     case.write_text(json.dumps(dict(images=inputs, prompt=prompt, frontend=FRONTEND,
                                     vision={**VISION, "feature_slots": 4})))
-    subprocess.run([str(ROOT / "helios/target/debug/test_radio_images"), str(CHECKPOINT), str(CHECKPOINT),
+    (tmp_path / "chat_template.jinja").write_text(chat_template_asset(CHECKPOINT)["text"], encoding="utf-8")
+    subprocess.run([str(binary), str(CHECKPOINT), str(tmp_path),
                     str(case), str(tmp_path)], check=True)
     actual = json.loads((tmp_path / "metadata.json").read_text())
     packed = []

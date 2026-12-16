@@ -120,7 +120,7 @@ def _tp_worker(directory, member, connection, replicas=2, tensor_parallel=2, che
             # Every rank has completed its local race; no final winner is installed.
             os._exit(23)
 
-        collectives._winners = interrupt_consolidation
+        collectives._tuning_results = interrupt_consolidation
     source = torch.full((4, 768), rank + 1, device=device, dtype=torch.bfloat16)
     output = torch.empty_like(source)
     projection = None
@@ -198,8 +198,13 @@ def test_tp_replicas_preserve_uneven_rank_work_and_collectives(tmp_path):
         assert [process.exitcode for process in processes] == [0] * 4
         selections = [connection.recv()['selections'] for connection in connections]
         for rank in range(2):
-            assert [(item['name'], item['config']) for item in selections[rank]] == [
-                (item['name'], item['config']) for item in selections[rank + 2]]
+            assert [item['name'] for item in selections[rank]] == [
+                item['name'] for item in selections[rank + 2]]
+            assert [(item['name'], item['config']) for item in selections[rank] if item['name'] != 'reduce'] == [
+                (item['name'], item['config']) for item in selections[rank + 2] if item['name'] != 'reduce']
+        for replica in range(2):
+            assert [item['config'] for item in selections[replica * 2] if item['name'] == 'reduce'] == [
+                item['config'] for item in selections[replica * 2 + 1] if item['name'] == 'reduce']
     finally:
         for process in processes:
             if process.is_alive():
@@ -283,8 +288,15 @@ def test_local_tp_restart_restores_races_before_consolidation(tmp_path):
             else:
                 reports = [connection.recv() for connection in connections]
                 assert sum(report['restored'] for report in reports) == measured
-                assert all(report['restored'] > 0 and report['measured'] == 0
-                           and not report['candidates'] for report in reports)
+                assert all(report['restored'] > 0 and not report['candidates'] for report in reports)
+                assert all(
+                    report['measured'] == sum(
+                        item['coverage']['measured_count']
+                        for item in report['selections']
+                        if item['name'] != 'projection'
+                    )
+                    for report in reports
+                )
                 selected = [next(item for item in report['selections'] if item['name'] == 'projection')
                             for report in reports]
                 assert all(item['config'] == selected[0]['config'] for item in selected)

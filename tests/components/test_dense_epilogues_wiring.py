@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -213,6 +214,7 @@ def test_feature_probes_detect_dense_epilogue_capabilities(monkeypatch):
 
     for probe in (
         dense_epilogues.supports_swiglu_quantize_rows,
+        dense_epilogues.supports_swiglu_quant_mtail_127,
         dense_epilogues.supports_k_alignment_64,
         dense_epilogues.supports_dense_residual_epilogue,
         dense_epilogues.supports_dense_rope_epilogue,
@@ -221,12 +223,14 @@ def test_feature_probes_detect_dense_epilogue_capabilities(monkeypatch):
         assert isinstance(probe(), bool)
 
     monkeypatch.setattr(blockscaled, "SUPPORTS_SWIGLU_QUANTIZE_ROWS", True, raising=False)
+    monkeypatch.setattr(blockscaled, "SUPPORTS_SWIGLU_QUANT_MTAIL_127", True, raising=False)
     monkeypatch.setattr(blockscaled, "SUPPORTS_K_ALIGNMENT_64", True, raising=False)
     monkeypatch.setattr(blockscaled, "SUPPORTS_DENSE_RESIDUAL_EPILOGUE", True, raising=False)
     monkeypatch.setattr(blockscaled, "SUPPORTS_DENSE_ROPE_EPILOGUE", True, raising=False)
     monkeypatch.setattr(wo_projection, "SUPPORTS_QUANTIZE_C_MULTIROW", True, raising=False)
 
     assert dense_epilogues.supports_swiglu_quantize_rows() is True
+    assert dense_epilogues.supports_swiglu_quant_mtail_127() is True
     assert dense_epilogues.supports_k_alignment_64() is True
     assert dense_epilogues.supports_dense_residual_epilogue() is True
     assert dense_epilogues.supports_dense_rope_epilogue() is True
@@ -237,12 +241,14 @@ def test_feature_probes_fall_back_cleanly_on_unmodified_base_b12x(monkeypatch):
     from b12x.gemm import blockscaled, wo_projection
 
     monkeypatch.setattr(blockscaled, "SUPPORTS_SWIGLU_QUANTIZE_ROWS", False, raising=False)
+    monkeypatch.setattr(blockscaled, "SUPPORTS_SWIGLU_QUANT_MTAIL_127", False, raising=False)
     monkeypatch.setattr(blockscaled, "SUPPORTS_K_ALIGNMENT_64", False, raising=False)
     monkeypatch.setattr(blockscaled, "SUPPORTS_DENSE_RESIDUAL_EPILOGUE", False, raising=False)
     monkeypatch.setattr(blockscaled, "SUPPORTS_DENSE_ROPE_EPILOGUE", False, raising=False)
     monkeypatch.setattr(wo_projection, "SUPPORTS_QUANTIZE_C_MULTIROW", False, raising=False)
 
     assert dense_epilogues.supports_swiglu_quantize_rows() is False
+    assert dense_epilogues.supports_swiglu_quant_mtail_127() is False
     assert dense_epilogues.supports_k_alignment_64() is False
     assert dense_epilogues.supports_dense_residual_epilogue() is False
     assert dense_epilogues.supports_dense_rope_epilogue() is False
@@ -1301,7 +1307,7 @@ def test_wo_projection_multirow_quantize_c_make_fx_and_fallback(monkeypatch, row
 def test_concurrent_shared_expert_allocates_padded_mma_scales_for_fused_swiglu_down(
     monkeypatch,
 ):
-    """ConcurrentSharedExpert fills padded scale_mma rows with UE8M0 1.0 (127) for non-128-aligned M."""
+    """Fused SwiGLU down fills padded scale_mma rows with 127 unless b12x fills M-tail in-kernel."""
     owner = expert_overlap.ConcurrentSharedExpert.__new__(
         expert_overlap.ConcurrentSharedExpert
     )
@@ -1335,6 +1341,14 @@ def test_concurrent_shared_expert_allocates_padded_mma_scales_for_fused_swiglu_d
     )
     monkeypatch.setattr(expert_overlap, "_join_shared_expert", lambda *args: None)
 
+    # Without kernel-side M-tail UE8M0-127 fill, fused SwiGLU down pre-fills 127.
+    monkeypatch.setattr(
+        dense_epilogues.blockscaled,
+        "SUPPORTS_SWIGLU_QUANT_MTAIL_127",
+        False,
+        raising=False,
+    )
+    assert dense_epilogues.supports_swiglu_quant_mtail_127() is False
     pending = owner.start(torch.zeros((32, 64), dtype=torch.bfloat16))
     assert len(pending.encoded) == 3
     assert pending.encoded[0].shape == (32, 576)
@@ -1342,6 +1356,107 @@ def test_concurrent_shared_expert_allocates_padded_mma_scales_for_fused_swiglu_d
     assert torch.all(pending.encoded[2] == 127)
     out = owner.finish(pending, torch.zeros((32, 64), dtype=torch.bfloat16))
     assert out.shape == (32, 64)
+
+    # PreparedFusedSwiGLUDown.__call__ emits aten.full when kernel-side M-tail fill is absent
+    # and omits it when SUPPORTS_SWIGLU_QUANT_MTAIL_127 is True.
+    proj = dense_epilogues.PreparedFusedSwiGLUDown.__new__(
+        dense_epilogues.PreparedFusedSwiGLUDown
+    )
+    proj.output = None
+    proj.output_layout = ((32, 64), (64, 1), torch.bfloat16)
+    proj.encoded_layout = layout
+    proj.supports_residual = False
+    proj.parts = (torch.empty((1,)), torch.empty((1,)))
+    proj.plan = SimpleNamespace(handle=1)
+    gate_up_sample = torch.zeros((32, 1152), dtype=torch.bfloat16)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dense_epilogues, "run_fused_swiglu_down", lambda *args, **kw: None)
+        traced_fill = make_fx(lambda x: proj(x))(gate_up_sample)
+    fill_ops = [
+        str(node.target)
+        for node in traced_fill.graph.nodes
+        if node.op == "call_function"
+    ]
+    assert "aten.full.default" in fill_ops
+    assert "flare.swiglu_mxfp8_down.default" in fill_ops
+
+    # With SUPPORTS_SWIGLU_QUANT_MTAIL_127=True, fused SwiGLU down skips redundant scale_mma 127 fills.
+    monkeypatch.setattr(
+        dense_epilogues.blockscaled,
+        "SUPPORTS_SWIGLU_QUANT_MTAIL_127",
+        True,
+        raising=False,
+    )
+    assert dense_epilogues.supports_swiglu_quant_mtail_127() is True
+    with monkeypatch.context() as mp:
+        mp.setattr(dense_epilogues, "run_fused_swiglu_down", lambda *args, **kw: None)
+        traced_skip = make_fx(lambda x: proj(x))(gate_up_sample)
+    skip_ops = [
+        str(node.target)
+        for node in traced_skip.graph.nodes
+        if node.op == "call_function"
+    ]
+    assert "aten.full.default" not in skip_ops
+    assert "flare.swiglu_mxfp8_down.default" in skip_ops
+
+    full_calls: list[tuple] = []
+    orig_full = torch.full
+
+    def _track_full(*args, **kwargs):
+        full_calls.append((args, kwargs))
+        return orig_full(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "full", _track_full)
+    pending_skip = owner.start(torch.zeros((32, 64), dtype=torch.bfloat16))
+    assert len(pending_skip.encoded) == 3
+    assert pending_skip.encoded[0].shape == (32, 576)
+    assert pending_skip.encoded[2].shape == (1, 1, 5, 32, 4, 4)
+    assert full_calls == []
+
+    # ConcurrentSharedExpert.refresh skips fill_(127) on fused SwiGLU down when M-tail fill is in-kernel.
+    nbytes = dense_epilogues._mxfp8_activation_bases_nbytes(layout)
+    ws_buf = torch.zeros((nbytes,), dtype=torch.uint8)
+    fake_arena = SimpleNamespace(
+        views=lambda *_specs: (torch.empty((0,), dtype=torch.uint8), ws_buf)
+    )
+    fake_plan = SimpleNamespace(
+        memory_requirements=lambda: SimpleNamespace(scratch_nbytes=nbytes)
+    )
+    owner.outputs = [torch.empty((1,))]
+    owner.projections = [
+        SimpleNamespace(
+            is_fused_swiglu_down=True, encoded_layout=layout, rows=32, plan=fake_plan
+        )
+    ]
+    owner.refresh([fake_plan], fake_arena)
+    assert torch.all(owner.bound_encoded[2] == 0)
+
+    # PreparedFusedSwiGLUDown.__call__ skips torch.full when M-tail fill is in-kernel.
+    op_calls: list[tuple] = []
+    monkeypatch.setattr(
+        dense_epilogues,
+        "_swiglu_mxfp8_down_op",
+        lambda *args: op_calls.append(args),
+    )
+    proj(gate_up_sample)
+    assert len(op_calls) == 1
+    assert full_calls == []
+
+    # Generic helpers still default to fill_mtail=True so non-b12x quantizer callers stay safe.
+    buf = torch.zeros((nbytes,), dtype=torch.uint8)
+    _, _, default_mma = dense_epilogues.mxfp8_bases_from_byte_buffer(buf, layout, 32)
+    assert torch.all(default_mma == 127)
+    buf.zero_()
+    _, _, skipped_mma = dense_epilogues.mxfp8_bases_from_byte_buffer(
+        buf, layout, 32, fill_mtail=False
+    )
+    assert torch.all(skipped_mma == 0)
+    _, _, alloc_default_mma = dense_epilogues.allocate_mxfp8_activation_bases(
+        layout, 32, torch.device("cpu")
+    )
+    assert torch.all(alloc_default_mma == 127)
+    assert len(full_calls) == 1
 
 
 def test_register_dense_gemm_rope_accepts_quantized_mxfp8_alpha_is_one_false(
@@ -1778,3 +1893,154 @@ def test_prepared_fused_swiglu_down_provides_benchmark_call_for_multicandidate_r
     with pytest.raises(RuntimeError, match="already released"):
         req.benchmark_call(state)
     arena.release_preparation()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
+    or not torch.cuda.is_available()
+    or not dense_epilogues.supports_swiglu_quant_mtail_127(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1, a CUDA GPU, and b12x SUPPORTS_SWIGLU_QUANT_MTAIL_127",
+)
+@pytest.mark.parametrize(
+    ("rows", "out_features", "width"),
+    [
+        (1, 5120, 1536),
+        (16, 5120, 1536),
+        (64, 5120, 1536),
+        (192, 5120, 1536),
+        (16, 5120, 576),
+        (192, 5120, 576),
+    ],
+)
+@torch.no_grad()
+def test_fused_swiglu_down_skip_mtail_fill_poisoned_cuda_parity(
+    monkeypatch, rows: int, out_features: int, width: int
+):
+    """PreparedFusedSwiGLUDown matches bit-exact BF16 output with fill_mtail=False under poisoned scale_mma scratch."""
+    from b12x.gemm import blockscaled
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(46000 + rows * 17 + width)
+    k_alignment = 64 if width % 128 != 0 else 128
+    w_values = (
+        torch.randn((out_features, width), dtype=torch.float32, generator=gen, device=device)
+        * 0.5
+    ).to(torch.float8_e4m3fn)
+    w_scales = torch.randint(
+        122, 132, (out_features, width // 32), dtype=torch.uint8, generator=gen, device=device
+    )
+    pack_kw = {"k_alignment": k_alignment} if k_alignment != 128 else {}
+    weight = blockscaled.pack_weight(w_values, w_scales, recipe="mxfp8", **pack_kw)
+
+    row_gain = torch.exp2(torch.linspace(-1.5, 2.0, rows, device=device)).unsqueeze(1)
+    gate_up = (
+        torch.randn((rows, 2 * width), dtype=torch.float32, generator=gen, device=device)
+        * row_gain
+        * 0.5
+    ).to(torch.bfloat16)
+    output_bound_skip = torch.empty((rows, out_features), dtype=torch.bfloat16, device=device)
+    output_bound_fill = torch.empty((rows, out_features), dtype=torch.bfloat16, device=device)
+    output_func_decl = torch.empty((rows, out_features), dtype=torch.bfloat16, device=device)
+    arena = ScratchArena(device, overlap=False)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="fused-swiglu-mtail-skip",
+        workload_schema=f"m{rows}-n{out_features}-k{width}",
+        numerical_policy="default",
+        compile_workers=1,
+    ) as session:
+        session.register_scratch(arena)
+        proj_bound = dense_epilogues.PreparedFusedSwiGLUDown(
+            gate_up,
+            weight,
+            output_bound_skip,
+            session=session,
+            name="shared.down.bound",
+            workspace=arena,
+        )
+        proj_func = dense_epilogues.PreparedFusedSwiGLUDown(
+            gate_up,
+            weight,
+            output_func_decl,
+            session=session,
+            name="shared.down.func",
+            workspace=arena,
+        ).functional(session=session)
+        session.tune()
+
+        # Bound ScratchArena parity under repeated non-127 poison patterns (0x5A and UE8M0 0xFF).
+        for poison_byte in (0x5A, 0xFF):
+            arena.tensor.fill_(poison_byte)
+            output_bound_skip.fill_(float("nan"))
+            proj_bound(gate_up)
+            got_skip = output_bound_skip.clone()
+
+            # Verify padded M-tail rows and partial K-tail bytes in scale_mma were filled to UE8M0 127.
+            scale_mma_u8 = proj_bound.encoded_bases[2].view(torch.uint8)
+            m_tiles, k_tiles = int(scale_mma_u8.shape[1]), int(scale_mma_u8.shape[2])
+            unswizzled = (
+                scale_mma_u8.view(m_tiles, k_tiles, 32, 4, 4)
+                .permute(0, 3, 2, 1, 4)
+                .contiguous()
+                .view(m_tiles * 128, k_tiles * 4)
+            )
+            assert torch.all(unswizzled[rows:, :] == 127)
+            k_groups = width // 32
+            if k_groups % 4 != 0:
+                assert torch.all(unswizzled[:rows, k_groups:] == 127)
+
+            arena.tensor.fill_(poison_byte)
+            proj_bound.encoded_bases[2].fill_(127)
+            output_bound_skip.fill_(float("nan"))
+            proj_bound(gate_up)
+            output_bound_fill.copy_(output_bound_skip)
+
+            torch.cuda.synchronize(device)
+            assert torch.equal(
+                got_skip.view(torch.int16), output_bound_fill.view(torch.int16)
+            ), f"bound output mismatch for rows={rows}, width={width}, poison=0x{poison_byte:02x}"
+
+        # Functional mode parity with CUDA caching allocator poisoned to 0x5A5A5A5A before each call.
+        poison_nbytes = max(
+            4 * 1024 * 1024,
+            dense_epilogues._mxfp8_activation_bases_nbytes(proj_func.encoded_layout) * 4,
+        )
+        poison_slab = torch.empty((poison_nbytes,), dtype=torch.uint8, device=device)
+        poison_slab.fill_(0x5A)
+        del poison_slab
+
+        traced_skip = make_fx(lambda x: proj_func(x))(gate_up)
+        skip_ops = [
+            str(node.target)
+            for node in traced_skip.graph.nodes
+            if node.op == "call_function"
+        ]
+        assert "aten.full.default" not in skip_ops
+        out_func_skip = traced_skip(gate_up)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                dense_epilogues.blockscaled,
+                "SUPPORTS_SWIGLU_QUANT_MTAIL_127",
+                False,
+                raising=False,
+            )
+            traced_fill = make_fx(lambda x: proj_func(x))(gate_up)
+            fill_ops = [
+                str(node.target)
+                for node in traced_fill.graph.nodes
+                if node.op == "call_function"
+            ]
+            assert "aten.full.default" in fill_ops
+            out_func_fill = traced_fill(gate_up)
+
+        torch.cuda.synchronize(device)
+        assert torch.equal(
+            out_func_skip.view(torch.int16), out_func_fill.view(torch.int16)
+        ), f"functional output mismatch for rows={rows}, width={width}"
+        assert torch.equal(
+            out_func_skip.view(torch.int16), output_bound_fill.view(torch.int16)
+        ), f"functional vs bound mismatch for rows={rows}, width={width}"

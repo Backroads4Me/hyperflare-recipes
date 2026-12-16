@@ -285,8 +285,13 @@ def test_sm103_low_latency_fp8_query_swizzle_and_compile_targets():
 
     # Verify CompileJob targets resolve cleanly into hyperflare_recipes.components.sm103_projection.
     detected = SimpleNamespace(ordinal=0)
-    packed_q = sm103_projection.PackedProjectionQuery(
+    pdl_packed_q = sm103_projection.PackedProjectionQuery(
         recipe="mxfp8", rows=8, in_features=128, padded_in_features=128,
+        out_features=128, global_scale_kind="none", workspace_form="provided",
+    )
+    assert sm103_projection.plan(pdl_packed_q)._compile_jobs(None, detected) == ()
+    packed_q = sm103_projection.PackedProjectionQuery(
+        recipe="mxfp8", rows=8, in_features=96, padded_in_features=128,
         out_features=128, global_scale_kind="none", workspace_form="provided",
     )
     packed_plan = sm103_projection.plan(packed_q)

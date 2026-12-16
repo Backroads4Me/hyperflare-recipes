@@ -20,7 +20,7 @@ def test_checkpoint_text_reference_bos_repeatability():
     assert os.environ.get("CUDA_VISIBLE_DEVICES"), "assign a CUDA device explicitly"
     checkpoint = Path(os.environ.get("FLARE_MUSE_SPARK_CHECKPOINT",
         "/data/cache/huggingface/hub/models--meta-models--Muse-Spark-Open-816B-A42B-NVFP4/snapshots/4239e4db19376904f2e82c167e78f70abb5455fe"))
-    if not checkpoint.is_dir():
+    if not (checkpoint / "config.json").is_file() or not (checkpoint / "model.safetensors.index.json").is_file():
         pytest.skip("Muse Spark checkpoint is unavailable")
     torch.cuda.reset_peak_memory_stats()
     hidden, logits = text_logits(checkpoint, [200000])

@@ -27,8 +27,9 @@ class FakeAllReduce:
 
 
 class FakeSampling:
-    def __init__(self, logits, *args, sample_enabled=None):
+    def __init__(self, logits, *args, sample_enabled=None, grammar_delivery=None):
         self.logits = logits
+        self.grammar_delivery = grammar_delivery
         self.calls = []
 
     def prepare(self):

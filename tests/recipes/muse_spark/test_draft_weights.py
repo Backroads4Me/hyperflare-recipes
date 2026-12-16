@@ -22,7 +22,7 @@ DRAFT = CACHE / 'models--nvidia--Muse-Spark-Open-816B-A42B-DFlash2/snapshots' / 
 
 @pytest.fixture
 def config():
-    if not TARGET.is_dir() or not DRAFT.is_dir():
+    if not (TARGET / "config.json").is_file() or not (DRAFT / "config.json").is_file():
         pytest.skip("Muse Spark target and DFlash2 checkpoint configurations are unavailable")
     return ModelConfig.load(TARGET, draft_snapshot=DRAFT)
 

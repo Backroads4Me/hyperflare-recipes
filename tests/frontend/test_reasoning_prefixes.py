@@ -25,10 +25,19 @@ def test_native_message_anchor_survives_reasoning_history(directory, variable, r
 
     from ignition.preparation.frontend import annotated_template_asset
 
+    import ignition
+
     snapshot = Path(os.environ.get(variable, f"/data/models/{directory}"))
     if not (snapshot / "tokenizer.json").is_file():
         pytest.skip(f"requires {directory} checkpoint frontend assets")
-    manifest = str(ROOT / "helios/Cargo.toml")
+    manifest_path = next(
+        (base / "helios/Cargo.toml" for base in (ROOT, Path(ignition.__file__).resolve().parents[1])
+         if (base / "helios/Cargo.toml").is_file()),
+        None,
+    )
+    if manifest_path is None:
+        pytest.skip("helios/Cargo.toml is unavailable outside a sibling hyperflare-inference checkout")
+    manifest = str(manifest_path)
     subprocess.run(["cargo", "build", "--quiet", "--manifest-path", manifest,
                     "--features", "frontend,test-tools", "--bin", "test_frontend"], check=True)
     target = json.loads(subprocess.check_output([

@@ -14,7 +14,10 @@ from hyperflare_recipes.components.megamoe import (
     CONTRACT as MEGAMOE_CONTRACT,
     MegaMoeGeometry,
     MegaMoeQuery,
+    PreparedMegaMoe,
+    _max_prefill_sparse_bounds,
     _stage_constants,
+    _tiered_block_m,
     _validate_inputs,
     _validate_weights,
 )
@@ -86,11 +89,19 @@ def test_megamoe_geometry_and_query_encoding():
         (4, 16, 5, 128, 128, 0),
         (4, 16, 2, 192, 128, 0),
         (4, 16, 2, 128, 64, 0),
-        (4, 16, 2, 128, 128, 2),
+        (4, 16, 2, 128, 128, 3),
         (4, 16, True, 128, 128, 0),
     ):
         with pytest.raises(ValueError, match="128-aligned widths"):
             MegaMoeGeometry(*args)
+
+    assert MegaMoeGeometry(4, 16, 2, 128, 128, 2).shared_experts == 2
+    assert MegaMoeGeometry(4, 16, 2, 8192, 4096, 0, activation="relu2", l1_only_sparse=True).l1_only_sparse is True
+    for bad_hidden, bad_inter in ((128, 4096), (8192, 128), (128, 128)):
+        with pytest.raises(ValueError, match="hidden=8192, intermediate=4096, and top_k <= 8"):
+            MegaMoeGeometry(4, 16, 2, bad_hidden, bad_inter, 0, activation="relu2", l1_only_sparse=True)
+    with pytest.raises(ValueError, match="top_k <= 8"):
+        MegaMoeGeometry(16, 16, 9, 8192, 4096, 0, activation="relu2", l1_only_sparse=True)
 
     query = MegaMoeQuery(
         rows=64,
@@ -122,6 +133,8 @@ def test_stage_query_validation_and_encoding():
     assert StageQuery(**dict(encoded)) == query
     two_plane = StageQuery(rows=4, words=(1024, 0, 512, 0), min_cold=2)
     assert two_plane.words == (1024, 0, 512, 0)
+
+    assert StageQuery(rows=4, words=(1024, 0, 512, 0), min_cold=1).words == (1024, 0, 512, 0)
 
     for args in (
         (0, (1, 1, 1, 1), 1),
@@ -228,6 +241,14 @@ def test_host_tier_copy_weights_and_layer_layout_validation():
         with pytest.raises(ValueError, match="cover canonical experts"):
             layout.load(loader, prefix_override, shared_prefix=shared_prefix, block_size=(32, 32), name="invalid")
 
+    relu2_workspace = SimpleNamespace(
+        geometry=MegaMoeGeometry(experts=2, capacity=16, top_k=1, hidden=128, intermediate=128, shared_experts=0, activation="relu2"),
+        buffer=torch.empty(0, dtype=torch.int8),
+    )
+    relu2_layout = MegaMoeLayerLayout(relu2_workspace, (0,), (1,), storage=None)
+    with pytest.raises(ValueError, match="only supports gated SwiGLU"):
+        relu2_layout.load(loader, prefixes, shared_prefix=None, block_size=(32, 32), name="relu2")
+
 
 def test_prepare_megamoe_inputs_cpu_validation():
     x = torch.zeros((4, 128), dtype=torch.bfloat16)
@@ -267,3 +288,125 @@ def test_delivered_fp8_projection_rejects_invalid_weights():
     scales = torch.zeros((64, 1), dtype=torch.int32)
     with pytest.raises(ValueError, match="reference-packed FP8 weights"):
         DeliveredFP8Projection((weight, scales), ready=ready, timings=timings, interval=0)
+
+
+def test_megamoe_prefill_sparse_bounds_cover_all_row_counts():
+    experts, top_k = 256, 8
+    for capacity in (512, 1024, 4096):
+        max_blocks, max_rows = _max_prefill_sparse_bounds(experts, capacity, top_k)
+        for t in range(33, capacity + 1):
+            bm = _tiered_block_m(experts, t, top_k)
+            blocks = experts + (t * top_k + bm - 1) // bm
+            assert max_blocks >= blocks
+            assert max_rows >= blocks * bm
+
+    calls = []
+
+    class FakeLibrary:
+        def get_block_m_for_mega_moe(self, ranks, num_experts, cap, num_tokens, num_topk, mma_type):
+            calls.append((ranks, num_experts, cap, num_tokens, num_topk, mma_type))
+            return 64
+
+    blocks, rows = _max_prefill_sparse_bounds(256, 64, 8, library=FakeLibrary())
+    assert len(calls) == 64
+    assert calls[0] == (1, 256, 64, 1, 8, "fp8xfp4")
+    assert blocks == 256 + (64 * 8 + 63) // 64
+    assert rows == blocks * 64
+
+
+def test_ergo_split_down_custom_op_mutates_args():
+    import hyperflare_recipes.components.ergo_split_down  # noqa: F401
+
+    decode_mutated = {
+        arg.name for arg in torch.ops.flare.ergo_sparse_down_decode.default._schema.arguments
+        if arg.alias_info is not None and arg.alias_info.is_write
+    }
+    assert {"sparse_act_cnt", "sparse_num_blocks", "v_buf", "slot_out", "y_out"} <= decode_mutated
+
+    prefill_mutated = {
+        arg.name for arg in torch.ops.flare.ergo_prefill_down.default._schema.arguments
+        if arg.alias_info is not None and arg.alias_info.is_write
+    }
+    assert {"sparse_num_blocks", "slot_out", "sum_sq_buf", "y_out", "v_buf"} <= prefill_mutated
+
+
+def test_megamoe_shared_experts_two_and_staged_l1_only_sparse_guards():
+    g = MegaMoeGeometry(experts=4, capacity=64, top_k=2, hidden=128, intermediate=128, shared_experts=2, activation="relu2")
+    inter = g.intermediate * g.shared_experts
+    gate_up = (
+        torch.zeros((inter, g.hidden), dtype=torch.float8_e4m3fn),
+        torch.empty((g.hidden // 128, inter), dtype=torch.int32).transpose(0, 1),
+    )
+    down = (
+        torch.zeros((g.hidden, inter), dtype=torch.float8_e4m3fn),
+        torch.empty((inter // 128, g.hidden), dtype=torch.int32).transpose(0, 1),
+    )
+    _validate_weights(MegaMoeWeights(gate_up, down), g, shared=True)
+
+    wrong_gate_up = (
+        torch.zeros((g.intermediate, g.hidden), dtype=torch.float8_e4m3fn),
+        torch.empty((g.hidden // 128, g.intermediate), dtype=torch.int32).transpose(0, 1),
+    )
+    with pytest.raises(ValueError, match="packed values and MN-major UTCCP scales"):
+        _validate_weights(MegaMoeWeights(wrong_gate_up, down), g, shared=True)
+
+    g_sparse = MegaMoeGeometry(
+        experts=4, capacity=64, top_k=2, hidden=8192, intermediate=4096, shared_experts=0, activation="relu2", l1_only_sparse=True
+    )
+    dummy = PreparedMegaMoe.__new__(PreparedMegaMoe)
+    dummy.workspace = SimpleNamespace(geometry=g_sparse, buffer=torch.empty(0, dtype=torch.int8))
+    dummy.plan = SimpleNamespace(
+        query=MegaMoeQuery(
+            rows=4, experts=4, capacity=64, top_k=2, hidden=8192, intermediate=4096, shared_experts=0,
+            x_sf_stride=(1, 64), shared_sf_stride=(0, 0), shared_block_m=1, clamp=0.0,
+            host_rows=2, host_lane_clusters=2, activation="relu2", l1_only_sparse=True,
+        )
+    )
+    dummy.matrices = []
+    dummy.control = None
+    dummy.host_tier = object()
+    dummy.encoded_inputs = lambda: (None, None, None, None, None, 1)
+    x = torch.zeros((4, 8192), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    probs = torch.ones((4, 2), dtype=torch.float32)
+    pad = torch.zeros((4,), dtype=torch.bool)
+    with pytest.raises(ValueError, match="not supported with l1_only_sparse"):
+        dummy(x, ids, probs, pad, staged=(object(), object()))
+    with pytest.raises(ValueError, match="not supported with l1_only_sparse"):
+        dummy.encoded(x, inputs=(None, None), staged=(object(), object()))
+
+
+def test_megamoe_sparse_decode_block_m_boundary_and_prefill_bounds():
+    from hyperflare_recipes.components.ergo_split_down import DECODE_MAX_BLOCK_M, run_sparse_down_decode
+
+    # With 4 experts, 32 tokens, top_k=8 -> expected=64 -> block_m=64 > 16 even though t <= 32.
+    bm = _tiered_block_m(4, 32, 8)
+    assert bm > DECODE_MAX_BLOCK_M
+    max_blocks, max_rows = _max_prefill_sparse_bounds(4, 32, 8)
+    expected_blocks = 4 + (32 * 8 + bm - 1) // bm
+    assert max_blocks >= expected_blocks
+    assert max_rows >= expected_blocks * bm
+
+    # Direct wrapper must reject producer block_m > 16 before touching CUDA kernels.
+    empty = torch.empty((1,), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="producer block_m in \\[1, 16\\]"):
+        run_sparse_down_decode(
+            w_hbm=empty,
+            w_host=empty,
+            down_slot_map=empty,
+            s_base=empty,
+            s_delta=empty,
+            sparse_act_idx=empty,
+            sparse_act_cnt=empty,
+            sparse_act_val=torch.empty((1, 4096, 16), dtype=torch.bfloat16),
+            sparse_meta=empty,
+            sparse_num_blocks=empty,
+            post_norm_w=empty,
+            topk_idx=empty,
+            topk_weights=empty,
+            v_buf=torch.empty((1, 16, 8192), dtype=torch.float32),
+            slot_out=empty,
+            shared_out=None,
+            y_out=empty,
+            block_m=32,
+        )

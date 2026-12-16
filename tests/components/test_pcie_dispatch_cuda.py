@@ -89,9 +89,19 @@ def _rank(rank, rendezvous):
                 result = torch.empty_like(source)
                 operation = PreparedAllReduce(source, output, runtime=runtime, session=session,
                                               coordinator=coordinator, name=name)
-                expected_surface = ("PCIeTwoShotBF16.all_reduce" if not alias
-                    and 65536 <= source.numel() * 2 <= 2 << 20 else "OneshotAllReduce.all_reduce")
-                assert operation.plan.query.surface == expected_surface, (name, operation.plan.query.surface)
+                query = operation.plan.query
+                if hasattr(query, "alternatives"):
+                    surface = query.alternatives[query.default.implementation]["surface"]
+                    if not alias and 65536 <= source.numel() * 2 <= 2 << 20:
+                        assert "twoshot" in query.alternatives
+                        assert query.alternatives["twoshot"]["surface"] == "PCIeTwoShotBF16.all_reduce"
+                        assert surface in ("PCIeTwoShotBF16.all_reduce", "OneshotAllReduce.all_reduce")
+                    else:
+                        assert surface == "OneshotAllReduce.all_reduce", (name, surface)
+                else:
+                    expected_surface = ("PCIeTwoShotBF16.all_reduce" if not alias
+                        and 65536 <= source.numel() * 2 <= 2 << 20 else "OneshotAllReduce.all_reduce")
+                    assert query.surface == expected_surface, (name, query.surface)
                 cases.append((name, source, output, result, operation))
             session.tune(show_progress=False)
             # Unused declarations must not invalidate capture of the prepared catalog.

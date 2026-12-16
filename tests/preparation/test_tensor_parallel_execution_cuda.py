@@ -21,29 +21,34 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
 
 
 class RankForward:
-    def __init__(self, batch, agreement, completion, rank):
-        self.batch, self.agreement, self.completion = batch, agreement, completion
+    def __init__(self, batch, agreement, completion, logits, rank):
+        self.batch, self.agreement, self.completion, self.logits = batch, agreement, completion, logits
         self.compilation_variant = "sample" if rank == 0 else "consume"
 
     def __call__(self):
-        self.batch.begin(self.agreement(self.batch.validate()))
-        self.batch.finish()
-        self.completion()
+        validation, present = self.batch.validate()
+        metadata = self.batch.begin(self.agreement(validation), present)
+        self.batch.finish(metadata)
+        self.completion.run(self.logits)
 
 
 def _rank(rank, world, rendezvous, sockets, fields, compilation):
-    from hyperflare_recipes.components.collectives import PreparedAllReduce
+    from hyperflare_recipes.components.collectives import (
+        PreparedAllReduce,
+        create_all_reduce_runtime,
+        create_result_broadcast_runtime,
+        prepare_sampling_broadcast,
+    )
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from ignition.components.sampling import (
         AdmissionBuffers,
         DeviceRequestState,
         PreparedAdmission,
-        PreparedCompletion,
         PreparedSampling,
         RequestAdmission,
     )
+    from ignition.preparation.capture import reset_captured_graphs
     from ignition.preparation.collectives import CollectivePreparation
-    from hyperflare_recipes.components.collectives import create_all_reduce_runtime
     from ignition.preparation.compilation import compile_forward
     from ignition.preparation.execution import GraphSignature, PreparedExecution
     from ignition.preparation.tuning import RecordedPreparationSession
@@ -68,6 +73,18 @@ def _rank(rank, world, rendezvous, sockets, fields, compilation):
     group = dist.group.WORLD
     coordinator = CollectivePreparation(group)
     runtime = create_all_reduce_runtime(group, device, max_tokens=1, hidden_size=8)
+    result_runtime = create_result_broadcast_runtime(
+        group,
+        device,
+        layouts=(
+            dict(
+                sampled=((1,), torch.int64),
+                valid=((1,), torch.bool),
+                maximum=((1,), torch.float32),
+                mass=((1, 1), torch.float32),
+            ),
+        ),
+    )
     worker, graphs = None, {}
     try:
         requests = DeviceRequestState.allocate(device, vocab_size=154880)
@@ -85,21 +102,34 @@ def _rank(rank, world, rendezvous, sockets, fields, compilation):
             for mode, capacity in (("prefill", 128), ("decode", 1)):
                 metadata = DecoderMetadata.allocate(capacity, 1, 32, device)
                 batch = PreparedBatch(inputs, requests, metadata, mode=mode,
-                    shard=TensorParallelShard(rank, world), pages=64)
-                agreement = PreparedAllReduce(batch.validation_input, batch.validation_sum,
-                    runtime=runtime, coordinator=coordinator, session=session, name=f"{mode}.validation")
+                    shard=TensorParallelShard(rank, world),
+                    pages=torch.tensor([64], dtype=torch.int64, device=device))
+                validation_in = torch.empty((1, max(8, 2 * requests.capacity)), dtype=torch.bfloat16, device=device)
+                agreement = PreparedAllReduce(validation_in, torch.empty_like(validation_in),
+                    runtime=runtime, coordinator=coordinator, session=session, name=f"{mode}.validation").functional(session=session)
+                batch.functional()
                 arguments = (requests, inputs.row_slot_ids[:1], inputs.row_generations[:1],
                              inputs.live_rows, completion_outputs(records), frame, sequence)
+                logits = torch.full((1, requests.vocab_size), -torch.inf, device=device, dtype=torch.bfloat16)
                 if rank == 0:
-                    logits = torch.full((1, requests.vocab_size), -torch.inf, device=device, dtype=torch.bfloat16)
                     logits[0, 11:14] = 0
-                    completion = PreparedSampling(logits, *arguments, sample_enabled=inputs.sample_enabled[:1])
                 else:
-                    completion = PreparedCompletion(*arguments)
+                    logits[0, 17] = 0
+                completion = PreparedSampling(
+                    logits, *arguments, sample_enabled=inputs.sample_enabled[:1], grammar_delivery=False
+                )
                 completion.prepare()
-                forward = RankForward(batch, agreement, completion, rank)
+                prepare_sampling_broadcast(
+                    completion,
+                    runtime=result_runtime,
+                    session=session,
+                    coordinator=coordinator,
+                    name=f"{mode}.sampling",
+                )
+                completion.functional(session=session)
+                forward = RankForward(batch, agreement, completion, logits, rank)
                 operations[mode] = forward
-                owners.extend((batch, metadata, agreement, completion))
+                owners.extend((batch, metadata, agreement, completion, logits))
                 signatures[mode] = GraphSignature(mode, 1, capacity, tuple(inputs.buffers()))
             session.tune()
             stream = torch.cuda.Stream(device=device)
@@ -144,7 +174,7 @@ def _rank(rank, world, rendezvous, sockets, fields, compilation):
             buffers.update({name: getattr(admission, name) for name in admission.__dataclass_fields__})
             buffers.update(completion_records=records, frame_index=frame, submission_sequence=sequence)
             prepared = PreparedExecution(device=rank, graphs=graphs, buffers=buffers, signatures=signatures,
-                resources=(requests, inputs, admission, operations, owners, session, runtime, stream))
+                resources=(requests, inputs, admission, operations, owners, session, runtime, result_runtime, stream))
             torch.cuda.synchronize(device)
             dist.barrier(group=group)
             before = torch.cuda.memory_stats(device)
@@ -182,12 +212,15 @@ def _rank(rank, world, rendezvous, sockets, fields, compilation):
                 host.page_tables[2].copy_(torch.arange(32) + 7)
                 host.sample_enabled[0] = 1
                 for step in range(4):
-                    record = replay("prefill" if step == 0 else "decode", host.buffers())
+                    graph_name = "prefill" if step == 0 else "decode"
+                    payload = host.buffers() if step == 0 else {
+                        k: v for k, v in host.buffers().items() if k != "token_ids"
+                    }
+                    record = replay(graph_name, payload)
                     assert record[:4] == [7, step + 2, 65 + step, step + 1]
                     assert record[4] in (11, 12, 13)
                     assert record[5:8] == [2 if step == 3 else 1, 0, 0]
                     host.query_lengths[0] = 1
-                    host.token_ids[0] = record[4]
                 worker.close()
                 assert worker.drained
                 worker = None
@@ -195,13 +228,13 @@ def _rank(rank, world, rendezvous, sockets, fields, compilation):
             for key in ("allocation.all.allocated", "allocation.all.freed", "segment.all.allocated", "segment.all.freed"):
                 assert before[key] == after[key], key
             assert requests.consumed_tokens[2] == 68
-            assert requests.generated_tokens[2] == (4 if rank == 0 else 0)
-            assert requests.rng_counter[2] == (4 if rank == 0 else 0)
+            assert requests.generated_tokens[2] == 4
+            assert requests.rng_counter[2] == 4
     finally:
         if worker is not None:
             worker.close()
-        for graph in graphs.values():
-            graph.reset()
+        reset_captured_graphs(graphs.values())
+        result_runtime.close()
         runtime.close()
         dist.destroy_process_group()
         for pair in sockets:

@@ -180,7 +180,8 @@ def test_fused_mxfp8_wo_components_compile_replay_0ulp(
     mla_fused_bytes = sum(s.nbytes for s in mla_fused.plan.scratch_specs())
     wo_ref_bytes = sum(s.nbytes for s in wo_ref.plan.scratch_specs())
     wo_fused_bytes = sum(s.nbytes for s in wo_fused.plan.scratch_specs())
-    assert mla_ref_bytes - mla_fused_bytes >= m_rows * heads * 512 * 2
+    assert mla_fused_bytes <= mla_ref_bytes
+    assert mla_fused_bytes < m_rows * heads * 512 * 2
     assert wo_ref_bytes - wo_fused_bytes >= m_rows * heads * 512
 
     def ref_fn():
@@ -291,6 +292,7 @@ def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
                 checkpoint=f"ds41-fused-wo-{tokens}-{pipelined_mode}-{enable_fused}",
                 workload_schema="prefill-fused-wo",
                 numerical_policy="checkpoint",
+                autotune_effort="off",
                 compile_workers=2,
             ) as session:
                 session.register_scratch(arena)

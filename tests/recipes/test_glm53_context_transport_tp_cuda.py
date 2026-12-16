@@ -19,7 +19,7 @@ def _worker(rank, rendezvous, cache_dir):
     from ignition import runtime_patches
     runtime_patches.apply()
     import torch.distributed as dist
-    from ignition.preparation.capture import capture_forwards
+    from ignition.preparation.capture import capture_forwards, reset_captured_graphs
     from ignition.preparation.collectives import CollectivePreparation
     from hyperflare_recipes.components.collectives import create_varlen_gather_runtime
     from ignition.preparation.execution import GraphSignature
@@ -73,8 +73,7 @@ def _worker(rank, rendezvous, cache_dir):
                     torch.cuda.synchronize(device)
                     fixture.validate()
     finally:
-        for graph in graphs.values():
-            graph.reset()
+        reset_captured_graphs(graphs.values())
         if fixture is not None:
             fixture.shared.close()
         if runtime is not None:
@@ -184,7 +183,7 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False, cache_dir=N
     import torch.distributed as dist
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.components.shared_pages import SharedPages
-    from ignition.preparation.capture import capture_forwards
+    from ignition.preparation.capture import capture_forwards, reset_captured_graphs
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
     from ignition.preparation.collectives import CollectivePreparation
     from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_varlen_gather_runtime
@@ -367,8 +366,7 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False, cache_dir=N
                         a, b = a[:boundary_end], b[:boundary_end]
                     assert torch.equal(a, b), f"hybrid differs from pull at end={boundary_end} in {name}"
     finally:
-        for graph in graphs.values():
-            graph.reset()
+        reset_captured_graphs(graphs.values())
         if shared is not None:
             shared.close()
         for runtime in (records, candidates):
@@ -393,7 +391,7 @@ def _latency_worker(rank, rendezvous, positions, cache_dir):
     from ignition import runtime_patches
     runtime_patches.apply()
     import torch.distributed as dist
-    from ignition.preparation.capture import capture_forwards
+    from ignition.preparation.capture import capture_forwards, reset_captured_graphs
     from ignition.preparation.collectives import CollectivePreparation
     from hyperflare_recipes.components.collectives import create_varlen_gather_runtime
     from ignition.preparation.execution import GraphSignature
@@ -490,8 +488,7 @@ def _latency_worker(rank, rendezvous, positions, cache_dir):
                     f"hybrid={hybrid_ms} ms/L, ring={ring_ms} ms/L"
                 )
     finally:
-        for graph in graphs.values():
-            graph.reset()
+        reset_captured_graphs(graphs.values())
         if fixture is not None:
             fixture.shared.close()
         if runtime is not None:

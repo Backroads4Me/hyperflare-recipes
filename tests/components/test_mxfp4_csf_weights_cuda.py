@@ -111,8 +111,9 @@ def experts(request, tmp_path_factory):
 @pytest.mark.parametrize("tokens", [1, 32, 256, 4096])
 @pytest.mark.parametrize("compiled", [False, True])
 @torch.no_grad()
-def test_csf_experts_match_expanded_scales_with_poisoned_shared_scratch(experts, tokens, compiled):
-    from b12x.preparation import PreparationSession
+def test_csf_experts_match_expanded_scales_with_poisoned_shared_scratch(experts, tokens, compiled, monkeypatch):
+    from dataclasses import replace
+    from b12x.preparation import PreparationSession, detect_device
     from b12x.moe import fused_moe as moe
     from hyperflare_recipes.components.moe import PreparedRoutedExperts
 
@@ -122,15 +123,34 @@ def test_csf_experts_match_expanded_scales_with_poisoned_shared_scratch(experts,
     ids = (torch.arange(tokens, device="cuda:0") % 2).to(torch.int32)[:, None]
     weights = torch.ones((tokens, 1), dtype=torch.float32, device="cuda:0")
     graphs = []
+    orig_plan_execution = moe.plan_execution
+    device_identity = detect_device(x.device).identity
     with PreparationSession(device=x.device, autotune=False, compile_workers=0) as session:
         for layer in owners:
             pair = []
+            compressed_tile_m = None
             for owner in layer:
                 out = torch.empty_like(x)
-                # Atomic output accumulation can vary even between two expanded-scale calls.
-                # Deterministic reduction makes exact equality a valid storage-format oracle.
+                # Atomic output accumulation and differing MMA tile_m can vary even between two
+                # expanded-scale calls. Matching the CSF tactic's dynamic_tile_m with deterministic
+                # reduction keeps exact equality a valid storage-format oracle.
+                if compressed_tile_m is not None:
+                    def _matched_plan_execution(*args, _tile_m=compressed_tile_m, **kwargs):
+                        plan = orig_plan_execution(*args, **kwargs)
+                        default = plan.contract.default_config(plan.query, device_identity)
+                        if getattr(default, "dynamic_tile_m", None) not in (None, _tile_m):
+                            plan = orig_plan_execution(
+                                *args, **kwargs, override=replace(default, dynamic_tile_m=_tile_m)
+                            )
+                        return plan
+
+                    monkeypatch.setattr(moe, "plan_execution", _matched_plan_execution)
+                else:
+                    monkeypatch.setattr(moe, "plan_execution", orig_plan_execution)
                 operation = PreparedRoutedExperts(x, owner, ids, weights, out, session=session,
                     name=f"expert-{len(graphs)}-{len(pair)}", routing=moe.RoutingSpec(deterministic_output=True))
+                if compressed_tile_m is None:
+                    compressed_tile_m = getattr(operation.plan._prepared.selection.config, "dynamic_tile_m", None)
                 call = operation
                 if compiled:
                     from ignition.preparation.compilation import compile_forward
@@ -141,6 +161,7 @@ def test_csf_experts_match_expanded_scales_with_poisoned_shared_scratch(experts,
                     call()
                 pair.append((graph, out, call))
             graphs.append(pair)
+        monkeypatch.setattr(moe, "plan_execution", orig_plan_execution)
         for index in (0, 1, 0, 1):
             for buffer in buffers:
                 buffer.fill_(255)

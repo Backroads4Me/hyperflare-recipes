@@ -456,6 +456,7 @@ def test_functional_non_sampling_decoders_skip_head_during_forward():
     gemma.embedding = lambda *, token_ids, num_rows: token_ids[:, None].expand(-1, 4).to(torch.bfloat16)
     gemma.embed_scale = torch.tensor(1, dtype=torch.bfloat16)
     gemma.ple_embedding = None
+    gemma.vision = None
     gemma.layers = []
     gemma.weights = SimpleNamespace(norm=None)
     gemma.eps, gemma.softcap = 1e-6, 0.5
