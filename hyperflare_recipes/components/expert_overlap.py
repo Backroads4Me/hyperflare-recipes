@@ -14,6 +14,7 @@ from hyperflare_recipes.components.dense_epilogues import (
     is_fused_swiglu_down_plan,
     mxfp8_bases_from_byte_buffer,
     run_fused_swiglu_down,
+    supports_swiglu_quant_mtail_127,
 )
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.linear import QuantizedProjection
@@ -300,7 +301,10 @@ class ConcurrentSharedExpert:
                 if getattr(projection, "is_fused_swiglu_down", False):
                     refreshed.extend(
                         mxfp8_bases_from_byte_buffer(
-                            self.workspace, projection.encoded_layout, projection.rows
+                            self.workspace,
+                            projection.encoded_layout,
+                            projection.rows,
+                            fill_mtail=not supports_swiglu_quant_mtail_127(),
                         )
                     )
             if refreshed:
@@ -316,13 +320,24 @@ class ConcurrentSharedExpert:
             outputs = [torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                        for shape, stride, dtype in self.output_layouts]
             workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
-            encoded = [torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.encoded_layouts]
             fused_down_layout = getattr(self, "fused_down_layout", None)
-            if fused_down_layout is not None:
+            if fused_down_layout is not None and not supports_swiglu_quant_mtail_127():
                 offset, layout = fused_down_layout
-                encoded[offset:offset + 3] = list(
-                    allocate_mxfp8_activation_bases(layout, int(source.shape[0]), source.device)
+                prefix = [torch.empty(shape, dtype=dtype, device=source.device)
+                          for shape, dtype in self.encoded_layouts[:offset]]
+                middle = list(
+                    allocate_mxfp8_activation_bases(
+                        layout,
+                        int(source.shape[0]),
+                        source.device,
+                        fill_mtail=True,
+                    )
                 )
+                suffix = [torch.empty(shape, dtype=dtype, device=source.device)
+                          for shape, dtype in self.encoded_layouts[offset + 3:]]
+                encoded = prefix + middle + suffix
+            else:
+                encoded = [torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.encoded_layouts]
             pending = PendingSharedExpert(source, outputs, workspace, encoded)
             _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
                 self.scale_kinds, outputs, workspace, self.plans, self.activation, self.limit, self.round_silu,

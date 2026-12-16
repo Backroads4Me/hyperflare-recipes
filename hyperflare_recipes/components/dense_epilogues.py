@@ -53,6 +53,11 @@ def supports_swiglu_quantize_rows() -> bool:
     return bool(getattr(blockscaled, "SUPPORTS_SWIGLU_QUANTIZE_ROWS", False))
 
 
+def supports_swiglu_quant_mtail_127() -> bool:
+    """True when b12x MXFP8 row and SwiGLU quantizers fill M-tail and K-tail scale_mma with UE8M0 127."""
+    return bool(getattr(blockscaled, "SUPPORTS_SWIGLU_QUANT_MTAIL_127", False))
+
+
 def supports_k_alignment_64() -> bool:
     """True when b12x supports K-alignment 64 for MXFP8 weights and dense rows."""
     return bool(getattr(blockscaled, "SUPPORTS_K_ALIGNMENT_64", False))
@@ -622,14 +627,16 @@ def allocate_mxfp8_activation_bases(
     encoded_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...],
     rows: int,
     device: torch.device,
+    *,
+    fill_mtail: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Allocate contiguous MXFP8 activation bases; fill padded MMA scale rows with UE8M0 1.0."""
+    """Allocate contiguous MXFP8 activation bases; fill padded MMA scale rows with UE8M0 1.0 when needed."""
     (val_shape, val_dtype), (row_shape, row_dtype), (mma_shape, mma_dtype) = (
         encoded_layout
     )
     values = torch.empty(val_shape, dtype=val_dtype, device=device)
     scale_rows = torch.empty(row_shape, dtype=row_dtype, device=device)
-    if rows % 128 == 0:
+    if rows % 128 == 0 or not fill_mtail:
         scale_mma = torch.empty(mma_shape, dtype=mma_dtype, device=device)
     else:
         scale_mma = torch.full(mma_shape, 127, dtype=mma_dtype, device=device)
@@ -674,6 +681,8 @@ def mxfp8_bases_from_byte_buffer(
     storage: torch.Tensor,
     encoded_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...],
     rows: int,
+    *,
+    fill_mtail: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Slice 256-byte-aligned MXFP8 activation bases from a contiguous uint8 byte buffer."""
     views = []
@@ -683,7 +692,7 @@ def mxfp8_bases_from_byte_buffer(
         views.append(storage.narrow(0, offset, size).view(dtype).reshape(shape))
         offset += (size + 255) // 256 * 256
     values, scale_rows, scale_mma = views
-    if rows % 128 != 0 and storage.device.type != "meta":
+    if rows % 128 != 0 and fill_mtail and storage.device.type != "meta":
         scale_mma.fill_(127)
     return values, scale_rows, scale_mma
 
@@ -693,11 +702,13 @@ def _mxfp8_bases_from_workspace(
     encoded_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...],
     rows: int,
     device: torch.device,
+    *,
+    fill_mtail: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Slice declaration or bound MXFP8 activation bases from preparation workspace when available."""
     if isinstance(workspace, ScratchArena):
         values, scale_rows, scale_mma = workspace.views(*encoded_layout)
-        if rows % 128 != 0 and device.type != "meta":
+        if rows % 128 != 0 and fill_mtail and device.type != "meta":
             scale_mma.fill_(127)
         return values, scale_rows, scale_mma
     if (
@@ -708,8 +719,12 @@ def _mxfp8_bases_from_workspace(
         and workspace.device == device
         and workspace.nbytes >= _mxfp8_activation_bases_nbytes(encoded_layout)
     ):
-        return mxfp8_bases_from_byte_buffer(workspace, encoded_layout, rows)
-    return allocate_mxfp8_activation_bases(encoded_layout, rows, device)
+        return mxfp8_bases_from_byte_buffer(
+            workspace, encoded_layout, rows, fill_mtail=fill_mtail
+        )
+    return allocate_mxfp8_activation_bases(
+        encoded_layout, rows, device, fill_mtail=fill_mtail
+    )
 
 
 class PreparedFusedSwiGLUDown:
@@ -773,7 +788,11 @@ class PreparedFusedSwiGLUDown:
         device = gate_up.device
         bases_nbytes = _mxfp8_activation_bases_nbytes(self.encoded_layout)
         self.encoded_bases = _mxfp8_bases_from_workspace(
-            workspace, self.encoded_layout, self.rows, device
+            workspace,
+            self.encoded_layout,
+            self.rows,
+            device,
+            fill_mtail=not supports_swiglu_quant_mtail_127(),
         )
         limit_finite = limit != float("inf")
         query = FusedSwiGLUDownQuery(
@@ -805,7 +824,11 @@ class PreparedFusedSwiGLUDown:
                     "fused SwiGLU down declaration examples were already released"
                 )
             active_bases = _mxfp8_bases_from_workspace(
-                ref_workspace, encoded_layout, rows, device
+                ref_workspace,
+                encoded_layout,
+                rows,
+                device,
+                fill_mtail=not supports_swiglu_quant_mtail_127(),
             )
             return PreparedCall(
                 run=lambda: state.run(
@@ -845,7 +868,11 @@ class PreparedFusedSwiGLUDown:
                 session, ("fused_swiglu_down", name), make_inputs
             )
             active_bases = _mxfp8_bases_from_workspace(
-                ref_workspace, encoded_layout, rows, device
+                ref_workspace,
+                encoded_layout,
+                rows,
+                device,
+                fill_mtail=not supports_swiglu_quant_mtail_127(),
             )
             run_kw = {"residual": trial_residual} if trial_residual is not None else {}
 
@@ -900,7 +927,11 @@ class PreparedFusedSwiGLUDown:
                 self.preparation_arena = None
             elif isinstance(self.workspace, ScratchArena):
                 self.encoded_bases = _mxfp8_bases_from_workspace(
-                    self.workspace, self.encoded_layout, self.rows, device
+                    self.workspace,
+                    self.encoded_layout,
+                    self.rows,
+                    device,
+                    fill_mtail=not supports_swiglu_quant_mtail_127(),
                 )
 
         register_finalizer(
@@ -938,7 +969,10 @@ class PreparedFusedSwiGLUDown:
                 shape, stride, dtype=dtype, device=gate_up.device
             )
             values, scale_rows, scale_mma = allocate_mxfp8_activation_bases(
-                self.encoded_layout, int(gate_up.shape[0]), gate_up.device
+                self.encoded_layout,
+                int(gate_up.shape[0]),
+                gate_up.device,
+                fill_mtail=not supports_swiglu_quant_mtail_127(),
             )
         else:
             values, scale_rows, scale_mma = self.encoded_bases
