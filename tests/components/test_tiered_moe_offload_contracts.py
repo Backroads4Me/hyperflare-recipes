@@ -4203,3 +4203,95 @@ def test_qwen38_identity_handles_devices_none_with_offload_enabled(tmp_path):
     digest_tp2 = _identity(manifest, 2, config=cfg)
     assert isinstance(digest_tp1, str) and len(digest_tp1) == 64
     assert digest_tp1 != digest_tp2
+
+
+def test_unified_offload_isolates_resident_max_concurrency_and_supports_offload_max_concurrency(tmp_path):
+    """Unified offload strips resident concurrency/speculation caps and honors --offload-max-concurrency."""
+    from dataclasses import replace
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, flags_from_extra_args
+    from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE
+
+    sm120 = (SimpleNamespace(capability=(12, 0)),)
+    explicit_res = frozenset({
+        "--max-concurrency",
+        "--speculative-token-capacity",
+        "--speculative-graph-budget",
+        "--enable-offload",
+    })
+    base_spec = replace(
+        QWEN4_35B_RECIPE.parameters.speculation,
+        method="dflash2",
+        draft_tokens=7,
+        token_capacity=128,
+        graph_budget=64,
+    )
+    root = replace(
+        QWEN4_35B_RECIPE.parameters,
+        max_concurrency=64,
+        speculation=base_spec,
+        tiered_moe_offload=replace(
+            QWEN4_35B_RECIPE.parameters.tiered_moe_offload,
+            enabled=True,
+            offload_only=False,
+        ),
+    )
+    ctx_tp2 = ParameterContext(
+        recipe=QWEN4_35B_RECIPE,
+        root=root,
+        defaults=QWEN4_35B_RECIPE.parameters,
+        gpus=sm120,
+        world_size=2,
+        tp_sizes=(1, 2),
+        explicit_flags=explicit_res,
+        command="export",
+    )
+    entries = root.unified_export_entries(ctx_tp2, kernel_cache=tmp_path / "k")
+    assert entries is not None and [e.label for e in entries] == ["resident", "offload"]
+    res_entry, off_entry = entries
+
+    # Resident retains explicit concurrency=64 and speculation caps.
+    assert res_entry.parameters.max_concurrency == 64
+    assert res_entry.parameters.speculation.token_capacity == 128
+    assert res_entry.parameters.speculation.graph_budget == 64
+    assert "--offload-max-concurrency" in res_entry.strip_flags
+    assert "--max-concurrency" not in res_entry.strip_flags
+
+    # Offload strips resident concurrency/speculation flags and clamps to default 4 / 8 / None.
+    assert "--max-concurrency" in off_entry.strip_flags
+    assert "--speculative-token-capacity" in off_entry.strip_flags
+    assert "--speculative-graph-budget" in off_entry.strip_flags
+    assert off_entry.parameters.max_concurrency == 4
+    assert off_entry.parameters.speculation.token_capacity == 8
+    assert off_entry.parameters.speculation.graph_budget is None
+    assert "--max-concurrency" not in off_entry.extra_args
+
+    # Per-TP --offload-max-concurrency 1:4,2:8 resolves 4 for TP1-pool and 8 for TP2-pool.
+    root_sched = replace(
+        root,
+        tiered_moe_offload=replace(root.tiered_moe_offload, offload_max_concurrency="1:4,2:8"),
+    )
+    for tp, expected_off_mc in ((1, 4), (2, 8)):
+        tp_ctx = replace(ctx_tp2, root=root_sched, world_size=tp, explicit_flags=explicit_res | {"--offload-max-concurrency"})
+        root_sched.tiered_moe_offload.validate(tp_ctx)
+        res_e, off_e = root_sched.unified_export_entries(tp_ctx, kernel_cache=tmp_path / "k")
+        assert res_e.parameters.max_concurrency == 64
+        assert off_e.parameters.max_concurrency == expected_off_mc
+        assert off_e.extra_args[-2:] == ("--max-concurrency", str(expected_off_mc))
+        # Validating resolved child parameters with derived explicit_flags succeeds cleanly.
+        child_explicit = (tp_ctx.explicit_flags - frozenset(off_e.strip_flags)) | flags_from_extra_args(off_e.extra_args)
+        off_e.parameters.tiered_moe_offload.validate(
+            replace(tp_ctx, root=off_e.parameters, explicit_flags=child_explicit)
+        )
+
+    # Validation rejections.
+    disabled = replace(root.tiered_moe_offload, enabled=False, offload_max_concurrency="4")
+    with pytest.raises(UsageError, match="requires --enable-offload"):
+        disabled.validate(ctx_tp2)
+    bad_tp = replace(root.tiered_moe_offload, offload_max_concurrency="4:8")
+    with pytest.raises(UsageError, match="outside --tp"):
+        bad_tp.validate(ctx_tp2)
+    conflict = replace(root.tiered_moe_offload, offload_only=True, offload_max_concurrency="8")
+    with pytest.raises(UsageError, match="cannot accompany explicit --max-concurrency"):
+        conflict.validate(ctx_tp2)
+

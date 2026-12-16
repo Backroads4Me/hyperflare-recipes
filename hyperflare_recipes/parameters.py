@@ -650,6 +650,16 @@ class TieredMoeOffloadParameters(ParameterGroup):
         scope=ParameterScope.NONE,
         help="directory for packed 4 KiB-aligned external expert extent segments (reused across exports when matching)",
     )
+    offload_max_concurrency: str | None = param(
+        None,
+        flag="--offload-max-concurrency",
+        metavar="N|TP:N,...",
+        value_type=str,
+        scope=ParameterScope.NONE,
+        default_label="4 (clamped offload default)",
+        help="maximum simultaneously active requests for tiered MoE offload (-pool) deployments "
+             "(single integer N or per-TP schedule TP:N,... when combined with --tp; default: 4)",
+    )
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
     default_multi_gpu_predictor: str | None = None
@@ -727,7 +737,36 @@ class TieredMoeOffloadParameters(ParameterGroup):
         explicit = context.explicit_flags
         updates: dict[str, Any] = {}
         max_concurrency = root.max_concurrency
-        if "--max-concurrency" not in explicit and max_concurrency > self.default_max_concurrency:
+        if self.offload_max_concurrency is not None:
+            from ignition.parameters import parse_tp_int_schedule, resolve_tp_int_value
+
+            parsed_offload_mc = parse_tp_int_schedule(
+                self.offload_max_concurrency,
+                flag="--offload-max-concurrency",
+                min_value=1,
+                max_value=getattr(root, "max_concurrency_limit", None),
+            )
+            tp_sizes = tuple(getattr(context, "tp_sizes", ()))
+            default_offload_mc = min(max_concurrency, self.default_max_concurrency)
+            resolved_mc, resolved_explicit = resolve_tp_int_value(
+                parsed_offload_mc,
+                tp=context.world_size,
+                tp_sizes=tp_sizes,
+                default=default_offload_mc,
+                flag="--offload-max-concurrency",
+            )
+            if resolved_explicit or max_concurrency > self.default_max_concurrency:
+                max_concurrency = resolved_mc
+                updates["max_concurrency"] = max_concurrency
+                if (
+                    root.vision is not None
+                    and root.vision.image_concurrency is not None
+                    and root.vision.image_concurrency > max_concurrency
+                ):
+                    updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
+            if self.offload_only and hasattr(root, "tiered_moe_offload"):
+                updates["tiered_moe_offload"] = replace(self, offload_max_concurrency=None)
+        elif "--max-concurrency" not in explicit and max_concurrency > self.default_max_concurrency:
             max_concurrency = self.default_max_concurrency
             updates["max_concurrency"] = max_concurrency
             if (
@@ -794,11 +833,40 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "--offload-predictor and --offload-predictor-weights "
                     "require --enable-offload"
                 )
+            if self.offload_max_concurrency is not None:
+                raise UsageError("--offload-max-concurrency requires --enable-offload")
             if self.extents_dir is not None and any(
                 gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus
             ):
                 raise UsageError("--offload-extents-dir requires SM120/SM121 packed FP4 experts")
             return
+        root = context.root
+        if self.offload_max_concurrency is not None:
+            from ignition.parameters import parse_tp_int_schedule, validate_tp_int_schedule
+
+            parsed_offload_mc = parse_tp_int_schedule(
+                self.offload_max_concurrency,
+                flag="--offload-max-concurrency",
+                min_value=1,
+                max_value=getattr(root, "max_concurrency_limit", None) if root is not None else None,
+            )
+            if isinstance(parsed_offload_mc, dict):
+                if context.command is not None and context.command != "export":
+                    raise UsageError(
+                        "--offload-max-concurrency per-TP mapping is supported by ignition export with --tp only"
+                    )
+                validate_tp_int_schedule(
+                    parsed_offload_mc,
+                    tp_sizes=tuple(getattr(context, "tp_sizes", ())),
+                    flag="--offload-max-concurrency",
+                )
+            if (
+                (self.offload_only or (context.command is not None and context.command != "export"))
+                and "--max-concurrency" in context.explicit_flags
+            ):
+                raise UsageError(
+                    "--offload-max-concurrency cannot accompany explicit --max-concurrency outside unified export"
+                )
         if (
             self.predictor_mode == "learned"
             and self.predictor_weights is None
@@ -810,7 +878,6 @@ class TieredMoeOffloadParameters(ParameterGroup):
             )
         if any(gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus):
             raise UsageError("--enable-offload requires SM120/SM121 packed FP4 experts")
-        root = context.root
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
             raise UsageError("--enable-offload cannot accompany --mixed-prefill")
 
@@ -820,7 +887,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if not self.enabled or self.offload_only:
             return None
         from dataclasses import replace
-        from ignition.parameters import UnifiedExportVariant
+        from ignition.parameters import (
+            UnifiedExportVariant,
+            parse_tp_int_schedule,
+            resolve_tp_int_value,
+        )
 
         lcm_shards = getattr(context, "lcm_shards", None)
         extents_dir = self.resolve_extents_dir(
@@ -828,6 +899,23 @@ class TieredMoeOffloadParameters(ParameterGroup):
         )
         optional_resident = lcm_shards is not None
         auto_extents_dir = self.extents_dir is None
+        offload_mc: int | None = None
+        if self.offload_max_concurrency is not None:
+            parsed_offload_mc = parse_tp_int_schedule(
+                self.offload_max_concurrency,
+                flag="--offload-max-concurrency",
+                min_value=1,
+                max_value=getattr(context.root, "max_concurrency_limit", None) if context.root is not None else None,
+            )
+            resolved_mc, resolved_explicit = resolve_tp_int_value(
+                parsed_offload_mc,
+                tp=context.world_size,
+                tp_sizes=tuple(getattr(context, "tp_sizes", ())),
+                default=self.default_max_concurrency,
+                flag="--offload-max-concurrency",
+            )
+            if resolved_explicit:
+                offload_mc = resolved_mc
         resident = replace(
             self,
             enabled=False,
@@ -835,6 +923,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
             predictor_mode="auto",
             predictor_weights=None,
             extents_dir=extents_dir,
+            offload_max_concurrency=None,
             auto_extents_dir=auto_extents_dir,
         )
         offload = replace(
@@ -842,7 +931,15 @@ class TieredMoeOffloadParameters(ParameterGroup):
             enabled=True,
             offload_only=True,
             extents_dir=extents_dir,
+            offload_max_concurrency=str(offload_mc) if offload_mc is not None else None,
             auto_extents_dir=auto_extents_dir,
+        )
+        offload_extra = (
+            "--enable-offload",
+            "--offload-only",
+            "--offload-extents-dir",
+            extents_dir,
+            *(("--max-concurrency", str(offload_mc)) if offload_mc is not None else ()),
         )
         return (
             UnifiedExportVariant(
@@ -854,6 +951,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "--offload-predictor",
                     "--offload-predictor-weights",
                     "--offload-extents-dir",
+                    "--offload-max-concurrency",
                 ),
                 extra_args=("--offload-extents-dir", extents_dir),
                 optional_on_capacity_error=optional_resident,
@@ -865,8 +963,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "--enable-offload",
                     "--offload-only",
                     "--offload-extents-dir",
+                    "--offload-max-concurrency",
+                    "--max-concurrency",
+                    "--speculative-token-capacity",
+                    "--speculative-graph-budget",
                 ),
-                extra_args=("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+                extra_args=offload_extra,
                 optional_on_capacity_error=False,
             ),
         )
