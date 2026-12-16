@@ -166,15 +166,11 @@ class PreparedMambaVerification:
         def materialize(tactic):
             from flashinfer.mamba.checkpointing_ssu import _get_module
 
-            if query.has_tree_mask:
-                module = _get_module(getattr(torch, q.state_dtype), torch.bfloat16, getattr(torch, q.dt_dtype),
-                    getattr(torch, q.dt_dtype), torch.float32, getattr(torch, q.index_dtype), None,
-                    q.head_dim, q.dstate, width, ring_length - width, q.heads // q.groups, q.groups, 0, False,
-                    True)
-            else:
-                module = _get_module(getattr(torch, q.state_dtype), torch.bfloat16, getattr(torch, q.dt_dtype),
-                    getattr(torch, q.dt_dtype), torch.float32, getattr(torch, q.index_dtype), None,
-                    q.head_dim, q.dstate, width, ring_length - width, q.heads // q.groups, q.groups, 0, False)
+            extra_flags = (True,) if query.has_tree_mask else ()
+            module = _get_module(getattr(torch, q.state_dtype), torch.bfloat16, getattr(torch, q.dt_dtype),
+                getattr(torch, q.dt_dtype), torch.float32, getattr(torch, q.index_dtype), None,
+                q.head_dim, q.dstate, width, ring_length - width, q.heads // q.groups, q.groups, 0, False,
+                *extra_flags)
             return VerificationState(module, query, tactic)
 
         self.plan = native_plan(contract=CONTRACT, query=query, device=device,
@@ -222,13 +218,13 @@ class _Fixture:
         self.indices = torch.arange(1, slots, dtype=getattr(torch, q.index_dtype), device=device)
         self.tree_mask = None
         if q.has_tree_mask:
-            mask_vals = torch.zeros((q.tokens,), dtype=torch.int32, device=device)
-            cu = self.args["cu_seqlens"]
+            mask_cpu = torch.zeros((q.tokens,), dtype=torch.int32)
+            cu_cpu = self.args["cu_seqlens"].tolist()
             for s in range(q.sequences):
-                q0, q1 = int(cu[s].item()), int(cu[s + 1].item())
+                q0, q1 = cu_cpu[s], cu_cpu[s + 1]
                 for t in range(q1 - q0):
-                    mask_vals[q0 + t] = (1 << (t + 1)) - 1
-            self.tree_mask = mask_vals
+                    mask_cpu[q0 + t] = (1 << (t + 1)) - 1
+            self.tree_mask = mask_cpu.to(device=device)
         self.reset()
 
     def produce(self):
@@ -302,8 +298,11 @@ def _replay_metadata(Backing, Rows, Lengths, Starts, Pending, Accepted,
 def _compact_mamba_ring_kernel(
     Backing, Offsets, Rows, Lengths, Counts, TreePath,
     ROW_BYTES: tl.constexpr, RING_OFFSET: tl.constexpr, COUNT_OFFSET: tl.constexpr,
-    HEADS: tl.constexpr, GROUPS: tl.constexpr, DIM: tl.constexpr, N: tl.constexpr,
-    RING: tl.constexpr, W: tl.constexpr, WINDOW: tl.constexpr,
+    HEADS: tl.constexpr, HEADS_PAD: tl.constexpr,
+    GROUPS: tl.constexpr,
+    DIM: tl.constexpr, DIM_PAD: tl.constexpr,
+    N: tl.constexpr, N_PAD: tl.constexpr,
+    RING: tl.constexpr, W: tl.constexpr,
 ):
     """Compact accepted tree path entries in ReplaySSM ring (x, b, dt) in ascending order."""
     layer = tl.program_id(0)
@@ -322,27 +321,26 @@ def _compact_mamba_ring_kernel(
     x_ptr = (base + tl.load(Offsets + layer * 4 + 1)).to(tl.pointer_type(tl.bfloat16))
     b_ptr = (base + tl.load(Offsets + layer * 4 + 2)).to(tl.pointer_type(tl.bfloat16))
     dt_ptr = (base + tl.load(Offsets + layer * 4 + 3)).to(tl.pointer_type(tl.float32))
-    h_offs = tl.arange(0, HEADS)
-    d_offs = tl.arange(0, DIM)
-    g_offs = tl.arange(0, GROUPS)
-    n_offs = tl.arange(0, N)
+    h_offs = tl.arange(0, HEADS_PAD)
+    hm = h_offs < HEADS
+    d_offs = tl.arange(0, DIM_PAD)
+    dm = d_offs < DIM
+    n_offs = tl.arange(0, N_PAD)
+    nm = n_offs < N
     for r in range(1, W):
         if r < count:
             node = tl.load(TreePath + row * W + r)
             if node != r:
                 src_pos = (write_base + node) % RING
                 dst_pos = (write_base + r) % RING
-                # Copy dt [HEADS]
-                dt_v = tl.load(dt_ptr + h_offs * RING + src_pos)
-                tl.store(dt_ptr + h_offs * RING + dst_pos, dt_v)
-                # Copy x [HEADS, DIM]
+                dt_v = tl.load(dt_ptr + h_offs * RING + src_pos, mask=hm, other=0.0)
+                tl.store(dt_ptr + h_offs * RING + dst_pos, dt_v, mask=hm)
                 for h in range(HEADS):
-                    xv = tl.load(x_ptr + (h * RING + src_pos) * DIM + d_offs)
-                    tl.store(x_ptr + (h * RING + dst_pos) * DIM + d_offs, xv)
-                # Copy b [GROUPS, N]
+                    xv = tl.load(x_ptr + (h * RING + src_pos) * DIM + d_offs, mask=dm, other=0)
+                    tl.store(x_ptr + (h * RING + dst_pos) * DIM + d_offs, xv, mask=dm)
                 for g in range(GROUPS):
-                    bv = tl.load(b_ptr + (g * RING + src_pos) * N + n_offs)
-                    tl.store(b_ptr + (g * RING + dst_pos) * N + n_offs, bv)
+                    bv = tl.load(b_ptr + (g * RING + src_pos) * N + n_offs, mask=nm, other=0)
+                    tl.store(b_ptr + (g * RING + dst_pos) * N + n_offs, bv, mask=nm)
 
 
 class PreparedMambaReplay:
@@ -382,10 +380,14 @@ class PreparedMambaReplay:
         return ring_start, pending_count
 
     def compact_tree(self, counts, tree_path, rows, lengths, *, width):
+        g = self.geometry
         torch.library.wrap_triton(_compact_mamba_ring_kernel)[(len(self.offsets), rows.numel())](
             self.backing, self.offsets, rows, lengths, counts, tree_path,
-            **self.constants, **self.geometry, W=width, WINDOW=self.constants["RING"] - width,
-            num_warps=4,
+            **self.constants, **g,
+            HEADS_PAD=triton.next_power_of_2(g["HEADS"]),
+            DIM_PAD=triton.next_power_of_2(g["DIM"]),
+            N_PAD=triton.next_power_of_2(g["N"]),
+            W=width, num_warps=4,
         )
 
     def commit(self, counts, rows, lengths, ring_start, pending_count, *, width):

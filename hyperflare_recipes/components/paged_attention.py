@@ -162,7 +162,7 @@ class PreparedPagedAttention:
         self.output_gate = None
         if (not self.nvfp4 and mode in ("prefill", "extend") and causal and window == -1 and sink is None
                 and selected_blocks is None and k_descale is None and v_descale is None
-                and relative_bias is None and relative_bias_factors is None
+                and relative_bias is None and relative_bias_factors is None and tree_mask is None
                 and supports(q, key, value, pages, cu, output)):
             self.tma = PreparedTma(q, key, value, pages, lengths, cu, output,
                 session=session, workspace=workspace, name=name, output_gate=output_gate)
@@ -218,6 +218,8 @@ class PreparedPagedAttention:
             raise ValueError("private tail pages require a supported paged-decode geometry")
         if not causal and not self.decode:
             raise ValueError("noncausal paged attention requires a supported paged-decode geometry")
+        if tree_mask is not None and not self.decode:
+            raise ValueError("tree-masked paged attention requires a supported paged-decode geometry")
         self.compact_decode = None
         if not self.decode and mode == "decode":
             # The GQA decode schedule has one physical query row per request.
@@ -360,13 +362,13 @@ class PreparedPagedAttention:
                     blocks = torch.where(blocks < triton.cdiv(extent, 128), blocks, -1)
                     arguments["q2k_indices"] = blocks.expand_as(selected_blocks).contiguous()
                 if tree_mask is not None:
-                    tm = torch.zeros_like(tree_mask)
+                    tm_cpu = torch.zeros(tree_mask.shape, dtype=tree_mask.dtype)
                     cu_cpu = arguments["cu_seqlens_q"].tolist()
                     for seq_i in range(len(cu_cpu) - 1):
                         q0, q1 = cu_cpu[seq_i], cu_cpu[seq_i + 1]
                         for t in range(q1 - q0):
-                            tm[q0 + t] = (1 << (t + 1)) - 1
-                    arguments["tree_mask"] = tm
+                            tm_cpu[q0 + t] = (1 << (t + 1)) - 1
+                    arguments["tree_mask"] = tm_cpu.to(device=tree_mask.device)
                 return arguments, arguments["q"].clone()
 
             operands, seed = benchmark_resource(session, ("paged_attention", name), inputs)
@@ -450,7 +452,8 @@ class PreparedPagedAttention:
                 a["page_table"], a["cache_seqlens"], a["cu_seqlens_q"],
                 a["attention_sink_bias"], a["output"], self.scratch,
                 self.plan.handle, self.decode,
-                a.get("relative_attention_bias"), a.get("relative_bias_factors"), a.get("relative_bias_projection"))
+                a.get("relative_attention_bias"), a.get("relative_bias_factors"), a.get("relative_bias_projection"),
+                a.get("tree_mask"))
             return a["output"]
         if self.compact_decode is not None:
             source, destination, cu, selected = self.compact_decode
@@ -464,7 +467,7 @@ class PreparedPagedAttention:
                 a["k_descale"], a["v_descale"], self.selected_blocks,
                 self.plan.handle, self.decode, self.window, self.schedule_storage, self.schedule_slot, None, [], [], None, a["relative_attention_bias"],
                 a.get("relative_bias_factors"), a.get("relative_bias_projection"),
-                a.get("tail_k_cache"), a.get("tail_v_cache"))
+                a.get("tail_k_cache"), a.get("tail_v_cache"), a.get("tree_mask"))
         if self.compact_decode is not None:
             positions = torch.arange(destination.shape[0], device=destination.device)
             requests = (positions[:, None] >= cu[None, 1:]).sum(1).clamp_max(cu.numel() - 2)

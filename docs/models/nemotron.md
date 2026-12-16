@@ -19,7 +19,10 @@ budget). Supports `ignition bench nemotron-bolt-24gb` at TP1.
 - **Checkpoint weight formats:** Supports BF16, `IQ2_XXS`, `Q8_0`, `NVFP4`,
   `W4A16_NVFP4` (including row-wise dequantization of `W4A16_NVFP4` G16
   embeddings to BF16), and packed pseudorandom-quantized (`NRV1` G128,
-  `NRV2` G16/G32/G64/G128, `NRV3` G16/G32/G128) dense and routed-expert weights,
+  `NRV2` G16/G32/G64/G128, `NRV3` G16/G32/G128, plus byte-packed `PRQ1` G128
+  routed experts, `PRQ2` dense/routed experts including G128 A4 hybrid and
+  lossless G64/G256 scale expansion, and `PRQ3` dense projections with optional
+  FP32 `weight_scale_2` global scales) dense and routed-expert weights,
   with `hf_quant_config.json` fallback when `config.json` omits
   `quantization_config`, split Mamba input projections (`z_proj`, `x_proj`,
   `B_proj`, `C_proj`, `dt_proj`), and row-wise dequantization of `FP8_WO`
@@ -32,11 +35,20 @@ budget). Supports `ignition bench nemotron-bolt-24gb` at TP1.
   decode and verification use FlashInfer state updates. Continuation rows retain
   BF16 recurrent state, convolution history, partial KV pages (FP8 E4M3 or
   block-16 `nvfp4_4o6k` under `--kv-cache-dtype nvfp4`), and LiLiCorr
-  context/rollback records. Routing excludes padded target rows via valid-token
-  counts. Shared experts overlap routing and routed experts through 64 rows
-  (serial above 64 rows, with deferred launch through 8 tokens), and LiLiCorr's
-  separately scaled NVFP4 gate/up projections overlap (`--no-stream-overlap`
-  serializes both).
+  context/rollback records. When paired with a single-GPU LiteTree draft
+  checkpoint (`litetree_enabled=true` and `tree_head/model.safetensors`,
+  including local embedded `draft/` directories; TP2 LiteTree preparation is
+  rejected at admission), preparation builds ragged/packed tree verification
+  rounds with tree-masked paged attention and Mamba verification, post-accept
+  KV/ring/convolution path compaction, mixed unconstrained and
+  grammar-constrained chain execution, and device Markov bigram tables
+  (~20 MiB per concurrency slot at 131,072 vocabulary, zero-exported on disk
+  and reported in `memory_report["markov_state_bytes"]`). Routing excludes
+  padded target rows via valid-token counts. Shared experts and split Mamba
+  gates overlap through 64 rows on SM120 and through 16 rows on SM121 (serial
+  above those thresholds, with deferred shared-expert launch through 8 tokens),
+  and draft separately scaled gate/up projections overlap unconditionally on
+  SM120 and through 16 rows on SM121 (`--no-stream-overlap` serializes all).
 - **Flags (`NemotronHParameters`):** `--kv-cache-dtype fp8|nvfp4` (default
   `fp8`; `nvfp4` stores paged attention K/V in SM120/SM121 block-16
   `nvfp4_4o6k` four-plane layout, shrinking KV page bytes by 43.75% for

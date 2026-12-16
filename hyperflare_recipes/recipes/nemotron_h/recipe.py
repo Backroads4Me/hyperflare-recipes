@@ -73,19 +73,26 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     if plan.world_size == 1 and ranks is not None:
         raise ValueError("single-rank Nemotron-H preparation does not use a multi-host rendezvous")
     draft = None
+    draft_is_embedded = False
     resolved_draft_source = None
     if plan.speculation is not None:
-        from .draft_config import download_draft_checkpoint, draft_source
+        from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
+        from .draft_config import DRAFT_DIRECTORY, download_draft_checkpoint, draft_source
 
-        resolved_draft_source = draft_source(plan.checkpoint.repository, Path(snapshot))
-        draft = str(
-            download_draft_checkpoint(
-                plan.checkpoint.repository,
-                Path(snapshot),
-                cache_dir=plan.hub_cache,
-                source=resolved_draft_source,
+        local_draft = Path(snapshot) / DRAFT_DIRECTORY
+        if has_draft_checkpoint_files(local_draft):
+            draft = str(local_draft)
+            draft_is_embedded = True
+        else:
+            resolved_draft_source = draft_source(plan.checkpoint.repository, Path(snapshot))
+            draft = str(
+                download_draft_checkpoint(
+                    plan.checkpoint.repository,
+                    Path(snapshot),
+                    cache_dir=plan.hub_cache,
+                    source=resolved_draft_source,
+                )
             )
-        )
     config = PreparationConfig(
         **common_preparation_kwargs(plan, compile_forwards=compile_forwards,
                                     kernel_cache=kernel_cache, retain_graphs=retain_graphs),
@@ -93,6 +100,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         hosts=None if ranks is None else ranks.hosts,
         benchmark_selection=plan.benchmark_selection,
         draft_checkpoint=draft,
+        draft_is_embedded=draft_is_embedded,
         nrv2_mock_mode=nrv2_mock_mode,
         draft_source=resolved_draft_source,
     )

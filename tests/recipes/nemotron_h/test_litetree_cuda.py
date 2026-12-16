@@ -125,8 +125,8 @@ def test_litetree_async_grammar_latch_builds_linear_chain():
     scores[:, 0, ns - 1, 1] = -0.3
     scores[:, 1:, 0, 0] = -0.5
 
-    ids20 = torch.arange(100, 100 + 20, dtype=torch.int32, device=device).view(1, 1, 20).expand(batch, depth, 20).contiguous()
-    vals20 = torch.linspace(-0.2, -4.0, 20, dtype=torch.float32, device=device).view(1, 1, 20).expand(batch, depth, 20).contiguous()
+    ids20 = torch.arange(100, 100 + k, dtype=torch.int32, device=device).view(1, 1, k).expand(batch, depth, k).contiguous()
+    vals20 = torch.linspace(-0.2, -4.0, k, dtype=torch.float32, device=device).view(1, 1, k).expand(batch, depth, k).contiguous()
     root = torch.tensor([50, 60], dtype=torch.int64, device=device)
     seed = torch.tensor([42, 42], dtype=torch.int64, device=device)
     base_offset = torch.zeros((batch,), dtype=torch.int64, device=device)
@@ -160,6 +160,7 @@ def test_tree_target_scores_greedy_fastpath_and_async_mask_parity():
         _SCORE_BLOCK,
         _gumbel_argmax_finish_kernel,
         _gumbel_argmax_packed_part_kernel,
+        _tree_scores_validate_kernel,
         _tree_target_scores_packed_kernel,
     )
 
@@ -193,6 +194,7 @@ def test_tree_target_scores_greedy_fastpath_and_async_mask_parity():
     scores = torch.empty((packed, vocab), dtype=torch.float32, device=device)
     packed_top_k = torch.full((packed,), 50, dtype=torch.int32, device=device)
     packed_top_p = torch.full((packed,), 0.5, dtype=torch.float32, device=device)
+    packed_min_p = torch.zeros((packed, 3), dtype=torch.float32, device=device)
     part_val = torch.empty((packed, blocks), dtype=torch.float32, device=device)
     part_id = torch.empty((packed, blocks), dtype=torch.int32, device=device)
 
@@ -200,12 +202,16 @@ def test_tree_target_scores_greedy_fastpath_and_async_mask_parity():
         logits, histogram, tree_tokens, packed_anc_mask, packed_req, packed_node,
         slots, parameters, grammar_mask, grammar_enabled,
         row_mask_index, compact_masks,
-        scores, packed_top_k, packed_top_p, part_val, part_id,
+        scores, packed_top_k, packed_top_p, packed_min_p, part_val, part_id,
         histogram.stride(0), grammar_mask.stride(0),
         CAPACITY=capacity, W=w, V=vocab,
         HAS_ASYNC_GRAMMAR=True, MAX_PACKED_ROWS=packed,
         ASYNC_MASK_WORDS=compact_masks.stride(0), MAX_MASK_ROWS=compact_masks.shape[0],
         BLOCK=_SCORE_BLOCK, BLOCKS=blocks, num_warps=8,
+    )
+    score_valid = torch.empty((packed,), dtype=torch.bool, device=device)
+    _tree_scores_validate_kernel[(packed,)](
+        part_val, packed_req, score_valid, BLOCKS=blocks, B_PAD=b_pad, num_warps=2,
     )
     # Greedy rows must set packed_top_k=V, packed_top_p=1.0, and skip gumbel overwrite.
     assert packed_top_k.tolist() == [vocab] * packed
@@ -223,8 +229,8 @@ def test_tree_target_scores_greedy_fastpath_and_async_mask_parity():
     draws = torch.empty((packed,), dtype=torch.int64, device=device)
     valid = torch.empty((packed,), dtype=torch.bool, device=device)
     _gumbel_argmax_finish_kernel[(packed,)](
-        part_val, part_id, draws, valid,
-        BLOCKS=blocks, B_PAD=b_pad, V=vocab, num_warps=4,
+        part_val, part_id, packed_req, parameters, slots, score_valid, score_valid, draws, valid,
+        CAPACITY=capacity, BLOCKS=blocks, B_PAD=b_pad, V=vocab, num_warps=4,
     )
 
     for p in range(4):
@@ -241,6 +247,7 @@ def test_empty_grammar_mask_and_full_packed_batch_inactive_row_safety():
     from hyperflare_recipes.recipes.nemotron_h.litetree import (
         _SCORE_BLOCK,
         _gumbel_argmax_finish_kernel,
+        _tree_scores_validate_kernel,
         _tree_target_scores_packed_kernel,
         _tree_walk_accept_op,
     )
@@ -269,6 +276,7 @@ def test_empty_grammar_mask_and_full_packed_batch_inactive_row_safety():
     scores = torch.empty((packed, vocab), dtype=torch.float32, device=device)
     packed_top_k = torch.full((packed,), vocab, dtype=torch.int32, device=device)
     packed_top_p = torch.ones((packed,), dtype=torch.float32, device=device)
+    packed_min_p = torch.zeros((packed, 3), dtype=torch.float32, device=device)
     part_val = torch.empty((packed, blocks), dtype=torch.float32, device=device)
     part_id = torch.empty((packed, blocks), dtype=torch.int32, device=device)
 
@@ -276,18 +284,22 @@ def test_empty_grammar_mask_and_full_packed_batch_inactive_row_safety():
         logits, histogram, tree_tokens, packed_anc_mask, packed_req, packed_node,
         slots, parameters, grammar_mask, grammar_enabled,
         row_mask_index, compact_masks,
-        scores, packed_top_k, packed_top_p, part_val, part_id,
+        scores, packed_top_k, packed_top_p, packed_min_p, part_val, part_id,
         histogram.stride(0), grammar_mask.stride(0),
         CAPACITY=capacity, W=w, V=vocab,
         HAS_ASYNC_GRAMMAR=True, MAX_PACKED_ROWS=packed,
         ASYNC_MASK_WORDS=compact_masks.stride(0), MAX_MASK_ROWS=1,
         BLOCK=_SCORE_BLOCK, BLOCKS=blocks, num_warps=8,
     )
+    score_valid = torch.empty((packed,), dtype=torch.bool, device=device)
+    _tree_scores_validate_kernel[(packed,)](
+        part_val, packed_req, score_valid, BLOCKS=blocks, B_PAD=b_pad, num_warps=2,
+    )
     draws = torch.empty((packed,), dtype=torch.int64, device=device)
     valid = torch.empty((packed,), dtype=torch.bool, device=device)
     _gumbel_argmax_finish_kernel[(packed,)](
-        part_val, part_id, draws, valid,
-        BLOCKS=blocks, B_PAD=b_pad, V=vocab, num_warps=4,
+        part_val, part_id, packed_req, parameters, slots, score_valid, score_valid, draws, valid,
+        CAPACITY=capacity, BLOCKS=blocks, B_PAD=b_pad, V=vocab, num_warps=4,
     )
     # Empty grammar mask must report invalid instead of silently accepting token 0.
     assert not bool(valid.any().item())
@@ -319,7 +331,7 @@ def test_empty_grammar_mask_and_full_packed_batch_inactive_row_safety():
     _tree_walk_accept_op(
         tree_tokens, tree_parent, tree_depth, tree_anc_mask, max_depth,
         qsl, lengths, draws, valid, active,
-        row_mask_index, safe_slots, req_gen, async_gen,
+        grammar_enabled, row_mask_index, safe_slots, req_gen, async_gen,
         tree_path, path_inputs, path_sample_idx, acc_tokens,
         acc_proposed, acc_accepted, acc_offered, bonus, acc_valid, acc_rng_inc, acc_surv,
         w, True, packed,
@@ -472,6 +484,274 @@ def test_prepared_litetree_head_packed_projection_parity():
     expected = F.log_softmax(torch.cat((z, zn[..., None]), dim=-1), dim=-1)[..., :k]
 
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
+
+
+def test_target_scoring_invalid_rows_min_p_and_sync_grammar_fallback():
+    import triton
+    from hyperflare_recipes.components.probability_normalization import PreparedProbabilityNormalization
+    from hyperflare_recipes.components.speculation import _mask_invalid_scores
+    from hyperflare_recipes.recipes.nemotron_h.litetree import (
+        _SCORE_BLOCK,
+        _gumbel_argmax_finish_kernel,
+        _gumbel_argmax_packed_part_kernel,
+        _tree_scores_validate_kernel,
+        _tree_target_scores_packed_kernel,
+        _tree_walk_accept_op,
+    )
+    from ignition.components.flashinfer_sampling import (
+        filter_probabilities_out,
+        probability_filter_workspace_size,
+    )
+
+    device = torch.device("cuda")
+    vocab = 8192
+    blocks = triton.cdiv(vocab, _SCORE_BLOCK)
+    b_pad = max(16, triton.next_power_of_2(blocks))
+    packed, width, cap = 6, 2, 6
+
+    # p=0: greedy empty grammar mask -> invalid
+    # p=1: greedy single NaN -> invalid
+    # p=2: greedy single +inf -> invalid
+    # p=3: stochastic (temp=1.0, min_p=0.5) -> filters token 6, draws token 5
+    # p=4/5: sync grammar row (node=0 allows 7, draft[1]==7, node=1 has no async mask -> capped at node=0, valid=True)
+    logits = torch.full((packed, vocab), -10.0, dtype=torch.bfloat16, device=device)
+    logits[0, 3] = 5.0
+    logits[1, 4] = 5.0
+    logits[1, 5000] = float("nan")
+    logits[2, 4] = 5.0
+    logits[2, 5001] = float("inf")
+    logits[3, 5] = 8.0
+    logits[3, 6] = 1.0
+    logits[4, 7] = 6.0
+    logits[5, 8] = 6.0
+
+    packed_req = torch.tensor([0, 1, 2, 3, 4, 4], dtype=torch.int32, device=device)
+    packed_node = torch.tensor([0, 0, 0, 0, 0, 1], dtype=torch.int32, device=device)
+    packed_depth = packed_node.clone()
+    packed_anc_mask = torch.tensor([1, 1, 1, 1, 1, 3], dtype=torch.int32, device=device)
+    row_slots = torch.arange(5, dtype=torch.int32, device=device)
+    tree_tokens = torch.zeros((5, width), dtype=torch.int64, device=device)
+    tree_tokens[4, 1] = 7
+
+    params = torch.zeros((cap, 6), dtype=torch.float32, device=device)
+    params[:, 1] = 1.0
+    params[:, 3] = 1.0
+    params[3, 0] = 1.0
+    params[3, 2] = 0.5
+
+    mask_words = (vocab + 31) // 32
+    grammar_mask = torch.zeros((cap, mask_words), dtype=torch.int32, device=device)
+    grammar_mask[4, 0] = 1 << 7
+    grammar_enabled = torch.tensor([1, 0, 0, 0, 1, 0], dtype=torch.int32, device=device)
+    histogram = torch.zeros((cap, vocab), dtype=torch.int32, device=device)
+
+    scores_buf = torch.empty((packed, vocab), dtype=torch.float32, device=device)
+    part_val = torch.empty((packed, blocks), dtype=torch.float32, device=device)
+    part_id = torch.empty((packed, blocks), dtype=torch.int32, device=device)
+    packed_top_k = torch.full((packed,), vocab, dtype=torch.int32, device=device)
+    packed_top_p = torch.ones((packed,), dtype=torch.float32, device=device)
+    packed_min_p = torch.zeros((packed, 3), dtype=torch.float32, device=device)
+
+    torch.library.wrap_triton(_tree_target_scores_packed_kernel)[(packed, blocks)](
+        logits, histogram, tree_tokens, packed_anc_mask, packed_req, packed_node,
+        row_slots, params, grammar_mask, grammar_enabled,
+        row_slots, grammar_mask,
+        scores_buf, packed_top_k, packed_top_p, packed_min_p, part_val, part_id,
+        histogram.stride(0), grammar_mask.stride(0),
+        CAPACITY=cap, W=width, V=vocab,
+        HAS_ASYNC_GRAMMAR=False, MAX_PACKED_ROWS=1, ASYNC_MASK_WORDS=1, MAX_MASK_ROWS=1,
+        BLOCK=_SCORE_BLOCK, BLOCKS=blocks, num_warps=8,
+    )
+    score_valid = torch.empty((packed,), dtype=torch.bool, device=device)
+    torch.library.wrap_triton(_tree_scores_validate_kernel)[(packed,)](
+        part_val, packed_req, score_valid, BLOCKS=blocks, B_PAD=b_pad, num_warps=2,
+    )
+    torch.library.wrap_triton(_mask_invalid_scores)[(packed, blocks)](
+        scores_buf, score_valid, V=vocab, BLOCK=_SCORE_BLOCK,
+    )
+    filtered = torch.empty((packed, vocab), dtype=torch.float32, device=device)
+    row_states = torch.zeros((1024 * 1024,), dtype=torch.uint8, device=device)
+    softmax_ws = torch.empty((1024 * 1024,), dtype=torch.uint8, device=device)
+    top_p_ws = torch.empty((probability_filter_workspace_size(packed, vocab),), dtype=torch.uint8, device=device)
+    filter_probabilities_out(scores_buf, packed_top_k, packed_top_p, row_states, softmax_ws, filtered, top_p_ws)
+
+    norm = PreparedProbabilityNormalization(
+        torch.empty((packed, 1, vocab), dtype=torch.float32, device=device),
+        torch.empty((packed, 1), dtype=torch.bool, device=device),
+    ).functional()
+    stoch_valid = score_valid.clone()
+    norm.run(filtered.view(packed, 1, vocab), packed_min_p, filtered.view(packed, 1, vocab), stoch_valid.view(packed, 1))
+
+    req_seed = torch.arange(5, dtype=torch.int64, device=device)
+    base_offset = torch.zeros((5,), dtype=torch.int64, device=device)
+    torch.library.wrap_triton(_gumbel_argmax_packed_part_kernel)[(packed, blocks)](
+        filtered, packed_req, packed_depth,
+        req_seed, base_offset, params, row_slots,
+        part_val, part_id,
+        CAPACITY=cap, V=vocab, BLOCK=_SCORE_BLOCK, BLOCKS=blocks, num_warps=8,
+    )
+    draws = torch.empty((packed,), dtype=torch.int64, device=device)
+    valid = torch.empty((packed,), dtype=torch.bool, device=device)
+    torch.library.wrap_triton(_gumbel_argmax_finish_kernel)[(packed,)](
+        part_val, part_id, packed_req, params, row_slots, score_valid, stoch_valid, draws, valid,
+        CAPACITY=cap, BLOCKS=blocks, B_PAD=b_pad, V=vocab, num_warps=2,
+    )
+    torch.cuda.synchronize()
+
+    assert valid.tolist() == [False, False, False, True, True, False]
+    assert int(draws[3].item()) == 5
+    assert int(draws[4].item()) == 7
+    assert float(filtered[3, 6].item()) == 0.0
+
+    tree_parent = torch.tensor([[-1, 0]] * 5, dtype=torch.int32, device=device)
+    tree_depth = torch.tensor([[0, 1]] * 5, dtype=torch.int32, device=device)
+    tree_anc = torch.tensor([[1, 3]] * 5, dtype=torch.int32, device=device)
+    max_depth = torch.tensor([0, 0, 0, 0, 1], dtype=torch.int32, device=device)
+    q_start = torch.tensor([0, 1, 2, 3, 4, 6], dtype=torch.int32, device=device)
+    lengths = torch.tensor([1, 1, 1, 1, 2], dtype=torch.int32, device=device)
+    active = torch.ones((5,), dtype=torch.bool, device=device)
+    safe_slots = torch.arange(5, dtype=torch.int64, device=device)
+    req_gen = torch.ones((cap,), dtype=torch.int64, device=device)
+    async_gen = torch.zeros((cap,), dtype=torch.int64, device=device)
+
+    tree_path = torch.empty((5, width), dtype=torch.int32, device=device)
+    path_inputs = torch.empty((5, width), dtype=torch.int64, device=device)
+    path_sample_indices = torch.empty((5 * width,), dtype=torch.int64, device=device)
+    acc_tokens = torch.empty((5, width), dtype=torch.int64, device=device)
+    acc_proposed = torch.empty((5,), dtype=torch.int32, device=device)
+    acc_accepted = torch.empty((5,), dtype=torch.int32, device=device)
+    acc_offered = torch.empty((5,), dtype=torch.int32, device=device)
+    bonus = torch.empty((5,), dtype=torch.int64, device=device)
+    acc_valid = torch.empty((5,), dtype=torch.bool, device=device)
+    acc_rng_inc = torch.empty((5,), dtype=torch.int64, device=device)
+    acc_surv = torch.empty((5, 1), dtype=torch.float32, device=device)
+
+    _tree_walk_accept_op(
+        tree_tokens, tree_parent, tree_depth, tree_anc, max_depth,
+        q_start, lengths, draws, valid, active,
+        grammar_enabled, row_slots, safe_slots, req_gen, async_gen,
+        tree_path, path_inputs, path_sample_indices, acc_tokens,
+        acc_proposed, acc_accepted, acc_offered, bonus, acc_valid, acc_rng_inc, acc_surv,
+        width, False, 1,
+    )
+    torch.cuda.synchronize()
+    assert acc_valid.tolist() == [False, False, False, True, True]
+    assert int(acc_accepted[4].item()) == 0
+    assert int(acc_offered[4].item()) == 0
+    assert int(bonus[4].item()) == 7
+
+
+def test_markov_non_terminal_pending_and_truncated_emitted_update():
+    from hyperflare_recipes.recipes.nemotron_h.litetree import LiteTreeMarkovState
+
+    device = torch.device("cuda")
+    mk = LiteTreeMarkovState(capacity=2, vocab_size=4096, device=device)
+    assert mk.nbytes > 0
+    req_gen = torch.tensor([5, 0], dtype=torch.int64, device=device)
+    slots = torch.tensor([0], dtype=torch.int32, device=device)
+
+    # Non-terminal chunk with sample=True and pending==-1 must keep last_token=300.
+    mk.absorb_prefill(
+        torch.tensor([100, 200, 300], dtype=torch.int64, device=device),
+        torch.tensor([0], dtype=torch.int32, device=device),
+        torch.tensor([3], dtype=torch.int32, device=device),
+        torch.tensor([0, 3], dtype=torch.int32, device=device),
+        slots, req_gen, torch.tensor([-1, -1], dtype=torch.int64, device=device), sample=True,
+    )
+    mk.absorb_prefill(
+        torch.tensor([400], dtype=torch.int64, device=device),
+        torch.tensor([3], dtype=torch.int32, device=device),
+        torch.tensor([1], dtype=torch.int32, device=device),
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        slots, req_gen, torch.tensor([-1, -1], dtype=torch.int64, device=device), sample=False,
+    )
+    torch.cuda.synchronize()
+    assert int(mk.ng_ids[0, 300, 0].item()) == 400
+
+    # Truncated emitted_count=1 records acc_tokens[0, 0] (500) rather than bonus (777).
+    tree_tokens = torch.tensor([[300, 500, 600, 700]], dtype=torch.int64, device=device)
+    tree_path = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+    acc_tokens = torch.tensor([[500, 600, 777, 0]], dtype=torch.int64, device=device)
+    emitted = torch.tensor([1], dtype=torch.int32, device=device)
+    q_start = torch.tensor([0, 4], dtype=torch.int32, device=device)
+    lengths = torch.tensor([4], dtype=torch.int32, device=device)
+    ids8 = torch.zeros((4, 8), dtype=torch.int64, device=device)
+    p8 = torch.zeros((4, 8), dtype=torch.float32, device=device)
+    active = torch.tensor([True], dtype=torch.bool, device=device)
+
+    mk.update_from_verify_packed(tree_tokens, tree_path, emitted, acc_tokens, q_start, lengths, ids8, p8, slots, req_gen, active)
+    torch.cuda.synchronize()
+    assert int(mk.last_token[0].item()) == 500
+    assert 500 in mk.ng_ids[0, 300].tolist()
+    assert 777 not in mk.ng_ids[0, 300].tolist()
+
+
+def test_compact_paged_kv_and_mamba_ring_non_power_of_two():
+    from hyperflare_recipes.components.mamba_speculation import PreparedMambaReplay
+    from hyperflare_recipes.recipes.nemotron_h.litetree import compact_paged_kv_layer
+    from ignition.components.state import StateLayout
+
+    device = torch.device("cuda")
+    page_tokens = 4
+    cache = torch.arange(3 * page_tokens * 8, dtype=torch.uint8, device=device).view(3, page_tokens, 8)
+    expected = cache.clone()
+    page_table = torch.tensor([[2, 0]], dtype=torch.int32, device=device)
+    starts = torch.tensor([3], dtype=torch.int32, device=device)
+    counts = torch.tensor([3], dtype=torch.int32, device=device)
+    tree_path = torch.tensor([[0, 2, 4, 3, 4]], dtype=torch.int32, device=device)
+
+    compact_paged_kv_layer(cache, page_table, starts, counts, tree_path, page_tokens=page_tokens)
+    torch.cuda.synchronize()
+    assert torch.equal(cache[0, 0], expected[0, 1])
+    assert torch.equal(cache[0, 1], expected[0, 3])
+
+    non_contig = cache.view(3, page_tokens, 2, 4).transpose(2, 3)
+    with pytest.raises(RuntimeError):
+        compact_paged_kv_layer(non_contig, page_table, starts, counts, tree_path, page_tokens=page_tokens)
+
+    heads, groups, dim, n, ring, width = 12, 3, 24, 48, 12, 5
+    layout = StateLayout.from_specs((
+        ("state", (heads, dim, n), torch.bfloat16),
+        ("x", (heads, ring, dim), torch.bfloat16),
+        ("b", (groups, ring, n), torch.bfloat16),
+        ("dt", (heads, ring), torch.float32),
+        ("ring", (1,), torch.int32),
+        ("count", (1,), torch.int32),
+    ))
+    r_state, r_x, r_b, r_dt, r_ring, r_count = (
+        layout.region(name) for name in ("state", "x", "b", "dt", "ring", "count")
+    )
+    backing = torch.zeros((2, layout.row_bytes), dtype=torch.uint8, device=device)
+    A = torch.full((1, heads), -1.0, dtype=torch.float32, device=device)
+    replay = PreparedMambaReplay(backing, layout, [(r_state, r_x, r_b, r_dt)], A,
+                                 ring_region=r_ring, count_region=r_count, ring_length=ring)
+
+    x_view = backing[:, r_x.offset : r_x.offset + r_x.nbytes].view(torch.bfloat16).view(2, heads, ring, dim)
+    b_view = backing[:, r_b.offset : r_b.offset + r_b.nbytes].view(torch.bfloat16).view(2, groups, ring, n)
+    dt_view = backing[:, r_dt.offset : r_dt.offset + r_dt.nbytes].view(torch.float32).view(2, heads, ring)
+    ring_view = backing[:, r_ring.offset : r_ring.offset + 4].view(torch.int32)
+    count_view = backing[:, r_count.offset : r_count.offset + 4].view(torch.int32)
+
+    torch.manual_seed(13)
+    x_view.normal_()
+    b_view.normal_()
+    dt_view.normal_()
+    ring_view[1] = 10
+    count_view[1] = 0
+    x_orig, b_orig, dt_orig = x_view.clone(), b_view.clone(), dt_view.clone()
+
+    rows = torch.tensor([1], dtype=torch.int32, device=device)
+    lengths = torch.tensor([5], dtype=torch.int32, device=device)
+    counts = torch.tensor([3], dtype=torch.int32, device=device)
+    path = torch.tensor([[0, 2, 4, 3, 4]], dtype=torch.int32, device=device)
+    replay.compact_tree(counts, path, rows, lengths, width=width)
+    torch.cuda.synchronize()
+    assert torch.equal(x_view[1, :, 11], x_orig[1, :, 0])
+    assert torch.equal(x_view[1, :, 0], x_orig[1, :, 2])
+    assert torch.equal(b_view[1, :, 11], b_orig[1, :, 0])
+    assert torch.equal(b_view[1, :, 0], b_orig[1, :, 2])
+    assert torch.equal(dt_view[1, :, 11], dt_orig[1, :, 0])
+    assert torch.equal(dt_view[1, :, 0], dt_orig[1, :, 2])
 
 
 

@@ -84,6 +84,7 @@ class PreparationConfig(BasePreparationConfig):
     # Each rank's host when ranks run on separate hosts; devices are then host-local ordinals.
     hosts: tuple[str, ...] | None = None
     draft_checkpoint: Path | str | None = None
+    draft_is_embedded: bool = False
     benchmark_selection: BenchmarkSelection | None = None
     nrv2_mock_mode: str | None = None
     draft_source: tuple[str, str, str | None] | None = None
@@ -228,6 +229,11 @@ def _benchmark_state(buffers, pool, requests, speculation):
         state.update((f"speculation.rng.{field.name}", getattr(speculation.rng, field.name))
                      for field in dataclass_fields(speculation.rng))
         state.update({"speculation.generation": speculation.generation, "speculation.offset": speculation.offset})
+        if speculation.markov_state is not None:
+            state.update(
+                (f"speculation.markov.{name}", tensor)
+                for name, tensor in speculation.markov_state.state_tensors().items()
+            )
     return state
 
 
@@ -367,19 +373,24 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     draft_checkpoint = None
     if config.draft_checkpoint is not None:
         from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
-        from .draft_config import draft_source
+        from .draft_config import DRAFT_DIRECTORY, draft_source
 
-        repo, rev, subdir = (
-            config.draft_source
-            if config.draft_source is not None
-            else draft_source("", snapshot=snapshot)
-        )
+        if config.draft_is_embedded:
+            repo, rev, subdir = "", "", None
+        else:
+            repo, rev, subdir = (
+                config.draft_source
+                if config.draft_source is not None
+                else draft_source("", snapshot=snapshot)
+            )
         draft_checkpoint = resolve_draft_snapshot(
             config.draft_checkpoint,
             repository=repo,
             revision=rev,
             rank=rank,
             hosts=config.hosts,
+            local_subdir=snapshot / DRAFT_DIRECTORY,
+            expect_local_subdir=config.draft_is_embedded,
             repo_subdir=subdir,
         ).resolve()
     with core_storage.transient():
@@ -400,6 +411,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     if config.kv_cache_dtype == "nvfp4" and weights.config.text["head_dim"] != 128:
         raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires head_dim=128")
     drafting = weights.draft is not None
+    if drafting and weights.config.draft.is_litetree and shard.world_size > 1:
+        raise ValueError("LiteTree speculation supports single-GPU (world_size=1) preparation only")
     release_unused()
     layout = continuation_layout(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
@@ -649,7 +662,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         pages=pages, page_bytes=bytes_per_page, page_tokens=PAGE_TOKENS,
         kv_bytes=pages * bytes_per_page,
         kv_dtype="nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn",
-        completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
+        completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes,
+        markov_state_bytes=0 if speculation is None or speculation.markov_state is None else speculation.markov_state.nbytes,
+        graphs=len(graphs),
         prefill_capacities=prefill_sizes, free_device_bytes=free, total_device_bytes=total,
         headroom_bytes=config.headroom_bytes, tuning=tuning, compiled_decoder=config.compile_decoder)
     if scoring is not None:

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+DRAFT_DIRECTORY = "draft"
 REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr"
 REVISION = "abd478065678ee83a93821c4b3f512da24e4cecb"
 SUPER_REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr"
@@ -38,7 +39,7 @@ def download_draft_checkpoint(
     cache_dir: Path | None = None,
     source: tuple[str, str, str | None] | None = None,
 ) -> Path:
-    """Resolve or download the pinned LiLiCorr or LiteTree draft checkpoint directory."""
+    """Resolve or download the pinned LiLiCorr draft checkpoint directory."""
     from huggingface_hub import snapshot_download
     from hyperflare_recipes.components.draft_snapshot import (
         SINGLE_FILE_DRAFT_ALLOW_PATTERNS,

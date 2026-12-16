@@ -243,24 +243,20 @@ class PreparedDecoder:
                     compact_paged_kv_layer(value_scales, metadata.page_table, metadata.starts, counts, tree_path, page_tokens=PAGE_TOKENS)
             if self.replay is not None:
                 self.replay.compact_tree(counts, tree_path, metadata.state_rows, metadata.lengths, width=self.width)
-                ring_start, pending_count = records["mamba_ring"]
-                self.replay.commit(counts, metadata.state_rows, metadata.lengths, ring_start, pending_count,
-                                   width=self.width)
-            channels, columns = self.convolution_shape
-            torch.library.wrap_triton(_commit_tree_convolution_kernel)[
-                (self.convolution_offsets.numel(), counts.numel(), triton.cdiv(channels, 128))](
-                self.pool.backing.view(torch.bfloat16), self.convolution_offsets, metadata.state_rows, counts, tree_path,
-                self.pool.layout.row_bytes // 2, channels, columns, self.width, 128)
-            return
         if self.replay is not None:
             ring_start, pending_count = records["mamba_ring"]
             self.replay.commit(counts, metadata.state_rows, metadata.lengths, ring_start, pending_count,
                                width=self.width)
         channels, columns = self.convolution_shape
-        torch.library.wrap_triton(_commit_convolution)[
-            (self.convolution_offsets.numel(), counts.numel(), triton.cdiv(channels, 128))](
-            self.pool.backing.view(torch.bfloat16), self.convolution_offsets, metadata.state_rows, counts,
-            self.pool.layout.row_bytes // 2, channels, columns, 128)
+        conv_grid = (self.convolution_offsets.numel(), counts.numel(), triton.cdiv(channels, 128))
+        if tree_path is not None:
+            torch.library.wrap_triton(_commit_tree_convolution_kernel)[conv_grid](
+                self.pool.backing.view(torch.bfloat16), self.convolution_offsets, metadata.state_rows, counts, tree_path,
+                self.pool.layout.row_bytes // 2, channels, columns, self.width, 128)
+        else:
+            torch.library.wrap_triton(_commit_convolution)[conv_grid](
+                self.pool.backing.view(torch.bfloat16), self.convolution_offsets, metadata.state_rows, counts,
+                self.pool.layout.row_bytes // 2, channels, columns, 128)
 
     def __call__(self, metadata, *, tree_parent=None, tree_mask=None):
         m = metadata

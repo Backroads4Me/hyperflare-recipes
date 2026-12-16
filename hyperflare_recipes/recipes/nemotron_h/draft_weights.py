@@ -176,6 +176,7 @@ class DraftWeights:
         context_parts = []
         context_kv_prefixes = []
         context_kv_ranges = []
+        has_mixed_context_kv = False
         with DraftWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
             def body_projection(prefix, *, rows=None, columns=None):
                 if draft_body_quantization is None or prefix in loader.quantization:
@@ -198,23 +199,27 @@ class DraftWeights:
                 quantize_qkv = draft_body_quantization is not None and not any(
                     name in loader.quantization for name in qkv_prefixes
                 )
+                context_kv_prefixes.extend(qkv_prefixes[1:])
+                context_kv_ranges.extend((kv_range, kv_range))
                 if same_qkv_format and (qkv_formats[0] == "bfloat16" or not any(name in loader.quantization for name in qkv_prefixes)):
                     qkv_raw = loader.load_linear_group(
                         qkv_prefixes,
                         row_ranges=(q_range, kv_range, kv_range),
                         temporary=quantize_qkv,
                     )
-                    context_slice = qkv_raw[local_q_width:]
-                    context_parts.append(context_slice.clone() if quantize_qkv else context_slice)
+                    if not has_mixed_context_kv:
+                        context_slice = qkv_raw[local_q_width:]
+                        context_parts.append(context_slice.clone() if quantize_qkv else context_slice)
+                        del context_slice
                     qkv = quantize_body(qkv_raw) if quantize_qkv else qkv_raw
-                    del qkv_raw, context_slice
+                    del qkv_raw
                 else:
                     qkv = loader.load_mixed_linear_group(
                         qkv_prefixes,
                         row_ranges=(q_range, kv_range, kv_range),
                     )
-                    context_kv_prefixes.extend(qkv_prefixes[1:])
-                    context_kv_ranges.extend((kv_range, kv_range))
+                    has_mixed_context_kv = True
+                    context_parts.clear()
                 sink = (persistent_copy(loader.tensor(
                     p + "self_attn.attention_sink_bias",
                     extent=slice(*shard.partition(c["num_attention_heads"])),
@@ -266,7 +271,7 @@ class DraftWeights:
                     **{kind: dict(base=loader.tensor(p + kind + ".base_kernel"),
                         projection=loader.projection(p + kind + ".kernel_projection"))
                        for kind in ("attention_conv", "mlp_conv")}))
-            if context_kv_prefixes:
+            if has_mixed_context_kv:
                 context_kv = loader.load_mixed_linear_group(context_kv_prefixes, row_ranges=context_kv_ranges)
             else:
                 context_kv = None

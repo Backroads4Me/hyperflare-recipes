@@ -1062,9 +1062,88 @@ class DirectWeightLoader:
             raise ValueError(f"{name} must be a positive finite FP32 scalar")
         return float(scalar.item())
 
-    def _load_prq_group(self, prefixes, *, fmt, row_ranges, columns=None, temporary=False):
+    def _load_packed_seed_group(
+        self,
+        prefixes,
+        *,
+        recipe,
+        nrv_recipe,
+        group_size,
+        source_dtype,
+        seed_cols_per_block,
+        k_per_block,
+        row_ranges,
+        columns=None,
+        scale_repeat=1,
+        global_scale_prefix=None,
+        temporary=False,
+    ):
         import torch
         from b12x.gemm.blockscaled import pack_weight
+
+        is_3bit = nrv_recipe == "nrv3"
+        col_alignment = max(group_size, 32 if is_3bit else 8)
+        parts = []
+        logical_k = None
+        for prefix, row_range in zip(prefixes, row_ranges, strict=True):
+            source = self._sources[f"{prefix}.weight"]
+            scale = self._sources[f"{prefix}.weight_scale"]
+            if source.ndim != 2 or source.dtype != source_dtype:
+                raise ValueError(f"{prefix}: {recipe.upper()} weight must be a 2D {source_dtype} matrix")
+            n, seed_cols = source.shape
+            if seed_cols % seed_cols_per_block:
+                raise ValueError(
+                    f"{prefix}: {recipe.upper()} weight width {seed_cols} must be divisible by {seed_cols_per_block}"
+                )
+            k = (seed_cols // seed_cols_per_block) * k_per_block
+            if (k % group_size or scale.ndim != 2 or scale.dtype != torch.float8_e4m3fn
+                    or scale.shape != (n, k // group_size)):
+                raise ValueError(f"{prefix}: {recipe.upper()} G{group_size} scale geometry or dtype mismatch")
+            r0, r1 = _aligned_range(row_range, n, 8)
+            c0, c1 = _aligned_range(columns, k, col_alignment)
+            local_k = c1 - c0
+            if logical_k is None:
+                logical_k = local_k
+            elif local_k != logical_k:
+                raise ValueError("packed projections must share input width")
+            s0 = (c0 // k_per_block) * seed_cols_per_block
+            s1 = (c1 // k_per_block) * seed_cols_per_block
+            seed_slice = source[r0:r1, s0:s1]
+            scale_slice = scale[r0:r1, c0 // group_size : c1 // group_size]
+            parts.append((seed_slice, scale_slice))
+        total_rows = sum(seed_part.shape[0] for seed_part, _ in parts)
+        local_seed_cols = (logical_k // k_per_block) * seed_cols_per_block
+        seeds = torch.empty((total_rows, local_seed_cols), dtype=source_dtype, device=self.device)
+        scales = torch.empty((total_rows, logical_k // group_size), dtype=torch.float8_e4m3fn, device=self.device)
+        offset = 0
+        for seed_part, scale_part in parts:
+            end = offset + seed_part.shape[0]
+            self._copy(seeds[offset:end], seed_part, numeric=False)
+            self._copy(scales[offset:end], scale_part, numeric=False)
+            offset = end
+        ws2 = None
+        if global_scale_prefix is not None:
+            alloc_ws2 = torch.empty if temporary else persistent_empty
+            ws2 = alloc_ws2((1,), dtype=torch.float32, device=self.device)
+            self._copy(ws2, self._sources[f"{global_scale_prefix}.weight_scale_2"].reshape(1))
+        self._session.flush()
+        if scale_repeat > 1:
+            scales = scales.repeat_interleave(scale_repeat, dim=1).contiguous()
+        target_seed_dtype = torch.int32 if is_3bit else torch.uint16
+        seed_words = seeds if source_dtype == target_seed_dtype else seeds.view(target_seed_dtype)
+        allocate = None if temporary else persistent_empty
+        pack_kwargs = {"global_scale": ws2} if ws2 is not None else {}
+        return pack_weight(
+            seed_words,
+            scales,
+            recipe=nrv_recipe,
+            group_size=group_size // scale_repeat,
+            allocate=allocate,
+            **pack_kwargs,
+        )
+
+    def _load_prq_group(self, prefixes, *, fmt, row_ranges, columns=None, temporary=False):
+        import torch
 
         recipe, group_text = fmt.split("_g", 1)
         if recipe not in ("prq2", "prq3"):
@@ -1075,119 +1154,40 @@ class DirectWeightLoader:
             raise ValueError("fused PRQ projections require identical weight_scale_2")
         # Lossless scale-group expansion for drafter PRQ2 G256 -> G128 and G64 -> G32.
         scale_repeat = 2 if (recipe == "prq2" and group_size in (64, 256)) else 1
-        effective_group = group_size // scale_repeat
-        col_alignment = max(group_size, 32 if recipe == "prq3" else 8)
-        parts = []
-        logical_k = None
-        for prefix, row_range in zip(prefixes, row_ranges, strict=True):
-            source = self._sources[f"{prefix}.weight"]
-            scale = self._sources[f"{prefix}.weight_scale"]
-            if source.ndim != 2 or source.dtype != torch.uint8:
-                raise ValueError(f"{prefix}: {recipe.upper()} weight must be a 2D uint8 byte matrix")
-            n, seed_bytes = source.shape
-            if recipe == "prq2":
-                k = seed_bytes * 4
-            else:
-                if seed_bytes % 3:
-                    raise ValueError(f"{prefix}: PRQ3 weight byte width {seed_bytes} must be divisible by 3")
-                k = (seed_bytes // 3) * 8
-            if (k % group_size or scale.ndim != 2 or scale.dtype != torch.float8_e4m3fn
-                    or scale.shape != (n, k // group_size)):
-                raise ValueError(f"{prefix}: {recipe.upper()} G{group_size} scale geometry or dtype mismatch")
-            r0, r1 = _aligned_range(row_range, n, 8)
-            c0, c1 = _aligned_range(columns, k, col_alignment)
-            local_k = c1 - c0
-            if logical_k is None:
-                logical_k = local_k
-            elif local_k != logical_k:
-                raise ValueError("packed projections must share input width")
-            if recipe == "prq2":
-                seed_slice = source[r0:r1, c0 // 4 : c1 // 4]
-            else:
-                seed_slice = source[r0:r1, (c0 // 8) * 3 : (c1 // 8) * 3]
-            scale_slice = scale[r0:r1, c0 // group_size : c1 // group_size]
-            parts.append((seed_slice, scale_slice))
-        total_rows = sum(seed_part.shape[0] for seed_part, _ in parts)
-        local_seed_bytes = logical_k // 4 if recipe == "prq2" else (logical_k // 8) * 3
-        seeds = torch.empty((total_rows, local_seed_bytes), dtype=torch.uint8, device=self.device)
-        scales = torch.empty((total_rows, logical_k // group_size), dtype=torch.float8_e4m3fn, device=self.device)
-        offset = 0
-        for seed_part, scale_part in parts:
-            end = offset + seed_part.shape[0]
-            self._copy(seeds[offset:end], seed_part, numeric=False)
-            self._copy(scales[offset:end], scale_part, numeric=False)
-            offset = end
-        ws2 = None
-        if ws2_val is not None:
-            ws2 = torch.empty((1,), dtype=torch.float32, device=self.device)
-            self._copy(ws2, self._sources[f"{prefixes[0]}.weight_scale_2"].reshape(1))
-        self._session.flush()
-        if scale_repeat > 1:
-            scales = scales.repeat_interleave(scale_repeat, dim=1).contiguous()
-        seed_words = seeds.view(torch.uint16) if recipe == "prq2" else seeds.view(torch.int32)
-        nrv_recipe = "nrv2" if recipe == "prq2" else "nrv3"
-        return pack_weight(
-            seed_words,
-            scales,
-            recipe=nrv_recipe,
-            group_size=effective_group,
-            global_scale=ws2,
-            allocate=None if temporary else persistent_empty,
+        is_prq3 = recipe == "prq3"
+        return self._load_packed_seed_group(
+            prefixes,
+            recipe=recipe,
+            nrv_recipe="nrv3" if is_prq3 else "nrv2",
+            group_size=group_size,
+            source_dtype=torch.uint8,
+            seed_cols_per_block=3 if is_prq3 else 1,
+            k_per_block=8 if is_prq3 else 4,
+            row_ranges=row_ranges,
+            columns=columns,
+            scale_repeat=scale_repeat,
+            global_scale_prefix=prefixes[0] if ws2_val is not None else None,
+            temporary=temporary,
         )
 
     def _load_nrv_group(self, prefixes, *, fmt, row_ranges, columns=None, temporary=False):
         import torch
-        from b12x.gemm.blockscaled import pack_weight
 
         recipe, group_text = fmt.split("_g", 1)
         group_size = int(group_text)
         is_nrv3 = recipe == "nrv3"
-        seed_dtype = torch.int32 if is_nrv3 else torch.uint16
-        col_alignment = max(group_size, 32 if is_nrv3 else 8)
-        parts = []
-        logical_k = None
-        for prefix, row_range in zip(prefixes, row_ranges, strict=True):
-            source = self._sources[f"{prefix}.weight"]
-            scale = self._sources[f"{prefix}.weight_scale"]
-            if source.ndim != 2 or source.dtype != seed_dtype:
-                raise ValueError(f"{prefix}: {recipe.upper()} weight must be a 2D {seed_dtype} matrix")
-            n, seed_cols = source.shape
-            if is_nrv3:
-                if seed_cols % 3:
-                    raise ValueError(f"{prefix}: NRV3 weight column count {seed_cols} must be divisible by 3")
-                k = (seed_cols // 3) * 32
-            else:
-                k = seed_cols * 8
-            if (k % group_size or scale.ndim != 2 or scale.dtype != torch.float8_e4m3fn
-                    or scale.shape != (n, k // group_size)):
-                raise ValueError(f"{prefix}: {recipe.upper()} G{group_size} scale geometry or dtype mismatch")
-            r0, r1 = _aligned_range(row_range, n, 8)
-            c0, c1 = _aligned_range(columns, k, col_alignment)
-            local_k = c1 - c0
-            if logical_k is None:
-                logical_k = local_k
-            elif local_k != logical_k:
-                raise ValueError("packed projections must share input width")
-            seed_slice = (
-                source[r0:r1, (c0 // 32) * 3 : (c1 // 32) * 3]
-                if is_nrv3
-                else source[r0:r1, c0 // 8 : c1 // 8]
-            )
-            scale_slice = scale[r0:r1, c0 // group_size : c1 // group_size]
-            parts.append((seed_slice, scale_slice))
-        total_rows = sum(seed_part.shape[0] for seed_part, _ in parts)
-        local_seed_cols = (logical_k // 32) * 3 if is_nrv3 else logical_k // 8
-        seeds = torch.empty((total_rows, local_seed_cols), dtype=seed_dtype, device=self.device)
-        scales = torch.empty((total_rows, logical_k // group_size), dtype=torch.float8_e4m3fn, device=self.device)
-        offset = 0
-        for seed_part, scale_part in parts:
-            end = offset + seed_part.shape[0]
-            self._copy(seeds[offset:end], seed_part, numeric=False)
-            self._copy(scales[offset:end], scale_part, numeric=False)
-            offset = end
-        self._session.flush()
-        allocate = None if temporary else persistent_empty
-        return pack_weight(seeds, scales, recipe=recipe, group_size=group_size, allocate=allocate)
+        return self._load_packed_seed_group(
+            prefixes,
+            recipe=recipe,
+            nrv_recipe=recipe,
+            group_size=group_size,
+            source_dtype=torch.int32 if is_nrv3 else torch.uint16,
+            seed_cols_per_block=3 if is_nrv3 else 1,
+            k_per_block=32 if is_nrv3 else 8,
+            row_ranges=row_ranges,
+            columns=columns,
+            temporary=temporary,
+        )
 
     def _selected_names(self):
         return {name for name in self.manifest.tensors

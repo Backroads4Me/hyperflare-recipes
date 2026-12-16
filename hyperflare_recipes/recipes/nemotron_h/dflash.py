@@ -590,7 +590,7 @@ class PreparedDraft:
         self._examples = None
         return self
 
-    def forward_litetree(self, metadata):
+    def _forward_backbone(self, metadata):
         m = metadata
         residual, output = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1]), None
         rotary_cos_sin = _rotary_cos_sin(m.positions, self.shared_inverse, torch.bfloat16)
@@ -612,30 +612,15 @@ class PreparedDraft:
         else:
             head_hidden = hidden
         logits = self.head(head_hidden)
+        return hidden, head_hidden, logits, batch
+
+    def forward_litetree(self, metadata):
+        _, head_hidden, logits, _ = self._forward_backbone(metadata)
         return head_hidden, logits
 
     def _forward_with_shortlists(self, metadata):
         m = metadata
-        residual, output = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1]), None
-        rotary_cos_sin = _rotary_cos_sin(m.positions, self.shared_inverse, torch.bfloat16)
-        for norm, conv, attention, post, mlp_conv, mlp in self.layers:
-            normalized = norm(residual, output)
-            before, coefficients = conv.prepare(normalized)
-            output = conv.finish(attention(before, m, rotary_cos_sin=rotary_cos_sin), coefficients)
-            normalized = post(residual, output)
-            before, coefficients = mlp_conv.prepare(normalized)
-            output = mlp_conv.finish(mlp(before), coefficients)
-        hidden = self.norm(residual, output)[m.sample_indices]
-        c = self.weights.config.draft
-        batch = m.starts.numel()
-        if self.logit_slice is not None:
-            start, stop = self.logit_slice
-            head_hidden = hidden.view(batch, c.block_size, self.weights.config.hidden)[:, start:stop].reshape(
-                batch * self.output_positions, self.weights.config.hidden
-            )
-        else:
-            head_hidden = hidden
-        logits = self.head(head_hidden)
+        hidden, head_hidden, logits, batch = self._forward_backbone(m)
         anchor = self.saved_anchor[m.state_rows]
         anchor_valid = (m.starts > 0) & (m.lengths > 0)
         if (self.shortlist_output and self.vocab_offset is not None and logits.dtype == torch.bfloat16

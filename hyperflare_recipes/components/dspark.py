@@ -758,7 +758,8 @@ class PreparedContext:
             self._main_act_scale = self._main_proj_op.activation_scale
             self._main_scale_kind = kinds.index(
                 self._main_proj_op.weight.global_scale_kind if m_fp4 else (
-                    "multiplier" if m_gain is not None else "none"
+                    getattr(self._main_proj_op.weight, "global_scale_kind", "multiplier")
+                    if m_gain is not None else "none"
                 )
             )
             self.plans = [self._main_proj_op.plan.handle]
@@ -771,7 +772,8 @@ class PreparedContext:
                 self._kv_act_scale = self.context_projection.activation_scale
                 self._kv_scale_kind = kinds.index(
                     self.context_projection.weight.global_scale_kind if k_fp4 else (
-                        "multiplier" if k_gain is not None else "none"
+                        getattr(self.context_projection.weight, "global_scale_kind", "multiplier")
+                        if k_gain is not None else "none"
                     )
                 )
                 self.plans = [

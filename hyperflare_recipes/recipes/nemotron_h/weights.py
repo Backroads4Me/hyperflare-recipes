@@ -263,9 +263,9 @@ class NemotronWeightLoader(DirectWeightLoader):
         if algo not in ("NRV1", "NRV2", "PRQ1", "PRQ2", "PRQ3"):
             return None
         group_size = entry.get("group_size")
-        if algo == "NRV1":
+        if algo in ("NRV1", "PRQ1"):
             valid_groups = (128,)
-        elif algo in ("PRQ1", "PRQ3"):
+        elif algo == "PRQ3":
             valid_groups = (16, 32, 128)
         else:
             valid_groups = (16, 32, 64, 128)
@@ -291,13 +291,22 @@ class NemotronWeightLoader(DirectWeightLoader):
         w13_scales = torch.empty((count, local, hidden_size // group_size), dtype=torch.float8_e4m3fn, device=self.device)
         w2_seeds_u8 = torch.empty((count, hidden_size, local // seed_bytes_div), dtype=torch.uint8, device=self.device)
         w2_scales = torch.empty((count, hidden_size, local // group_size), dtype=torch.float8_e4m3fn, device=self.device)
-        has_ws2 = f"{prefixes[0]}.up_proj.weight_scale_2" in self._sources
-        use_a4_hybrid = (
-            fmt == "prq2"
-            and group_size == 128
-            and f"{prefixes[0]}.up_proj.input_scale" in self._sources
-            and f"{prefixes[0]}.down_proj.input_scale" in self._sources
-        )
+        ws2_present = [
+            f"{prefix}.{proj}.weight_scale_2" in self._sources
+            for prefix in prefixes
+            for proj in ("up_proj", "down_proj")
+        ]
+        if any(ws2_present) and not all(ws2_present):
+            raise ValueError(f"{prefixes[0]}: partial PRQ weight_scale_2 across experts")
+        has_ws2 = all(ws2_present)
+        in_scale_present = [
+            f"{prefix}.{proj}.input_scale" in self._sources
+            for prefix in prefixes
+            for proj in ("up_proj", "down_proj")
+        ]
+        if fmt == "prq2" and group_size == 128 and any(in_scale_present) and not all(in_scale_present):
+            raise ValueError(f"{prefixes[0]}: partial PRQ2 input_scale across experts")
+        use_a4_hybrid = fmt == "prq2" and group_size == 128 and all(in_scale_present)
         w13_ws2_vals, w2_ws2_vals = [], []
         a1_in_vals, a2_in_vals = [], []
         for index, prefix in enumerate(prefixes):
