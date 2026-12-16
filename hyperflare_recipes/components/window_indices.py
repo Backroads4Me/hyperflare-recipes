@@ -21,21 +21,29 @@ class PreparedWindowIndices:
 
     Layers may share these buffers while metadata, visibility, and replay bounds
     remain unchanged. Cache payloads and cache writes remain layer-specific.
-    ``page_size`` is the cache's physical token extent, independent of the total
-    packed row capacity. Draft blocks expose every live query to every other
-    query in its request; other modes use causal windows.
+    ``page_size`` is the logical token extent per request row (equal to the
+    physical cache extent when ``compact_slots=False``, or ``128 + staging_tokens``
+    when ``compact_slots=True`` splits the 128-token history ring from compact
+    newly staged writes), independent of the total packed row capacity. Draft
+    blocks expose every live query to every other query in its request; other
+    modes use causal windows.
     """
 
     def __init__(self, metadata, *, mode, tokens, page_size, width, visible=None,
-                 replay_start=None, buffers=None):
+                 replay_start=None, buffers=None, compact_slots: bool = False):
         if mode not in ("decode", "verify", "prefill", "draft"):
             raise ValueError("window indices require a supported attention mode")
         if tokens != metadata.positions.numel() or page_size < 128 or width < 128:
             raise ValueError("window indices must match the packed rows and cache extent")
         if mode == "decode" and page_size != 128:
             raise ValueError("decode window indices require 128-token cache pages")
+        if compact_slots and (mode not in ("verify", "draft") or page_size <= 128):
+            raise ValueError("compact SWA write slots require verify/draft mode with page_size > 128")
+        if compact_slots and (page_size - 128) != metadata.max_query_tokens:
+            raise ValueError("compact SWA write slots require page_size == 128 + metadata.max_query_tokens")
         self.metadata, self.mode, self.visible = metadata, mode, visible
         self.replay_start, self.window_page_size = replay_start, page_size
+        self.compact_slots = bool(compact_slots)
         self.width = width
         self.offsets = torch.arange(width, device=metadata.positions.device)
         if buffers is None:
@@ -74,7 +82,11 @@ class PreparedWindowIndices:
             indices = rows[:, None] * 128 + positions % 128
         else:
             base = m.requests * self.window_page_size
-            slots = base + 128 + position - starts
+            if self.compact_slots:
+                staging_tokens = self.window_page_size - 128
+                slots = m.requests * staging_tokens + (position - starts)
+            else:
+                slots = base + 128 + position - starts
             indices = torch.where(
                 positions < starts[:, None], positions % 128, 128 + positions - starts[:, None])
             indices = indices + base[:, None]

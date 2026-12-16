@@ -10,7 +10,7 @@ from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionIndices, Rotary, normalize
+from .attention import AttentionIndices, Rotary, normalize, resolve_split_swa_h24
 from .decoder import PreparedLayer, _link_fused_mhc_layers
 
 
@@ -31,15 +31,25 @@ class PreparedDraft:
                     or getattr(backbone, "weights", None) is not weights):
                 raise ValueError("draft backbone geometry must match caller scratch and weights")
             self.embedding = backbone.embedding
+            self.split_swa_h24 = bool(getattr(backbone, "split_swa_h24", False))
             self.window_metadata = backbone.window_metadata
             self.layers = backbone.layers
         else:
             self.embedding = PreparedEmbedding(weights.embedding, metadata.token_ids, scratch.embedding,
                 num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
             rotary = Rotary(weights.config, scratch.embedding.device)
+            self.split_swa_h24 = resolve_split_swa_h24(
+                scratch=scratch,
+                tokens=metadata.positions.numel(),
+                mode="draft",
+                max_query_tokens=metadata.max_query_tokens,
+                mla_compute_mode=mla_compute_mode,
+                device=metadata.positions.device,
+            )
             page_size = 128 + metadata.max_query_tokens
             self.window_metadata = AttentionIndices(metadata, mode="draft",
-                tokens=metadata.positions.numel(), page_size=page_size, width=page_size)
+                tokens=metadata.positions.numel(), page_size=page_size, width=page_size,
+                **({"compact_slots": True} if self.split_swa_h24 else {}))
             self.layers = tuple(PreparedLayer(i, layer, None, scratch, metadata, pool, rotary,
                 shard=weights.shard, mode="draft", runtime=runtime, coordinator=coordinator,
                 session=session, name=f"{name}.layer{i}", workspace=workspace, carry=i > 0,

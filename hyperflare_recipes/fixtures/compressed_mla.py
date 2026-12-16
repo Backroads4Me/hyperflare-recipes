@@ -17,7 +17,7 @@ from ignition.preparation.scratch import planned_scratch
 class Inputs:
     def __init__(self, query, window, indexed, binding, cache_format, window_page_size, indexed_page_size,
                  *, fused_mxfp8_wo=False, mxfp8_heads_per_group=None, positions_dtype=torch.int64,
-                 cos_sin_dtype=torch.float32, cos_sin_stride=64):
+                 cos_sin_dtype=torch.float32, cos_sin_stride=64, swa_history_present: bool = False):
         device = query.device
         generator = torch.Generator(device=device).manual_seed(410528)
         self.binding = {name: None if value is None else torch.empty_like(value) for name, value in binding.items()}
@@ -71,8 +71,18 @@ class Inputs:
         self.window = torch.empty_strided((1, window.shape[1]), window.stride(), dtype=torch.uint8, device=device)
         values = torch.randn((page_size, 512), dtype=torch.bfloat16, device=device, generator=generator) * .2
         self.window.copy_(pack(values, page_size, "swa"))
+        self.swa_history = None
+        self.swa_history_rows = None
+        if swa_history_present:
+            hist_values = torch.randn((128, 512), dtype=torch.bfloat16, device=device, generator=generator) * .2
+            self.swa_history = pack(hist_values, 128, "swa")
+            self.swa_history_rows = torch.zeros((1,), dtype=torch.int64, device=device)
+        logical_page = (128 + page_size) if swa_history_present else page_size
         width = binding["swa_indices"].shape[1]
-        self.binding["swa_indices"].copy_(torch.arange(width, dtype=torch.int32, device=device)[None] % page_size)
+        offset = page_size if swa_history_present else 0
+        self.binding["swa_indices"].copy_(
+            (torch.arange(width, dtype=torch.int32, device=device)[None] + offset) % logical_page
+        )
         self.binding["swa_lengths"].fill_(width)
         self.indexed = None
         if indexed is not None:
@@ -92,7 +102,8 @@ class Inputs:
     @property
     def nbytes(self):
         extras = () if self.mxfp8_wo_bases is None else (*self.mxfp8_wo_bases, self.positions, self.cos_sin_cache)
-        return sum(value.nbytes for value in (*self.binding.values(), self.window, self.indexed, self.out,
+        return sum(value.nbytes for value in (*self.binding.values(), self.window, self.swa_history,
+                                              self.swa_history_rows, self.indexed, self.out,
                                               self.sink, self.query_seed, *extras)
                    if value is not None)
 
@@ -101,9 +112,22 @@ class Inputs:
 
 
 def benchmark_call(state, *, inputs, workspace):
+    from hyperflare_recipes.components.compressed_mla import (
+        _split_swa_run_kwargs,
+        state_uses_swa_history,
+    )
+
     inputs = inputs()
     scratch = planned_scratch(state.scratch_specs(), workspace)
     binding = state.bind_for_preparation(scratch=scratch, **inputs.binding)
+    uses_swa_history = state_uses_swa_history(state)
+    if (inputs.swa_history is not None or inputs.swa_history_rows is not None) and not uses_swa_history:
+        raise RuntimeError(
+            "split-SWA compressed MLA fixture requires a prepared state with uses_swa_history=True"
+        )
+    run_kw = _split_swa_run_kwargs(
+        inputs.swa_history, inputs.swa_history_rows, required=uses_swa_history
+    )
     if inputs.fused_mxfp8_wo:
         return PreparedCall(
             run=lambda: state.run(
@@ -114,5 +138,5 @@ def benchmark_call(state, *, inputs, workspace):
                 mxfp8_heads_per_group=inputs.mxfp8_heads_per_group),
             produce=inputs.produce, output=inputs.mxfp8_wo_bases[0], owners=(inputs, scratch, binding))
     return PreparedCall(run=lambda: state.run(binding, swa_k_cache=inputs.window,
-        indexed_k_cache=inputs.indexed, attn_sink=inputs.sink, sm_scale=512 ** -.5, out=inputs.out),
+        indexed_k_cache=inputs.indexed, attn_sink=inputs.sink, sm_scale=512 ** -.5, out=inputs.out, **run_kw),
         produce=inputs.produce, output=inputs.out, owners=(inputs, scratch, binding))

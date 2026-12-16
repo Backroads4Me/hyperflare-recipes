@@ -33,7 +33,13 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionIndices, PreparedBF16GroupedOutputProjection, Rotary, normalize
+from .attention import (
+    AttentionIndices,
+    PreparedBF16GroupedOutputProjection,
+    Rotary,
+    normalize,
+    resolve_split_swa_h24,
+)
 from .decoder import PreparedLayer
 
 
@@ -485,9 +491,18 @@ class PreparedDFly2Draft:
         ).functional(session=session)
 
         rotary = Rotary(weights.config, device)
+        self.split_swa_h24 = resolve_split_swa_h24(
+            scratch=scratch,
+            tokens=tokens,
+            mode="draft",
+            max_query_tokens=metadata.max_query_tokens,
+            mla_compute_mode=mla_compute_mode,
+            device=device,
+        )
         page_size = 128 + metadata.max_query_tokens
         self.window_metadata = AttentionIndices(
             metadata, mode="draft", tokens=tokens, page_size=page_size, width=page_size,
+            **({"compact_slots": True} if self.split_swa_h24 else {}),
         )
         self.layers = tuple(
             PreparedLayer(

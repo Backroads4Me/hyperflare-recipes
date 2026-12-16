@@ -10,12 +10,44 @@ from functools import partial
 from b12x.attention import compressed_sparse_mla as mla
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
-from b12x.preparation.types import plan_from_handle
+from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 from hyperflare_recipes.fixtures.compressed_mla import Inputs, benchmark_call
 from hyperflare_recipes.fixtures.resources import candidate_inputs
+
+
+def supports_split_swa_h24() -> bool:
+    """Return True when native b12x compressed_sparse_mla supports split-SWA H24 gather."""
+    try:
+        return "swa_history_present" in inspect.signature(mla.invocation_from_tensors).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def state_uses_swa_history(state) -> bool:
+    """Return True when a prepared native b12x compressed-MLA state gathers split SWA history."""
+    return bool(getattr(state, "uses_swa_history", False))
+
+
+def _split_swa_run_kwargs(
+    swa_history: torch.Tensor | None,
+    swa_history_rows: torch.Tensor | None,
+    *,
+    required: bool | None = None,
+) -> dict[str, object]:
+    """Validate paired split-SWA history operands and return ``mla.run`` keyword arguments."""
+    if (swa_history is None) != (swa_history_rows is None):
+        raise ValueError("swa_history and swa_history_rows must be supplied together")
+    provided = swa_history is not None
+    if required is not None and provided != required:
+        if required:
+            raise ValueError("split-SWA compressed MLA requires swa_history and swa_history_rows")
+        raise ValueError("swa_history and swa_history_rows require a split-SWA compressed MLA plan")
+    if provided:
+        return {"swa_history": swa_history, "swa_history_rows": swa_history_rows}
+    return {}
 
 
 def supports_fused_mxfp8_wo() -> bool:
@@ -106,17 +138,24 @@ class PreparedCompressedCacheWriter:
 def _attend(q: torch.Tensor, swa: torch.Tensor, indices: torch.Tensor, lengths: torch.Tensor,
             indexed: torch.Tensor | None, indexed_indices: torch.Tensor | None,
             indexed_lengths: torch.Tensor | None, page_table: torch.Tensor | None,
-            sink: torch.Tensor, out: torch.Tensor, scratch: torch.Tensor, scale: float, handle: int) -> None:
+            sink: torch.Tensor, out: torch.Tensor, scratch: torch.Tensor, scale: float, handle: int,
+            swa_history: torch.Tensor | None = None,
+            swa_history_rows: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
+    state = require_prepared(plan, "attention.compressed_sparse_mla", q.device)
+    run_kw = _split_swa_run_kwargs(
+        swa_history, swa_history_rows, required=state_uses_swa_history(state)
+    )
     binding = mla.bind(plan, scratch=scratch, q=q, swa_indices=indices, swa_lengths=lengths,
         indexed_indices=indexed_indices, indexed_lengths=indexed_lengths, indexed_page_table=page_table)
     mla.run(binding=binding, swa_k_cache=swa, indexed_k_cache=indexed,
-            attn_sink=sink, sm_scale=scale, out=out)
+            attn_sink=sink, sm_scale=scale, out=out, **run_kw)
 
 
 @_attend.register_fake
 def _attend_fake(q, swa, indices, lengths, indexed, indexed_indices, indexed_lengths,
-                 page_table, sink, out, scratch, scale, handle):
+                 page_table, sink, out, scratch, scale, handle,
+                 swa_history=None, swa_history_rows=None):
     pass
 
 
@@ -151,13 +190,36 @@ def _attend_mxfp8_fake(q, swa, indices, lengths, indexed, indexed_indices, index
 
 
 class PreparedCompressedMLA:
+    fused_mxfp8_wo = False
+    swa_history_present = False
+
     def __init__(self, query, window, indices, lengths, sink, output, *, indexed=None,
                  indexed_indices=None, indexed_lengths=None, page_table=None,
                  window_page_size=128, indexed_page_size=64, mode="decode", session, name, workspace,
                  cache_format="deepseek_v41", decode_row_capacity=None, compute_mode="auto",
-                 mxfp8_wo_bases=None, positions=None, cos_sin_cache=None, mxfp8_heads_per_group=None):
+                 mxfp8_wo_bases=None, positions=None, cos_sin_cache=None, mxfp8_heads_per_group=None,
+                 swa_history_present: bool = False):
         validate_mla_compute_mode(compute_mode)
+        self.device = query.device
         self.fused_mxfp8_wo = mxfp8_wo_bases is not None
+        self.swa_history_present = bool(swa_history_present)
+        if self.swa_history_present:
+            # b12x H24 split-SWA uses Caps.swa_page_size as the physical staging row
+            # token count while swa_indices use logical stride (128 + swa_page_size):
+            # offsets < 128 gather from swa_history[swa_history_rows[blk], loc], and
+            # offsets >= 128 gather from window[blk, loc - 128].
+            if cache_format != "deepseek_v41":
+                raise ValueError("split-SWA H24 MLA requires cache_format='deepseek_v41'")
+            if type(window_page_size) is not int or not 0 < window_page_size < 128:
+                raise ValueError("split-SWA H24 MLA requires 0 < window_page_size < 128")
+            if (
+                window.ndim != 2
+                or window.dtype != torch.uint8
+                or int(window.shape[1]) != window_page_size * 528
+            ):
+                raise ValueError(
+                    "split-SWA H24 MLA requires uint8 2D compact staging window with width == window_page_size * 528"
+                )
         width = 0 if indexed_indices is None else indexed_indices.shape[1]
         caps_kwargs = dict(
             device=query.device, num_q_heads=query.shape[1], max_q_rows=query.shape[0],
@@ -168,6 +230,8 @@ class PreparedCompressedMLA:
             compute_mode=compute_mode,
         )
         if self.fused_mxfp8_wo:
+            if self.swa_history_present:
+                raise ValueError("fused_mxfp8_wo cannot be combined with swa_history_present")
             if not supports_fused_mxfp8_wo():
                 raise ValueError("installed b12x compressed_sparse_mla does not support fused_mxfp8_wo")
             if output is not None:
@@ -244,10 +308,17 @@ class PreparedCompressedMLA:
         else:
             if positions is not None or cos_sin_cache is not None or mxfp8_heads_per_group is not None:
                 raise ValueError("positions, cos_sin_cache, and mxfp8_heads_per_group require mxfp8_wo_bases")
+            inv_kw: dict[str, object] = {}
+            if self.swa_history_present:
+                if not supports_split_swa_h24():
+                    raise ValueError(
+                        "split-SWA H24 MLA requires b12x with invocation_from_tensors(swa_history_present)"
+                    )
+                inv_kw["swa_history_present"] = True
             invocation = mla.invocation_from_tensors(
-                q=query, swa_k_cache=window, indexed_k_cache=indexed, attn_sink=sink, out=output,
+                q=query, swa_k_cache=window, indexed_k_cache=indexed, attn_sink=sink, out=output, **inv_kw,
             )
-            fixture_kwargs = {}
+            fixture_kwargs = {"swa_history_present": self.swa_history_present}
         caps = mla.Caps(**caps_kwargs)
         self.plan = mla.plan(caps, invocation=invocation)
         self.query, self.window, self.indexed, self.output = query, window, indexed, output
@@ -262,6 +333,14 @@ class PreparedCompressedMLA:
             inputs = benchmark_inputs()
             scratch = planned_scratch(state.scratch_specs(), workspace)
             binding = state.bind_for_preparation(scratch=scratch, **inputs.binding)
+            uses_swa_history = state_uses_swa_history(state)
+            if self.swa_history_present and not uses_swa_history:
+                raise RuntimeError(
+                    "split-SWA compressed MLA requires a prepared state with uses_swa_history=True"
+                )
+            run_kw = _split_swa_run_kwargs(
+                inputs.swa_history, inputs.swa_history_rows, required=uses_swa_history
+            )
             if self.fused_mxfp8_wo:
                 return PreparedCall(run=lambda: state.run(
                     binding, swa_k_cache=inputs.window, indexed_k_cache=inputs.indexed,
@@ -271,7 +350,7 @@ class PreparedCompressedMLA:
                     mxfp8_heads_per_group=inputs.mxfp8_heads_per_group),
                     owners=prime_owners(workspace, inputs, scratch, binding))
             return PreparedCall(run=lambda: state.run(binding, swa_k_cache=inputs.window, indexed_k_cache=inputs.indexed,
-                attn_sink=inputs.sink, sm_scale=self.scale, out=inputs.out),
+                attn_sink=inputs.sink, sm_scale=self.scale, out=inputs.out, **run_kw),
                 owners=prime_owners(workspace, inputs, scratch, binding))
 
         benchmark_inputs = candidate_inputs(partial(Inputs, query, window, indexed, self.inputs,
@@ -279,6 +358,10 @@ class PreparedCompressedMLA:
         declare(session, (self.plan.request(name=name, prepare_call=prepare,
             benchmark_call=partial(benchmark_call, inputs=benchmark_inputs, workspace=workspace)),))
         register_finalizer(session, self.rebind, workspace=workspace)
+
+    def uses_split_swa(self) -> bool:
+        state = require_prepared(self.plan, "attention.compressed_sparse_mla", self.device)
+        return state_uses_swa_history(state)
 
     def rebind(self):
         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
@@ -302,9 +385,18 @@ class PreparedCompressedMLA:
 
     def __call__(self, query=None, indices=None, lengths=None, *, indexed_indices=None,
                  indexed_lengths=None, page_table=None, window=None,
+                 swa_history=None, swa_history_rows=None,
                  positions=None, cos_sin_cache=None):
         if self.inputs is not None:
-            return self._bound_call()
+            return self._bound_call(
+                swa_history=swa_history,
+                swa_history_rows=swa_history_rows,
+            )
+        _split_swa_run_kwargs(
+            swa_history,
+            swa_history_rows,
+            required=False if self.fused_mxfp8_wo else self.swa_history_present,
+        )
         scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
         if self.fused_mxfp8_wo:
             if positions is None or cos_sin_cache is None:
@@ -320,10 +412,16 @@ class PreparedCompressedMLA:
         shape, stride, dtype = self.output_layout
         output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
         _attend(query, self.window if window is None else window, indices, lengths, self.indexed, indexed_indices, indexed_lengths,
-                page_table, self.sink, output, scratch, self.scale, self.plan.handle)
+                page_table, self.sink, output, scratch, self.scale, self.plan.handle,
+                swa_history, swa_history_rows)
         return output
 
-    def _bound_call(self):
+    def _bound_call(self, *, swa_history=None, swa_history_rows=None):
+        _split_swa_run_kwargs(
+            swa_history,
+            swa_history_rows,
+            required=False if self.fused_mxfp8_wo else self.swa_history_present,
+        )
         args = self.inputs
         if self.fused_mxfp8_wo:
             values, scale_rows, scale_mma = self.mxfp8_wo_bases
@@ -334,5 +432,6 @@ class PreparedCompressedMLA:
             return self.mxfp8_wo_bases
         _attend(self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
             args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
-            self.sink, self.output, self.scratch, self.scale, self.plan.handle)
+            self.sink, self.output, self.scratch, self.scale, self.plan.handle,
+            swa_history, swa_history_rows)
         return self.output

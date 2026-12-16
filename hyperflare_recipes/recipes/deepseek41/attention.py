@@ -21,6 +21,7 @@ from hyperflare_recipes.components.compressed_mla import (
     PreparedCompressedCacheWriter,
     PreparedCompressedMLA,
     supports_fused_mxfp8_wo,
+    supports_split_swa_h24,
 )
 from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
 from hyperflare_recipes.components.dense_epilogues import (
@@ -52,7 +53,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 from ignition.preparation.scratch import ScratchArena
 
-from hyperflare_recipes.components.rotary import CompressedRotary as Rotary, PreparedRotaryAngles
+from hyperflare_recipes.components.rotary import CompressedRotary as Rotary, PreparedRotaryAngles  # noqa: F401
 from hyperflare_recipes.components.parallel import TensorParallelShard
 
 from .pool import PAGE_TOKENS
@@ -113,9 +114,9 @@ class AttentionIndices(PreparedWindowIndices):
     """Window, compression, and shared rotary angles for layers with identical metadata."""
 
     def __init__(self, metadata, *, mode, tokens, page_size, width, ratios=(), visible=None,
-                 replay_start=None):
+                 replay_start=None, compact_slots: bool = False):
         super().__init__(metadata, mode=mode, tokens=tokens, page_size=page_size, width=width,
-                         visible=visible, replay_start=replay_start)
+                         visible=visible, replay_start=replay_start, compact_slots=compact_slots)
         self.ratio_ids = tuple(sorted(set(ratios)))
         if any(type(ratio) is not int or ratio not in (1, 2) for ratio in self.ratio_ids):
             raise ValueError("DeepSeek V4.1 compression ratios must be one or two")
@@ -726,6 +727,51 @@ def _should_use_request_page_table(
     )
 
 
+def resolve_split_swa_h24(
+    *,
+    scratch=None,
+    num_q_heads: int | None = None,
+    tokens: int,
+    mode: str,
+    max_query_tokens: int,
+    mla_compute_mode: str,
+    device: torch.device,
+    pipelined_mode: str | None = None,
+    window_metadata=None,
+    window_staging=None,
+    rows: int | None = None,
+) -> bool:
+    """Single source of truth for split-SWA H24 eligibility across attention and draft modules."""
+    if num_q_heads is None:
+        attn_scratch = getattr(scratch, "attention", scratch)
+        query_buf = None if attn_scratch is None else getattr(attn_scratch, "query", None)
+        num_q_heads = int(query_buf.shape[1]) if query_buf is not None else 0
+    if not (
+        supports_split_swa_h24()
+        and mode in ("verify", "draft")
+        and pipelined_mode is None
+        and 0 < int(max_query_tokens) < 128
+        and int(num_q_heads) == 24
+        and mla_compute_mode == "bf16"
+        and int(tokens) > 0
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == (12, 0)
+    ):
+        return False
+    has_legacy_meta = window_metadata is not None and not getattr(window_metadata, "compact_slots", False)
+    if window_staging is not None and rows is not None:
+        has_compact_staging = window_staging.shape == (rows, max_query_tokens * 528)
+        has_legacy_staging = window_staging.shape == (rows, (128 + max_query_tokens) * 528)
+    else:
+        has_compact_staging = False
+        has_legacy_staging = False
+    if has_legacy_meta and not has_compact_staging:
+        return False
+    if window_metadata is None and has_legacy_staging:
+        return False
+    return True
+
+
 def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
     """Return True when SM120/SM121 prefill can fuse inv-RoPE MXFP8 WO into the MLA epilogue."""
     return (
@@ -750,6 +796,7 @@ class PreparedAttention:
     index_query_dense_rope = False
     use_request_page_table = False
     fused_mxfp8_wo = False
+    split_swa_h24 = False
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
@@ -837,26 +884,46 @@ class PreparedAttention:
         rows = metadata.starts.numel()
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=device)
+        query_heads = (
+            num_heads
+            if self.row_shard_attention
+            else (0 if scratch is None or getattr(scratch, "query", None) is None else int(scratch.query.shape[1]))
+        )
         self.window_page_size = 128 if mode == "decode" else 128 + metadata.max_query_tokens
+        self.split_swa_h24 = resolve_split_swa_h24(
+            num_q_heads=query_heads,
+            tokens=tokens,
+            mode=mode,
+            max_query_tokens=metadata.max_query_tokens,
+            mla_compute_mode=mla_compute_mode,
+            device=device,
+            pipelined_mode=pipelined_mode,
+            window_metadata=window_metadata,
+            window_staging=window_staging,
+            rows=rows,
+        )
+        self.staging_page_size = metadata.max_query_tokens if self.split_swa_h24 else self.window_page_size
         self.window = (pool.window(dfly_target_layer, draft=False) if dfly_target_layer is not None
                        else pool.window(layer, draft=draft))
         if window_staging is not None:
-            if (mode != "verify" or window_staging.shape != (rows, self.window_page_size * 528)
+            if (mode != "verify" or window_staging.shape != (rows, self.staging_page_size * 528)
                     or window_staging.dtype != torch.uint8 or window_staging.device != device
                     or not window_staging.is_contiguous()):
                 raise ValueError("verification window staging must match the contiguous cache geometry")
             self.window_cache = window_staging
         else:
             self.window_cache = self.window if mode == "decode" else declaration_tensor(
-                examples, "attention.window_cache", (rows, self.window_page_size * 528), torch.uint8, device)
+                examples, "attention.window_cache", (rows, self.staging_page_size * 528), torch.uint8, device)
         window_width = self.window_page_size if draft else 128
         self.owns_window_metadata = window_metadata is None
         if window_metadata is None:
             window_metadata = AttentionIndices(metadata, mode=mode, tokens=total,
                 page_size=self.window_page_size, width=window_width, replay_start=replay_start,
-                ratios=(self.ratio,) if self.ratio else ())
+                ratios=(self.ratio,) if self.ratio else (),
+                compact_slots=self.split_swa_h24)
         elif (window_metadata.metadata is not metadata or window_metadata.mode != mode
                 or window_metadata.window_page_size != self.window_page_size
+                or getattr(window_metadata, "compact_slots", False) != self.split_swa_h24
                 or window_metadata.window_indices.shape != (total, window_width)
                 or window_metadata.replay_start is not replay_start or window_metadata.visible is not None
                 or not isinstance(window_metadata, AttentionIndices)):
@@ -898,6 +965,8 @@ class PreparedAttention:
             query_buf = scratch.query[:prefix_tokens]
             attended_buf = scratch.attended[:mla_tokens]
         local_heads = int(query_buf.shape[1])
+        if self.split_swa_h24 and local_heads != 24:
+            raise ValueError(f"split-SWA H24 requires 24 local query heads, got {local_heads}")
         self.fused_mxfp8_wo = _supports_fused_mxfp8_wo(
             mode=mode, mla_tokens=mla_tokens, heads=local_heads,
             output_weight=output_weight, angles=self.angles, device=device,
@@ -1011,12 +1080,13 @@ class PreparedAttention:
             self.window_gather = None
             writer_values = scratch.window_values[:window_tokens]
             writer_slots = self.window_slots[:window_tokens]
+        use_snapshot_writer = mode in ("verify", "draft") and not self.split_swa_h24
         self.window_writer = PreparedCompressedCacheWriter(writer_values, self.window_cache,
-            writer_slots, page_size=self.window_page_size, kind="swa", session=session,
+            writer_slots, page_size=self.staging_page_size, kind="swa", session=session,
             name=f"{name}.window_write",
-            history=self.window if mode in ("verify", "draft") else None,
-            history_rows=metadata.state_rows if mode in ("verify", "draft") else None,
-            snapshot_tokens=128 if mode in ("verify", "draft") else 0)
+            history=self.window if use_snapshot_writer else None,
+            history_rows=metadata.state_rows if use_snapshot_writer else None,
+            snapshot_tokens=128 if use_snapshot_writer else 0)
         self.global_kv = None
         self.selectors = []
         if "compressor" in weights:
@@ -1094,14 +1164,16 @@ class PreparedAttention:
         self.attention = PreparedCompressedMLA(query_buf[:mla_tokens], self.window_cache,
             self.window_indices[:mla_tokens], self.window_lengths[:mla_tokens], sink_weight,
             None if self.fused_mxfp8_wo else attended_buf,
-            window_page_size=self.window_page_size,
+            window_page_size=self.staging_page_size,
             # Speculative rows use explicit indices into staged caches. Their
             # prepared row bound belongs to the decode contract, including
             # multi-request verification and noncausal draft blocks.
             mode="decode" if mode in ("decode", "verify", "draft") else "extend",
             decode_row_capacity=tokens if mode in ("decode", "verify", "draft") else None,
             session=session, name=f"{name}.attention",
-            workspace=workspace, compute_mode=mla_compute_mode, **mla_fused_kwargs, **indexed)
+            workspace=workspace, compute_mode=mla_compute_mode,
+            swa_history_present=self.split_swa_h24,
+            **mla_fused_kwargs, **indexed)
         self.concurrent_query = None
         overlap_indexer = False
         if (mode in ("decode", "verify", "draft") and not (mode == "decode" and tokens == 1)
@@ -1178,6 +1250,14 @@ class PreparedAttention:
         register_finalizer(session, self.release_examples)
 
     def _finalize_standalone_rope(self):
+        attention = getattr(self, "attention", None)
+        if attention is not None and hasattr(attention, "uses_split_swa"):
+            actual_split_swa = attention.uses_split_swa()
+            if actual_split_swa != self.split_swa_h24:
+                raise RuntimeError(
+                    f"layer {self.layer} ({self.mode}) split-SWA H24 contract mismatch: "
+                    f"expected uses_split_swa={self.split_swa_h24}, got {actual_split_swa}"
+                )
         q_b = self.projections["q_b"]
         if (not self.row_shard_attention and self.shard_rows is None
                 and self.concurrent_query is None
@@ -1282,8 +1362,9 @@ class PreparedAttention:
         self.lengths = self.active_width = self.index_lengths = self.page_table = None
 
     def init_window_cache(self, metadata, device):
+        staging_page_size = getattr(self, "staging_page_size", self.window_page_size)
         window_cache = torch.empty(
-            (metadata.starts.numel(), self.window_page_size * 528), dtype=torch.uint8, device=device)
+            (metadata.starts.numel(), staging_page_size * 528), dtype=torch.uint8, device=device)
         if self.mode == "prefill":
             gather_rows(self.window, metadata.state_rows, window_cache[:, :128 * 528])
         return window_cache
@@ -1353,7 +1434,7 @@ class PreparedAttention:
 
     def _attend_and_project(self, query, window_indices, window_lengths, *,
                             indexed_indices, indexed_lengths, page_table, window,
-                            positions, layer_angles):
+                            positions, layer_angles, swa_history=None, swa_history_rows=None):
         if self.fused_mxfp8_wo:
             attended = self.attention(
                 query, window_indices, window_lengths,
@@ -1362,10 +1443,14 @@ class PreparedAttention:
                 positions=positions, cos_sin_cache=layer_angles,
             )
             return attended, self.output_projection(attended)
+        extra_kw: dict[str, object] = {}
+        if swa_history is not None or swa_history_rows is not None:
+            extra_kw["swa_history"] = swa_history
+            extra_kw["swa_history_rows"] = swa_history_rows
         attended = self.attention(
             query, window_indices, window_lengths,
             indexed_indices=indexed_indices, indexed_lengths=indexed_lengths,
-            page_table=page_table, window=window,
+            page_table=page_table, window=window, **extra_kw,
         )
         return attended, self.output_projection(attended, positions=positions, cos_sin_cache=layer_angles)
 
@@ -1627,8 +1712,12 @@ class PreparedAttention:
             window_lengths = rank_rows(indices.window_lengths)
             page_table = rank_page_table(m.token_page_table) if (self.ratio or self.dfly_indexed) else None
         if window_cache is None:
-            window_cache = self.window if self.mode == "decode" else torch.empty(
-                (m.starts.numel(), self.window_page_size * 528), dtype=torch.uint8, device=source.device)
+            if self.mode == "decode":
+                window_cache = self.window
+            else:
+                staging_page_size = getattr(self, "staging_page_size", self.window_page_size)
+                window_cache = torch.empty(
+                    (m.starts.numel(), staging_page_size * 528), dtype=torch.uint8, device=source.device)
         if self.mode == "prefill":
             gather_rows(self.window, m.state_rows, window_cache[:, :128 * 528])
         qkv = self.projections["qkv_a"]
@@ -1691,8 +1780,16 @@ class PreparedAttention:
             window_values = self.cr_window_gather.finish(p_win, query)
         elif getattr(self, "window_gather", None) is not None:
             window_values = self.window_gather(window_values)
-        self.window_writer(window_values, indices.window_slots,
-                           history_rows=m.state_rows if self.mode in ("verify", "draft") else None, cache=window_cache)
+        self.window_writer(
+            window_values,
+            indices.window_slots,
+            history_rows=(
+                m.state_rows
+                if (self.mode in ("verify", "draft") and getattr(self.window_writer, "history", None) is not None)
+                else None
+            ),
+            cache=window_cache,
+        )
         dependency = window_cache
         selected, candidates, candidate_counts = selection
         records = None
@@ -1774,6 +1871,11 @@ class PreparedAttention:
                 dependency = selected
         if self.concurrent_query is not None:
             query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
+        split_swa_kw = (
+            {"swa_history": self.window, "swa_history_rows": m.state_rows}
+            if self.split_swa_h24
+            else {}
+        )
         attended, output = self._attend_and_project(
             query, window_indices, window_lengths,
             indexed_indices=selected if (self.dfly_indexed or self.ratio) else None,
@@ -1782,6 +1884,7 @@ class PreparedAttention:
             window=window_cache,
             positions=self.token_offsets,
             layer_angles=layer_angles,
+            **split_swa_kw,
         )
         record = window_cache, records
         if self.mode == "prefill":
