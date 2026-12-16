@@ -1340,6 +1340,13 @@ def _capture_collective_target(collective, prefill_collective):
     return _CaptureCollectives(collective, prefill_collective)
 
 
+def _admission_host_allocator(policy, host_allocator):
+    """Return ``host_allocator`` when policy places admission histograms in mapped host memory."""
+    if policy is not None and policy.memory.admission_histogram_host:
+        return host_allocator
+    return None
+
+
 def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
     """Release tuning, example, and compiled-program owners before retiring scratch pools."""
     if tight_tp3_resident:
@@ -2784,11 +2791,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if tight_tp3_resident and policy.memory.unmap_dynamic_during_compile:
             _release_dynamic_regions(core_storage, unbacked_dynamic)
         has_steering = getattr(weights, "steering", None) is not None
-        admission_host_alloc = (
-            core_storage.host_allocate
-            if (shard.world_size > 1 and policy is not None and policy.memory.admission_histogram_host)
-            else None
-        )
+        admission_host_alloc = _admission_host_allocator(policy, core_storage.host_allocate)
         requests, requests_host = _pack_dataclass_persistent(
             DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots),
             host_allocator=admission_host_alloc,
