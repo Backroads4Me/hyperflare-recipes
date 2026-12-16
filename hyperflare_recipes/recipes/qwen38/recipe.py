@@ -548,6 +548,7 @@ def inspect_replacement(metadata, replacement):
         and not bf16_mtp_experts
         and not mixed_routed_expert_formats
         and not mxfp8_lm_head
+        and not ple_fp8
     ):
         return None
     return Qwen38Checkpoint(
@@ -727,6 +728,7 @@ QWEN4_35B_RECIPE = Recipe(
                 "csf": _csf_estimated_device_bytes(25_141_450_314, QWEN4_35B_GEOMETRY),
             },
             bf16_mtp_experts=True,
+            fp8_ple=True,
         ),
         Qwen38Checkpoint(
             alias="qwen4-35b-a3b-mxfp8",
@@ -738,6 +740,7 @@ QWEN4_35B_RECIPE = Recipe(
             draft_bytes=1_717_249_536,
             expansion_bytes=0,
             bf16_mtp_experts=True,
+            fp8_ple=True,
         ),
         Qwen38Checkpoint(
             alias="qwen4-35b-a3b-hybrid",

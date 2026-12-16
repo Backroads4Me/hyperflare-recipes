@@ -127,9 +127,13 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `DownDsmem16Pdl` and widened `GateNoSyncPdl` — at `M=48` and `M=64` on TP2
   DFlash2 exported cores; discrete SM120/SM103 non-regression remains open in
   [docs/TODO.txt](../TODO.txt));
-  `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
-  opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
-  exported-core serving + `--reuse-weights` reload are verified on GB10; TP4,
+  prior GB10 verification of `qwen4-35b-a3b` SM121 TP1 default-on fused PLE +
+  packed `router_and_gate` and opt-in `--speculative-method dflash2
+  --online-mxfp8 --online-mxfp8-scope all` exported-core serving +
+  `--reuse-weights` reload covered the earlier local
+  `/data/models/Qwen4-35B-A3B-NVFP4` snapshot (re-verification against the
+  pinned `local-inference-lab/Qwen4-35B-A3B-NVFP4@42496ec4` Hub checkpoint is
+  pending alongside `qwen4-35b-a3b-mxfp8` and `qwen4-35b-a3b-hybrid`); TP4,
   `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
   MXFP8 `lm_head` GPU export and serving remain open in
   [docs/TODO.txt](../TODO.txt).

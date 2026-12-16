@@ -55,10 +55,13 @@ def test_qwen4_35b_recipe_sampling_defaults_and_ranges() -> None:
     assert set(by_alias) == {"qwen4-35b-a3b", "qwen4-35b-a3b-mxfp8", "qwen4-35b-a3b-hybrid"}
     assert by_alias["qwen4-35b-a3b"].repository == "local-inference-lab/Qwen4-35B-A3B-NVFP4"
     assert by_alias["qwen4-35b-a3b"].revision == "42496ec4a707b56858943534cf3cd5b5aab93f15"
+    assert by_alias["qwen4-35b-a3b"].fp8_ple is True
     assert by_alias["qwen4-35b-a3b-mxfp8"].repository == "eidonix/Qwen4-35B-A3B-MXFP8"
     assert by_alias["qwen4-35b-a3b-mxfp8"].revision == "f1feaf4809b74ff9cb0e1db87f6946a115f4b3d5"
+    assert by_alias["qwen4-35b-a3b-mxfp8"].fp8_ple is True
     assert by_alias["qwen4-35b-a3b-hybrid"].repository == "eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid"
     assert by_alias["qwen4-35b-a3b-hybrid"].revision == "4590c68c1b492faeb5385458e517aa9746225192"
+    assert by_alias["qwen4-35b-a3b-hybrid"].fp8_ple is False
     assert "dflash2" in QWEN4_35B_RECIPE.speculative_methods
 
 
@@ -535,6 +538,7 @@ def test_inspect_replacement_budgets_pre_encoded_csf_qwen4_35b(tmp_path) -> None
         )
         inspected = inspect_replacement(ckpt_dir, rep)
         assert inspected is not None
+        assert inspected.fp8_ple is ple_fp8
         expected_device = stored_bytes - expected_ple_bytes
         assert inspected.device_bytes == expected_device
         assert inspected.expansion_bytes == expected_saving
@@ -584,6 +588,39 @@ def test_inspect_replacement_budgets_pre_encoded_csf_qwen4_35b(tmp_path) -> None
     q38_inspected = inspect_replacement(q38_dir, q38_base)
     assert q38_inspected is None
     assert q38_base.expansion_bytes == 3_393_142_636
+
+    # FP8-PLE replacements must still return a Qwen38Checkpoint with fp8_ple=True when byte counts match.
+    from dataclasses import fields
+    from ignition.declaration import Checkpoint
+
+    fp8_same_bytes_dir = tmp_path / "fp8_ple_same_bytes"
+    fp8_same_bytes_dir.mkdir()
+    fp8_qlayers = {
+        **_lil_qwen4_quantization(),
+        "mtp.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+    }
+    (fp8_same_bytes_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": QWEN4_35B_GEOMETRY.model_type,
+                "architectures": [QWEN4_35B_GEOMETRY.architecture],
+                "text_config": {
+                    **QWEN4_35B_GEOMETRY.text_geometry,
+                    "rope_parameters": {"rope_type": "default", **ROPE_GEOMETRY},
+                },
+                "quantization_config": {"quantized_layers": fp8_qlayers},
+            }
+        )
+    )
+    plain_rep = replace(
+        Checkpoint(**{f.name: getattr(base_q4, f.name) for f in fields(Checkpoint)}),
+        alias="fp8_ple_same_bytes",
+        repository=str(fp8_same_bytes_dir),
+        revision="local",
+    )
+    fp8_inspected = inspect_replacement(fp8_same_bytes_dir, plain_rep)
+    assert fp8_inspected is not None
+    assert fp8_inspected.fp8_ple is True
 
 
 def test_load_bf16_experts_as_nvfp4_rejects_half_fused_sources() -> None:
