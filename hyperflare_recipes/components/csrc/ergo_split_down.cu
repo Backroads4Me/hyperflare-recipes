@@ -1778,7 +1778,7 @@ void run_sparse_down_decode(
     const int sk = static_cast<int>(split_k);
 
     const int k_chunk = (sk <= 1) ? ergo_split::kIntermediate : 32;
-    const int gy = (sk <= 1) ? 1 : 48;
+    const int gy = (sk <= 1) ? 1 : std::min(sk, ergo_split::kIntermediate / 32);
 
     const uint8_t* w_hbm_ptr = w_hbm.numel() > 0 ? w_hbm.data_ptr<uint8_t>() : nullptr;
     const uint8_t* w_host_ptr = w_host.numel() > 0 ? w_host.data_ptr<uint8_t>() : nullptr;

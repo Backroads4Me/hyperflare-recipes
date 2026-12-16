@@ -317,8 +317,16 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 hbm_down_experts=p.sm103_hbm_down_experts,
                 nvfp4_shared=p.sm103_nvfp4_shared,
                 nvfp4_dspark_mlp=p.sm103_nvfp4_dspark_mlp,
-                split_scale_max_clamp_delta=p.sm103_split_scale_max_clamp_delta,
-                split_scale_max_clamped_scales=p.sm103_split_scale_max_clamped_scales,
+                split_scale_max_clamp_delta=(
+                    (1 if p.sm103_split_tier else 0)
+                    if p.sm103_split_scale_max_clamp_delta is None
+                    else p.sm103_split_scale_max_clamp_delta
+                ),
+                split_scale_max_clamped_scales=(
+                    (8 if p.sm103_split_tier else 0)
+                    if p.sm103_split_scale_max_clamped_scales is None
+                    else p.sm103_split_scale_max_clamped_scales
+                ),
             )
 
     compute_sm_count = 0

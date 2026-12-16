@@ -44,13 +44,14 @@ def _stage_local_kv_verify_kernel(
     pos = first + t_off.to(tl.int64)
     valid = t_mask & (length > 0) & (pos < start + length)
     from_hist = valid & (pos < start)
-    from_cur = valid & (pos >= start)
+    cur_off = q_start + pos - start
+    from_cur = valid & (pos >= start) & (cur_off >= 0) & (cur_off < max_cur_tokens)
 
     cols = tl.arange(0, KV_WIDTH)[None, :]
     hist_slot = pos % WINDOW
     hist_idx = state_row * hist_row_stride + hist_slot[:, None] * hist_tok_stride + cols
 
-    cur_row = tl.minimum(tl.maximum(q_start + pos - start, 0), max_cur_tokens - 1)
+    cur_row = tl.minimum(tl.maximum(cur_off, 0), max_cur_tokens - 1)
     cur_idx = cur_row[:, None] * cur_tok_stride + cols
 
     # Raw uint8 load/store preserves FP8 prefix values without BF16 round-tripping.
@@ -84,6 +85,8 @@ def stage_local_kv_verify(
     window = history_k.shape[1]
     kv_width = cur_k.shape[1] * cur_k.shape[2]
     capacity = out_shape[0] * out_shape[1] // rows
+    if capacity < window:
+        raise ValueError(f"stage_local_kv_verify capacity ({capacity}) must be at least window ({window})")
 
     out_k = torch.empty(out_shape, dtype=torch.float8_e4m3fn, device=cur_k.device)
     out_v = torch.empty(out_shape, dtype=torch.float8_e4m3fn, device=cur_v.device)
@@ -162,11 +165,12 @@ def _stage_paged_tail_bf16_kernel(
     t64 = t_off.to(tl.int64)
     valid = t_mask & (length > 0) & (t64 < prefix + length)
     from_hist = valid & (t64 < prefix)
-    from_cur = valid & (t64 >= prefix)
+    cur_off = q_start + t64 - prefix
+    from_cur = valid & (t64 >= prefix) & (cur_off >= 0) & (cur_off < max_cur_tokens)
 
     cols = tl.arange(0, KV_WIDTH)[None, :]
     hist_idx = src_page * hist_page_stride + (t64 % PAGE_TOKENS)[:, None] * hist_tok_stride + cols
-    cur_row = tl.minimum(tl.maximum(q_start + t64 - prefix, 0), max_cur_tokens - 1)
+    cur_row = tl.minimum(tl.maximum(cur_off, 0), max_cur_tokens - 1)
     cur_idx = cur_row[:, None] * cur_tok_stride + cols
 
     zero = tl.zeros((BLOCK_T, KV_WIDTH), dtype=tl.bfloat16)
@@ -196,6 +200,8 @@ def stage_paged_tail_kv(
     page_tokens = history_k.shape[1]
     kv_width = cur_k.shape[1] * cur_k.shape[2]
     capacity = pages * page_tokens
+    if capacity < page_tokens:
+        raise ValueError(f"stage_paged_tail_kv capacity ({capacity}) must be at least page_tokens ({page_tokens})")
 
     out_k = torch.empty((rows * pages, page_tokens, cur_k.shape[1], cur_k.shape[2]), dtype=history_k.dtype, device=cur_k.device)
     out_v = torch.empty((rows * pages, page_tokens, cur_v.shape[1], cur_v.shape[2]), dtype=history_v.dtype, device=cur_v.device)

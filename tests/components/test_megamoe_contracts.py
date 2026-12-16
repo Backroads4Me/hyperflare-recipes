@@ -98,8 +98,10 @@ def test_megamoe_geometry_and_query_encoding():
     assert MegaMoeGeometry(4, 16, 2, 128, 128, 2).shared_experts == 2
     assert MegaMoeGeometry(4, 16, 2, 8192, 4096, 0, activation="relu2", l1_only_sparse=True).l1_only_sparse is True
     for bad_hidden, bad_inter in ((128, 4096), (8192, 128), (128, 128)):
-        with pytest.raises(ValueError, match="hidden=8192, and intermediate=4096"):
+        with pytest.raises(ValueError, match="hidden=8192, intermediate=4096, and top_k <= 8"):
             MegaMoeGeometry(4, 16, 2, bad_hidden, bad_inter, 0, activation="relu2", l1_only_sparse=True)
+    with pytest.raises(ValueError, match="top_k <= 8"):
+        MegaMoeGeometry(16, 16, 9, 8192, 4096, 0, activation="relu2", l1_only_sparse=True)
 
     query = MegaMoeQuery(
         rows=64,

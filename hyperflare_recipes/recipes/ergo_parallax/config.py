@@ -404,9 +404,7 @@ class ErgoSM103Config:
         )
 
     @classmethod
-    def load(cls, path: str | Path) -> "ErgoSM103Config":
-        path = Path(path).resolve(strict=True)
-        value = json.loads(path.read_text())
+    def from_dict(cls, value: dict) -> "ErgoSM103Config":
         if not isinstance(value, dict) or value.get("version") != 1 or not isinstance(value.get("placements"), dict):
             raise ValueError("Ergo SM103 config requires version 1 and a placements mapping")
         placements = tuple(
@@ -443,6 +441,11 @@ class ErgoSM103Config:
             split_scale_max_clamp_delta=int(value.get("split_scale_max_clamp_delta", 0)),
             split_scale_max_clamped_scales=int(value.get("split_scale_max_clamped_scales", 0)),
         )
+
+    @classmethod
+    def load(cls, path: str | Path) -> "ErgoSM103Config":
+        path = Path(path).resolve(strict=True)
+        return cls.from_dict(json.loads(path.read_text()))
 
     def __post_init__(self):
         if (not isinstance(self.placements, tuple) or not self.placements

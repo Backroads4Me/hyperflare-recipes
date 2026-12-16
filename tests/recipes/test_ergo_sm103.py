@@ -1497,7 +1497,7 @@ def test_ergo_sm103_config_loader_honors_clamp_overrides_and_alpha_guard(tmp_pat
     assert loaded_legacy_lossless.split_scale_max_clamp_delta == 0
     assert loaded_legacy_lossless.split_scale_max_clamped_scales == 0
 
-    # Explicit non-default JSON values are preserved when CLI flags stay at defaults.
+    # Explicit non-default JSON values are preserved when CLI flags stay unset (None).
     raw["split_scale_max_clamp_delta"] = 2
     raw["split_scale_max_clamped_scales"] = 12
     custom_path = tmp_path / "custom_split.json"
@@ -1505,6 +1505,60 @@ def test_ergo_sm103_config_loader_honors_clamp_overrides_and_alpha_guard(tmp_pat
     loaded_custom = _load_sm103_config(custom_path, _DEFAULT_PARAMETERS, context=65536)
     assert loaded_custom.split_scale_max_clamp_delta == 2
     assert loaded_custom.split_scale_max_clamped_scales == 12
+
+    # Explicit CLI values equal to the fallback defaults (1, 8) still override custom JSON values.
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from hyperflare_recipes.recipes import ResolvedModel, recipes
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+    cli_args = parse_args(
+        [
+            "export",
+            "ergo-parallax",
+            "--gpus",
+            "0",
+            "--sm103-config",
+            str(custom_path),
+            "--sm103-split-scale-max-clamp-delta",
+            "1",
+            "--sm103-split-scale-max-clamped-scales",
+            "8",
+        ],
+        recipes=recipes(),
+    )
+    cli_params = preparation.resolve_parameters(model, cli_args, configuration)
+    assert cli_params.sm103_split_scale_max_clamp_delta == 1
+    assert cli_params.sm103_split_scale_max_clamped_scales == 8
+    loaded_explicit_override = _load_sm103_config(custom_path, cli_params, context=65536)
+    assert loaded_explicit_override.split_scale_max_clamp_delta == 1
+    assert loaded_explicit_override.split_scale_max_clamped_scales == 8
+
+    # Staging helpers reject undersized output capacities before kernel launch.
+    from hyperflare_recipes.components.ergo_window_stage import stage_local_kv_verify, stage_paged_tail_kv
+
+    dummy_meta = SimpleNamespace(starts=torch.zeros((2,), dtype=torch.int32))
+    with pytest.raises(ValueError, match="must be at least window"):
+        stage_local_kv_verify(
+            torch.empty((2, 512, 8, 128), dtype=torch.float8_e4m3fn),
+            torch.empty((2, 512, 8, 128), dtype=torch.float8_e4m3fn),
+            torch.empty((4, 8, 128), dtype=torch.bfloat16),
+            torch.empty((4, 8, 128), dtype=torch.bfloat16),
+            dummy_meta,
+            (2, 256, 8, 128),
+        )
+    with pytest.raises(ValueError, match="must be at least page_tokens"):
+        stage_paged_tail_kv(
+            torch.empty((2, 128, 8, 128), dtype=torch.bfloat16),
+            torch.empty((2, 128, 8, 128), dtype=torch.bfloat16),
+            torch.empty((4, 8, 128), dtype=torch.bfloat16),
+            torch.empty((4, 8, 128), dtype=torch.bfloat16),
+            dummy_meta,
+            0,
+        )
 
     # FlashInfer alpha-cache priming degrades cleanly if symbol disappears and fails on incompatible types.
     import flashinfer.gemm as fi_gemm

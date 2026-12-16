@@ -59,10 +59,11 @@ class MegaMoeGeometry:
         if self.l1_only_sparse and (
             self.gated or self.shared_experts != 0 or self.with_post_norm
             or self.hidden != 8192 or self.intermediate != 4096
+            or self.top_k > 8
         ):
             raise ValueError(
                 "MegaMoE l1_only_sparse requires non-gated relu2, shared_experts=0, with_post_norm=False, "
-                "hidden=8192, and intermediate=4096"
+                "hidden=8192, intermediate=4096, and top_k <= 8"
             )
 
 
@@ -499,7 +500,7 @@ class _State:
                         ws.slot_out[:q.rows],
                         None,
                         output,
-                        8 if q.rows <= 1 else 16,
+                        48,
                         q.post_norm_eps,
                     )
             else:

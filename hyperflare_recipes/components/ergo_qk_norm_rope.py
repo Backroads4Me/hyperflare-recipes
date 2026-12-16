@@ -765,6 +765,7 @@ def _dspark_context_kv_norm_rope_write_5l_kernel(
     k3_ptr, v3_ptr,
     k4_ptr, v4_ptr,
     cache_slot_stride,
+    cache_capacity,
     num_tokens,
     eps: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
@@ -780,12 +781,12 @@ def _dspark_context_kv_norm_rope_write_5l_kernel(
     tokens = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     token_mask = tokens < num_tokens
     slots = tl.load(slots_ptr + tokens, mask=token_mask, other=-1).to(tl.int64)
-    live_mask = token_mask & (slots >= 0)
+    live_mask = token_mask & (slots >= 0) & (slots < cache_capacity)
     if tl.sum(live_mask.to(tl.int32), axis=0) == 0:
         return
 
     tok64 = tokens.to(tl.int64)[:, None]
-    slot64 = tl.maximum(slots, 0)[:, None]
+    slot64 = tl.where(live_mask, slots, 0)[:, None]
     mask = live_mask[:, None]
     kv_width: tl.constexpr = NUM_KV_HEADS * HEAD_DIM
 
@@ -871,6 +872,7 @@ def dspark_context_kv_norm_rope_write_5l(
     kv_3d = kv.view(num_tokens, 5, 2 * width)
     k_flat = [c.view(-1, width) for c in k_caches]
     v_flat = [c.view(-1, width) for c in v_caches]
+    cache_capacity = min(c.shape[0] for c in (*k_flat, *v_flat))
     block_t = 16 if num_tokens >= 16 else max(1, triton.next_power_of_2(num_tokens))
     grid = (triton.cdiv(num_tokens, block_t), 5 * 2 * num_kv_heads)
     torch.library.wrap_triton(_dspark_context_kv_norm_rope_write_5l_kernel)[grid](
@@ -888,6 +890,7 @@ def dspark_context_kv_norm_rope_write_5l(
         k_flat[3], v_flat[3],
         k_flat[4], v_flat[4],
         k_flat[0].stride(0),
+        cache_capacity,
         num_tokens,
         eps=float(eps),
         NUM_KV_HEADS=num_kv_heads,

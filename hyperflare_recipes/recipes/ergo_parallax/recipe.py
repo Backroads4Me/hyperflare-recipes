@@ -23,6 +23,8 @@ from hyperflare_recipes.parameters import NativeDenseActivationsParameters
 PAGE_TOKENS = 128
 DSPARK_DIRECTORY = "dspark"
 DSPARK_REPOSITORY = "Amazon-FMR/Ergo-dspark"
+DEFAULT_SPLIT_SCALE_MAX_CLAMP_DELTA = 1
+DEFAULT_SPLIT_SCALE_MAX_CLAMPED_SCALES = 8
 
 
 @dataclass(frozen=True)
@@ -37,22 +39,28 @@ class ErgoParameters(RecipeParameters):
         scope=ParameterScope.DEPLOYMENT,
         help="split up_proj and neuron-major sparse ReLU2 down_proj across HBM and Grace without a dynamic mover",
     )
-    sm103_split_scale_max_clamp_delta: int = param(
-        1,
+    sm103_split_scale_max_clamp_delta: int | None = param(
+        None,
         flag="--sm103-split-scale-max-clamp-delta",
         group="sm103 parallax options",
         scope=ParameterScope.TARGET_WEIGHT,
+        value_type=int,
+        min_value=0,
+        default_label=str(DEFAULT_SPLIT_SCALE_MAX_CLAMP_DELTA),
         help=(
             "maximum UE8M0 exponent step (+1 = 2x scale) allowed when packing split-tier down_proj "
             "scales into 4-bit deltas; 0 enforces strictly lossless packing, 1 allows bounded outlier "
             "clamping for Amazon-FMR/Ergo rev 5700ec7df58ec686f71aff5705e640c03aa530f9"
         ),
     )
-    sm103_split_scale_max_clamped_scales: int = param(
-        8,
+    sm103_split_scale_max_clamped_scales: int | None = param(
+        None,
         flag="--sm103-split-scale-max-clamped-scales",
         group="sm103 parallax options",
         scope=ParameterScope.TARGET_WEIGHT,
+        value_type=int,
+        min_value=0,
+        default_label=str(DEFAULT_SPLIT_SCALE_MAX_CLAMPED_SCALES),
         help=(
             "maximum cumulative clamped down_proj UE8M0 scales permitted across all routed layers "
             "in split-tier mode (default 8; raises ValueError if exceeded)"
@@ -181,30 +189,26 @@ def _load_sm103_config(
     from .config import ErgoSM103Config
 
     path = Path(sm103_path).resolve(strict=True)
-    sm103 = ErgoSM103Config.load(path)
     raw = json.loads(path.read_text())
+    sm103 = ErgoSM103Config.from_dict(raw)
     updates = {}
     if context is not None and sm103.context != context:
         updates["context"] = context
     if params is not None and sm103.split_tier:
-        default_delta = _DEFAULT_PARAMETERS.sm103_split_scale_max_clamp_delta
-        default_count = _DEFAULT_PARAMETERS.sm103_split_scale_max_clamped_scales
-        next_delta = (
-            params.sm103_split_scale_max_clamp_delta
-            if (
-                params.sm103_split_scale_max_clamp_delta != default_delta
-                or "split_scale_max_clamp_delta" not in raw
-            )
-            else sm103.split_scale_max_clamp_delta
-        )
-        next_count = (
-            params.sm103_split_scale_max_clamped_scales
-            if (
-                params.sm103_split_scale_max_clamped_scales != default_count
-                or "split_scale_max_clamped_scales" not in raw
-            )
-            else sm103.split_scale_max_clamped_scales
-        )
+        if params.sm103_split_scale_max_clamp_delta is not None:
+            next_delta = params.sm103_split_scale_max_clamp_delta
+        elif "split_scale_max_clamp_delta" in raw:
+            next_delta = sm103.split_scale_max_clamp_delta
+        else:
+            next_delta = DEFAULT_SPLIT_SCALE_MAX_CLAMP_DELTA
+
+        if params.sm103_split_scale_max_clamped_scales is not None:
+            next_count = params.sm103_split_scale_max_clamped_scales
+        elif "split_scale_max_clamped_scales" in raw:
+            next_count = sm103.split_scale_max_clamped_scales
+        else:
+            next_count = DEFAULT_SPLIT_SCALE_MAX_CLAMPED_SCALES
+
         if next_delta != sm103.split_scale_max_clamp_delta:
             updates["split_scale_max_clamp_delta"] = next_delta
         if next_count != sm103.split_scale_max_clamped_scales:
