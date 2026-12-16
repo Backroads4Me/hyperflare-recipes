@@ -636,6 +636,30 @@ def allocate_mxfp8_activation_bases(
     return values, scale_rows, scale_mma
 
 
+def allocate_zeroed_mxfp8_dense_rows(
+    rows: int,
+    columns: int,
+    device: torch.device,
+    *,
+    buffers=None,
+):
+    """Allocate zeroed MXFP8 dense rows with UE8M0 1.0 (127) scales for preparation examples."""
+    from b12x.quantization import mxfp8
+
+    shapes = mxfp8.dense_rows_storage_shapes(rows, columns)
+    bases = tuple(
+        torch.zeros(shape, dtype=dtype, device=device)
+        if buffers is None
+        else buffers.zeros(shape, dtype)
+        for shape, dtype in zip(
+            shapes, (torch.float8_e4m3fn, torch.uint8, torch.uint8), strict=True
+        )
+    )
+    bases[1].fill_(127)
+    bases[2].fill_(127)
+    return mxfp8.dense_rows_from_bases(*bases)
+
+
 def _mxfp8_activation_bases_nbytes(
     encoded_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...],
 ) -> int:

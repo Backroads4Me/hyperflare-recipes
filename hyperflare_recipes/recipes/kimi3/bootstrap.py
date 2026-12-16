@@ -29,6 +29,7 @@ from ignition.parameters import (
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -95,6 +96,12 @@ def _effective_scale_compression(
     if is_exl3 or offload_enabled or shares_resident_slabs:
         return None, "csf"
     return configured, configured
+
+
+def _draft_forward_fields(config, drafting):
+    if drafting and config.draft.window is None and config.draft.kv_dtype != "bf16":
+        return {"draft_kv_dtype": config.draft.kv_dtype}
+    return {}
 
 
 def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="all", context_parallel_size=None,
@@ -319,7 +326,11 @@ def _benchmark_state(buffers, pool, requests, speculation):
     state["state_pool"] = pool.backing[:int(pool.memory_capacity[0].item())]
     pages = int(pool.memory_capacity[1].item())
     state.update((f"cache.{name}", tensor[:pages]) for name, tensor in pool.pages.items())
-    state.update((f"request.{field.name}", getattr(requests, field.name)) for field in dataclass_fields(requests))
+    state.update(
+        (f"request.{field.name}", value)
+        for field in dataclass_fields(requests)
+        if isinstance(value := getattr(requests, field.name), torch.Tensor)
+    )
     if speculation is not None:
         state.update((f"speculation.rng.{field.name}", getattr(speculation.rng, field.name))
                      for field in dataclass_fields(speculation.rng))
@@ -402,6 +413,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_body_quantization=config.draft_body_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
                                     speculative_method=config.speculative_method,
+                                    draft_kv_dtype=getattr(config.parameters, "draft_kv_dtype", None),
                                     expert_scale_compression=config.expert_scale_compression,
                                     offload_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
@@ -447,6 +459,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         coordinator = CollectivePreparation(group)
         is_exl3 = weights.config.text.get("quantization_config", {}).get("quant_method") == "exl3"
         # Prefill activations reduce in chunks of the rows decode and verification already need a channel for: a
@@ -590,14 +603,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         tuning_identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression)
+        forward_namespace = dict(tiered.identity_fields())
+        forward_namespace.update(_draft_forward_fields(weights.config, drafting))
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression,
-            extra_fields=tiered.identity_fields())
+            extra_fields=forward_namespace)
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
+            device=device, checkpoint=tuning_identity, forward_namespace=forward_namespace,
             workload_schema="kimi3", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
@@ -828,6 +843,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         gc.collect()
         torch.cuda.empty_cache()
     except BaseException as error:
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         try:
             deferred_pool.materialize()
         except BaseException as cleanup:
@@ -863,6 +880,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             serving_graph_names=tuple(graphs.keys()),
         )
     except BaseException:
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         tiered.close()
         raise
     finally:
@@ -929,7 +948,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     return PreparedModel(rebuild_weights=declare_weights(weights,
         components=('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft'), aliases=aliases),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
-        max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+        max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
         benchmark_state=state, benchmark_pool=pool if state is not None else None,
         benchmark_requests=requests if state is not None else None,

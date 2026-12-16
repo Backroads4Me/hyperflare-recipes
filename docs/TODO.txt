@@ -14,6 +14,13 @@
     Preserve the failing zero-effort cases in tests/server/test_inkling2.py in
     NVIDIA/hyperflare-inference.
 
+[ ] Qualify Inkling 2 `--online-mxfp8-scope q8-head` accuracy on held-out
+    passages and SM121 / TP>1 Q8_0 exports.
+
+[ ] Measure Inkling 2 Small (`inkling2`) depth-2 throughput and concurrency-8
+    depth-2 vs default 7-draft throughput for both `inkling2` and
+    `inkling2_mini` via matched `ignition export` + `flare run` A-B-A.
+
 [ ] Qualify Inkling 2 numerical agreement at long contexts and on fully
     populated large vision graphs. Canonical vision comparisons cover at most
     256 live patches.
@@ -34,6 +41,10 @@
     reads. On DCP2/4, compare pack, gather, and placement against direct peer
     reads for identical context windows. Verify record order and byte equality
     as live counts change across graph replays before choosing a transport.
+
+[ ] Measure Kimi K3.1 Pro DSpark numerical parity and acceptance with opt-in
+    unit-scale E4M3 full-context draft history against the BF16 default on a
+    TP16 export before changing the default draft history precision.
 
 [ ] Validate GLM TP4/TP8 A16 expert preparation through export and native replay.
     Verify DirectWeightLoader.load_nvfp4_experts keeps only final scale layouts
@@ -77,6 +88,16 @@
     eliminating 12 `PagedKVWriteKernel` launches/step and saving 0.719 ms/chunk
     / -11.0% at `M=8192`) are verified. Close once SM120 multi-GPU TP/RoCE,
     SM103, and TP4 exported-core validation pass.
+
+[ ] Complete exported-core ignition export and flare run decode parity and
+    throughput A/B qualification for GLM-5.3-Flash fused MTP draft input mask
+    and paired RMSNorm (hyperflare_recipes/recipes/glm53/mtp.py,
+    _draft_input_norm), plus SM121 (12, 1) evaluation. Single-GPU SM120
+    operator parity (32/32 bit-exact, 0 ULP) and CUDA-graph microbenchmarks
+    (2.46x to 3.71x) are verified; deferred pending dedicated multi-GPU TP4
+    GLM-5.3 export and serving qualification. Close when exported-core flare
+    run confirms parity and no decode regression on SM120 TP4 (and SM121 is
+    either qualified and enabled or explicitly left unfused).
 
 [ ] Validate full-width INT64 expert IDs in b12x W4A16 route packing,
     reductions, and MoE calibration. These paths narrow IDs before range
@@ -190,10 +211,12 @@
     vision capacities need native checks. The other listed full-model
     vision paths are untested. See NVIDIA/hyperflare-inference/docs/preparation-development.md.
 
-[ ] Investigate Qwen Flash Next vision's canonical-reference accuracy failure
-    with Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD: relative L2 0.09977 exceeds
-    0.03 with both bound and invocation-local temporaries. Native image requests
-    pass but do not establish the encoder's numerical reference.
+[ ] Complete Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD vision qualification. The
+    SM120 captured-graph run covers 256 patches with per-operator,
+    SDPA/cosine/token-relative-L2, and fault-injection gates. Qualify capacities
+    1024, 4096, and 16384; measure SM121 calibration margins; and run
+    test_actual_vision_encoder_native_replay with flare_heliopause's optional
+    qualification Cargo feature (GraphReplayWorker).
 
 [ ] Resolve checkpoint reference failures before claiming full numerical
     validation: GLM KDA prefix relative L2 0.02715 exceeds 0.01, Nemotron B8
@@ -306,6 +329,25 @@
 [ ] Qualify GLM full-model numerical acceptance for its sparse-selection and
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
+
+[ ] Complete remaining schema-v2 `post_o_proj` steering qualification on
+    GLM-5.3. Independent SM120 qualification by `@k3wio` on `f80dadc9` passed
+    TP1 and TP2 `ignition export` and TP1 `--enable-offload` native `flare run`;
+    `9e13ea1511` changes no steering implementation or test lines relative to
+    that revision. Run native `flare run` without offload at TP1 and TP2,
+    qualify TP4 export and native serving, and repeat export and serving on
+    SM103 and SM121. Rebuild an existing preparation cache with a second
+    rank-3 sidecar using FP32[3] strengths and an unnormalized `read_basis`,
+    then verify weight-rebuild manifest binding and numerical parity against
+    component references for mixed `steering_scale` requests at 0.0, 0.5, and
+    1.0. Close when those configurations pass export and live serving checks.
+
+[ ] Implement and qualify schema-v2 `pre_o_proj` steering on GLM-5.3. Derive
+    each read width from the checkpoint layer's `block_type` (8,192 for hybrid
+    KDA and 16,384 for MLA), reuse replicated token scales without an additional
+    collective, and exercise mixed active and zero-scale requests. Close when
+    `ignition export` and native `flare run` replay pass numerical parity for
+    both KDA and MLA layers at the supported TP widths.
 
 [ ] Qualify the locked GLM-5.3 Flash FP4-Local recipe with a cold SM103 TP1
     export at 8192-token prefill and 64 active requests. Verify the signed packed
@@ -574,6 +616,24 @@
     `flare run` Gate A parity/throughput qualification completed; close once
     multi-GPU `--enable-offload` coexistence smoke and remaining target
     topologies pass exported-core serving.
+
+[ ] Complete Layer-3 exported-core (`ignition export` and live `flare run CORE`)
+    prefill throughput qualification on GB10 (SM121) and hardware non-regression
+    checks on discrete SM120 and SM103 for the SM121 split-N producer-consumer
+    no-norm hyperconnection combine-down and single-pass row-1 partial reduction
+    kernels (`_combine_norm_down_pc_splitn_no_norm` and
+    `_reduce_down_partial_silu_row1` in
+    `hyperflare_recipes/components/hyperconnection_combine.py`). Isolated GB10
+    CUDA parity (`atol=0.0, rtol=0.0`), `compile_forward` + `CUDAGraph` replay,
+    and interleaved cold-L2 benchmarks across `M=1024..16384` for `(H=2560, R=320)`
+    and `(H=2048, R=256)` are verified. Close once full-model Qwen3.8 Flash Next
+    and Qwen4-35B exported-core prefill runs on GB10 and SM120/SM103 non-regression
+    checks pass.
+
+[ ] Support vision preparation on Gemma 4 `E2B`/`E4B` (16-block 768-dim
+    clipped-linear towers) and `12B` (`gemma4_unified_vision`), which
+    currently export text-only with `--language-model-only`. Close once their
+    vision encoders pass HF parity and multimodal server checks.
 
 [ ] Qualify `qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, and `qwen4-35b-a3b-hybrid`
     at TP2/TP4 on SM120/121, and qualify all-NVFP4 `qwen4-35b-a3b` on SM103

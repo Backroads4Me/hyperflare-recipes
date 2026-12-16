@@ -96,7 +96,10 @@ def _fixture(model, texts, history, chunk, seed):
         raise RuntimeError(f"actual DSpark proposal did not publish all eight request rows: {details}")
     tensors = [pool.backing[:int(pool.memory_capacity[0].item())]]
     tensors.extend(value[:int(pool.memory_capacity[1].item())] for value in pool.pages.values())
-    tensors.extend(getattr(requests, name) for name in requests.__dataclass_fields__)
+    tensors.extend(
+        value for name in requests.__dataclass_fields__
+        if isinstance(value := getattr(requests, name), torch.Tensor)
+    )
     tensors.extend(inputs.buffers().values())
     tensors.extend(verification.storage.buffers().values())
     tensors.extend((owner.frame, owner.sequence, owner.records, owner.offset, owner.generation))

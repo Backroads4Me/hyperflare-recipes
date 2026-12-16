@@ -68,8 +68,8 @@ def test_shared_expert_join_precedes_input_and_scratch_reuse(expert_weights, row
         shared = PreparedMLP(live, weights.shared, shared_buffers.gate_up, shared_buffers.intermediate,
             shared_buffers.output, session=session, name="shared", workspace=arena,
             swiglu_limit=config["swiglu_limit"], round_silu=False, activation_mode="auto")
-        concurrent = ConcurrentSharedExpert(shared, parallel_plans=(projection.plan, router.plan, experts.plan),
-            session=session, workspace=arena, defer_launch=rows > 4)
+        concurrent = ConcurrentSharedExpert(shared, parallel_plans=(router.plan, experts.plan),
+            session=session, workspace=arena, defer_launch=(rows <= 4) or (rows > 64))
         projection.functional(session=session)
         router.functional(session=session)
         experts.functional(session=session)
@@ -79,8 +79,9 @@ def test_shared_expert_join_precedes_input_and_scratch_reuse(expert_weights, row
 
         def forward():
             live.copy_(source)
-            pending = concurrent.start(live)
-            selected = router(projection(live))
+            router_logits = projection(live)
+            pending = concurrent.start(live, anchors=(router_logits,))
+            selected = router(router_logits)
             routed = experts(live, selected.ids, selected.weights)
             projected = concurrent.finish(pending, routed)
             output.copy_(routed + projected)

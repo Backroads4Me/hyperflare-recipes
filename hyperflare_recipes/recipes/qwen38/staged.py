@@ -16,6 +16,10 @@ from hyperflare_recipes.components.speculation import (
     PreparedStochasticVerification,
 )
 from hyperflare_recipes.components.tiered_moe_offload import TIERED_MOE_NAMESPACE_KEYS
+from ignition.components.grammar_delivery import (
+    publish_grammar_proposals,
+    publish_single_token_grammar_proposals,
+)
 from ignition.components.state import gather_rows
 from ignition.preparation.aot import CompiledStage, StageTensorSpec, rebase_view
 from ignition.preparation.scratch import bind_scratch
@@ -245,18 +249,24 @@ def _hc_structural_tag(attn_hc, mlp_hc) -> tuple:
 def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
     if is_qsa:
         sharded_mode = None if attention.sharded is None else (attention.sharded.mode, attention.sharded.overlap)
+        sparse = attention.sparse
         return (
             "qsa",
             attention.cache_only,
             attention.concurrent is not None,
-            attention.sparse is not None,
+            sparse is not None,
+            getattr(attention, "_qsa_groups_only", False),
+            getattr(sparse, "outputs_mxfp8", False),
+            getattr(sparse, "use_bq4", False),
             sharded_mode,
             attention.parallel_projections is not None,
         )
+    l2_ring = getattr(attention, "l2_ring", None)
     return (
         "gdn",
         attention.mode,
         getattr(attention, "fused_verify", None) is not None,
+        None if l2_ring is None else (l2_ring.window_tiles, getattr(l2_ring, "ring_slots", 2)),
         attention.recovered is not None,
         attention.chunked is not None,
         attention.conv_plan is not None,
@@ -468,10 +478,21 @@ def _run_layer_body(
 class _DecoderBeginStage:
     """Stage 0 for PreparedDecoderForward and PreparedPrefillAbsorption."""
 
-    def __init__(self, state, embedding_injection, *, pre_begin=None, absorption_owner=None):
+    def __init__(
+        self,
+        state,
+        embedding_injection,
+        *,
+        pre_begin=None,
+        absorption_owner=None,
+        grammar_delivery=None,
+        submission_sequence=None,
+    ):
         self.state = state
         self.embedding_injection = embedding_injection
         self.pre_begin = pre_begin
+        self.grammar_delivery = grammar_delivery
+        self.submission_sequence = submission_sequence
         if absorption_owner is not None:
             self.has_absorption = True
             self.abs_inputs = absorption_owner.inputs
@@ -503,6 +524,17 @@ class _DecoderBeginStage:
             abs_extra = (before, previous, previous_rope)
         errors = None if self.embedding_injection is None else self.embedding_injection.validate()
         runtime = self.state.begin_runtime()
+        if self.grammar_delivery is not None:
+            inputs = self.state.inputs
+            rows = self.state.rows
+            publish_single_token_grammar_proposals(
+                self.state.requests,
+                inputs.row_slot_ids[:rows],
+                inputs.row_generations[:rows],
+                inputs.live_rows,
+                self.submission_sequence,
+                grammar_delivery=self.grammar_delivery,
+            )
         gdn_shared, gdn_only = _flatten_gdn(runtime.gdn)
         qsa_flat = _flatten_qsa(runtime.qsa)
         ple_flat = (
@@ -543,6 +575,8 @@ class _SpeculativeBeginStage:
         self.draft_metadata = spec_round.draft_metadata
         self.state = spec_round.state
         self.record_layout = spec_round.decoder.record_layout
+        self.grammar_delivery = getattr(spec_round, "grammar_delivery", None)
+        self.sequence = getattr(o, "sequence", None)
 
     def __call__(self):
         b, ew = self.batch, self.effective_width
@@ -617,6 +651,26 @@ class _SpeculativeBeginStage:
         candidates[:, 0].copy_(pending)
         candidates[:, 1:ew].copy_(drafts)
         runtime = self.state.begin_runtime(candidates, inputs)
+        if self.grammar_delivery is not None:
+            gd = self.grammar_delivery
+            cu_i32 = runtime.gdn.query_start_loc[:b]
+            row_counts = runtime.gdn.query_start_loc[1 : b + 1] - cu_i32
+            publish_grammar_proposals(
+                slots,
+                inputs.row_generations[:b],
+                cu_i32,
+                row_counts,
+                inputs.live_rows,
+                runtime.gdn.num_tokens,
+                drafts,
+                requests.generation,
+                requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                self.sequence,
+            )
         gdn_shared, gdn_only = _flatten_gdn(runtime.gdn)
         qsa_flat = _flatten_qsa(runtime.qsa)
         spec_tokens = (runtime.ple.token_ids,)
@@ -655,9 +709,11 @@ class _StemLayer0PleStage:
         token_ids_source: torch.Tensor | None,
         has_gdn_records: bool,
         want_outgoing_pred: bool,
+        tether_ple_inactive=None,
     ):
         self.embedding = embedding
         self.ple = ple
+        self.tether_ple_inactive = tether_ple_inactive
         self.embedding_injection = embedding_injection
         self.tiered_moe = tiered_moe
         self.attn_hc, self.attention, self.mlp_hc, self.moe = layer0
@@ -693,6 +749,8 @@ class _StemLayer0PleStage:
         ple_meta = _rebuild_ple(token_ids, history, gdn_shared, gdn_only)
         self.ple.publish_lookahead(ple_meta)
         self.ple.embedding_lookup.publish(ple_meta)
+        if self.tether_ple_inactive is not None:
+            self.tether_ple_inactive.publish(self.tokens)
         embedding = self.embedding(token_ids=ple_meta.token_ids, num_rows=gdn.num_tokens)
         if self.tiered_moe is not None:
             self.tiered_moe.embed_prefetch(embedding, gdn.num_tokens)
@@ -723,6 +781,8 @@ class _StemLayer0PleStage:
             want_outgoing_pred=self.want_outgoing_pred,
         )
         (residual,) = carry_out
+        if self.tether_ple_inactive is not None:
+            self.tether_ple_inactive.wait_ready(residual)
         if hasattr(self.ple, "add_to_residual"):
             residual, normalized = self.ple.add_to_residual(residual, ple_meta, None)
         else:
@@ -1002,6 +1062,8 @@ class _SpeculativeTailStage:
         self.enter_kind = enter_kind
         self.incoming_pred = incoming_pred
         self.has_gdn_records = has_gdn_records
+        self.grammar_delivery = getattr(spec_round, "grammar_delivery", None)
+        self.sequence = getattr(o, "sequence", None)
         self._carry_len = 3 if enter_kind == "mix" else (2 if enter_kind == "norm" else 1)
         self._raw_field_count = len(DRAFT_RAW_FIELDS)
 
@@ -1088,7 +1150,8 @@ class _SpeculativeTailStage:
         token_limits = inputs.query_lengths[:b]
         slots = inputs.row_slot_ids[:b]
         cols = torch.arange(ew, device=slots.device)
-        cu = runtime.gdn.query_start_loc[:b].long()
+        cu_i32 = runtime.gdn.query_start_loc[:b]
+        cu = cu_i32.long()
         raw_idx = cu[:, None] + cols[None, :]
         idx = raw_idx.clamp(0, self.tokens - 1)
         tokens_bw = runtime.ple.token_ids[idx]
@@ -1104,6 +1167,7 @@ class _SpeculativeTailStage:
             live_rows=inputs.live_rows,
             token_limits=token_limits,
             sample_indices=sample_indices,
+            **({"row_offsets": cu_i32} if self.grammar_delivery is not None else {}),
         )
         verify_scratch = bind_scratch(
             PreparedStochasticVerification.scratch_layout(b, ew, self.requests.vocab_size, consume_inputs=True),
@@ -1232,6 +1296,7 @@ def _build_body_stages(
         has_gdn_records,
         has_reductions,
         l0_out_pred,
+        decoder.tether_ple_inactive is not None,
         _attn_structural_tag(layer0[1], is_qsa=False),
         _hc_structural_tag(layer0[0], layer0[2]),
         _moe_structural_tag(layer0[3], tiered_moe),
@@ -1249,6 +1314,7 @@ def _build_body_stages(
         token_ids_source=None if dynamic_token_ids else decoder.state.inputs.token_ids,
         has_gdn_records=has_gdn_records,
         want_outgoing_pred=l0_out_pred,
+        tether_ple_inactive=decoder.tether_ple_inactive,
     )
     stages.append(
         CompiledStage(
@@ -1399,7 +1465,10 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
         ("ple", len(ple_specs)),
         ("tail_meta", len(tail_meta_specs)),
     )
-    begin_sig = (state.mode, tokens, rows, pages, has_inj, has_abs, has_score)
+    has_grammar = getattr(decoder, "grammar_delivery", None) is not None
+    begin_variant = "shared.g" if has_grammar else "shared"
+    tail_variant = f"{variant}.g" if has_grammar and not variant.endswith(".g") else variant
+    begin_sig = (state.mode, tokens, rows, pages, decoder.sample, has_inj, has_abs, has_score)
     begin_stage = CompiledStage(
         key=f"qwen38.begin.{state.mode}.t{tokens}.r{rows}",
         forward=_DecoderBeginStage(
@@ -1407,9 +1476,11 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
             decoder.embedding_injection,
             pre_begin=pre_begin,
             absorption_owner=None if absorption is None else absorption.owner,
+            grammar_delivery=getattr(decoder, "grammar_delivery", None),
+            submission_sequence=getattr(decoder, "_submission_sequence", None),
         ),
         example_args=None,
-        variant="shared",
+        variant=begin_variant,
         namespace_exclude=TIERED_MOE_NAMESPACE_KEYS,
         signature=begin_sig,
         writes=begin_writes,
@@ -1463,7 +1534,7 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
             keep_tiered_moe=tail_depends_on_tiered,
         ),
         example_args=tail_args,
-        variant=variant,
+        variant=tail_variant,
         namespace_exclude=() if tail_depends_on_tiered else TIERED_MOE_NAMESPACE_KEYS,
         signature=tail_sig,
         reads=tail_reads,
@@ -1524,12 +1595,14 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         ("spec_tail", len(spec_tail_specs)),
     ) + ((("gdn_records", 3),) if has_gdn_records else ())
     draft_steps = len(spec_round.operations[1])
+    has_grammar = getattr(spec_round, "grammar_delivery", None) is not None
+    spec_variant = f"{variant}.g" if has_grammar and not variant.endswith(".g") else variant
     begin_sig = ("spec_begin", spec_round.name, b, w, tokens, draft_steps, pages, has_gdn_records)
     begin_stage = CompiledStage(
         key=f"qwen38.spec_begin.b{b}.w{w}.p{tokens}",
         forward=_SpeculativeBeginStage(spec_round),
         example_args=None,
-        variant=variant,
+        variant=spec_variant,
         namespace_exclude=TIERED_MOE_NAMESPACE_KEYS,
         signature=begin_sig,
         writes=begin_writes,
@@ -1588,7 +1661,7 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
             has_gdn_records=has_gdn_records,
         ),
         example_args=tail_args,
-        variant=variant,
+        variant=spec_variant,
         signature=tail_sig,
         reads=tail_reads,
         writes=None,

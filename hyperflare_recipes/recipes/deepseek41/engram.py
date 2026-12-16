@@ -18,7 +18,8 @@ from ignition.components.readiness import ReadinessTimings
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.linear import QuantizedProjection
 from hyperflare_recipes.components.collectives import (
-    PreparedAllGather, PreparedAllToAll, PreparedChunkedAllReduce, PreparedGatherShards, row_shard_surfaces,
+    PreparedAllGather, PreparedAllToAll, PreparedChunkedAllReduce, PreparedGatherShards,
+    order_barrier, row_shard_surfaces,
 )
 from ignition.components.state import gather_rows, save_hidden
 from ignition.preparation.runtime_core import FileSource
@@ -84,7 +85,7 @@ class Tables:
 
     @classmethod
     def prepare(cls, manifest, config, *, tokens, device, sequence, frame, host_allocator, progress=None, shard=None,
-                lcm_shards=None):
+                lcm_shards=None, extra_readiness_intervals=0):
         from transformers import PreTrainedTokenizerFast
         from hyperflare_recipes.components.parallel import TensorParallelShard
 
@@ -103,7 +104,7 @@ class Tables:
         staged_heads = 24 // shard.world_size if compact_heads else 24
         advisory_prefetch = _supports_advisory_prefetch()
         sources, inputs, mailboxes, prefetch_mailboxes, row_mapping = {}, {}, {}, {}, {}
-        timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids))
+        timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids) + extra_readiness_intervals)
         with phase(progress, "Prepare embedding tables") as stage:
             for index, layer in enumerate(geometry.layer_ids):
                 rows = geometry.num_embeddings[index]
@@ -141,6 +142,10 @@ class Tables:
     def device_token_map(self):
         device = next(iter(self.inputs.values())).hashes.device
         return persistent_copy(torch.tensor(self.token_map, dtype=torch.int64, device=device))
+
+    @property
+    def timings(self):
+        return next(iter(self.inputs.values())).timings
 
     def buffers(self):
         return {**{name: tensor for layer, inputs in self.inputs.items() for name, tensor in inputs.buffers(layer).items()},
@@ -235,21 +240,48 @@ class PreparedTableRequests:
                 name=f"{name}.{layer}", row_mapping=tables.row_mapping[layer], **extra).functional())
             mailbox = tables.prefetch_mailboxes.get(layer)
             prefetch_mailboxes.append(None if mailbox is None else mailbox.device_view)
+        self.layer_ids = tuple(tables.inputs.keys())
         self.operations = tuple(operations)
         self.prefetch_mailboxes = tuple(prefetch_mailboxes)
 
-    def __call__(self, metadata):
-        m = metadata
-        raw_history = torch.zeros((m.starts.numel(), 3), dtype=torch.int64, device=m.starts.device)
-        gather_rows(self.pool.region("engram_history"), m.state_rows, raw_history)
-        columns = torch.arange(3, device=m.starts.device)
-        raw = torch.where(columns >= 3 - m.starts[:, None], raw_history, 2)
+    def _gather_raw_history(self, metadata):
+        raw_history = torch.zeros((metadata.starts.numel(), 3), dtype=torch.int64, device=metadata.starts.device)
+        gather_rows(self.pool.region("engram_history"), metadata.state_rows, raw_history)
+        return raw_history
+
+    def _map_history(self, metadata, raw_history):
+        columns = torch.arange(3, device=metadata.starts.device)
+        raw = torch.where(columns >= 3 - metadata.starts[:, None], raw_history, 2)
         # Image token types stop n-grams at image boundaries, including across prefill chunks.
         text = (raw >= 0) & (raw < self.token_map.numel())
-        history = torch.where(text, self.token_map[raw.clamp(0, self.token_map.numel() - 1)], -1)
+        return torch.where(text, self.token_map[raw.clamp(0, self.token_map.numel() - 1)], -1)
+
+    def publish_first_layer(self, metadata):
+        """Gather engram history and publish only the first Engram layer request."""
+        raw_history = self._gather_raw_history(metadata)
+        history = self._map_history(metadata, raw_history)
+        if self.operations:
+            self.operations[0](metadata.token_ids, metadata.query_start_loc, history, metadata.live_counts)
+        return raw_history
+
+    def publish_remaining_layers(self, metadata, raw_history, *, dependencies=()):
+        """Publish remaining Engram layer requests using previously gathered history."""
+        if len(self.operations) <= 1:
+            return
+        history = self._map_history(metadata, raw_history)
+        if dependencies:
+            order_barrier(history, list(dependencies))
+        for operation in self.operations[1:]:
+            operation(metadata.token_ids, metadata.query_start_loc, history, metadata.live_counts)
+
+    def __call__(self, metadata):
+        m = metadata
+        raw_history = self._gather_raw_history(m)
+        history = self._map_history(m, raw_history)
         if self.lookahead_inputs is not None and any(mb is not None for mb in self.prefetch_mailboxes):
             # Publish advisory lookahead rows before the real request mailbox's release flag
             # so the host reader can snapshot them race-free before releasing the consuming graph.
+            columns = torch.arange(3, device=m.starts.device)
             rows = m.starts.numel()
             la_tokens = self.lookahead_inputs.lookahead_token_ids[:self.tokens]
             la_lengths = torch.where(

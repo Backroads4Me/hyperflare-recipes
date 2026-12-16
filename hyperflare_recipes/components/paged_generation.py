@@ -5,6 +5,7 @@
 """Collective text execution and request completion."""
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
+from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
 from ignition.components.state import save_hidden
 
@@ -28,6 +29,8 @@ class PreparedGeneration:
         absorb_context=None,
     ):
         self.decoder, self.batch = decoder, batch
+        self.sequence = sequence
+        self._rows = batch.rows
         self.sample = bool(sample)
         self.absorb_context = self.sample if absorb_context is None else bool(absorb_context)
         self.validation = PreparedAllReduce(
@@ -48,7 +51,12 @@ class PreparedGeneration:
             frame,
             sequence,
         )
-        self.completion = PreparedSampling(decoder.scratch.logits, *args, sample_enabled=b.sample_enabled[:rows])
+        self.completion = PreparedSampling(
+            decoder.scratch.logits,
+            *args,
+            sample_enabled=b.sample_enabled[:rows],
+            grammar_delivery=None if self.sample else False,
+        )
         self.completion.prepare()
         if self.sample:
             prepare_sampling_broadcast(self.completion, runtime=decoder.head.gather.runtime, session=session,
@@ -68,7 +76,9 @@ class PreparedGeneration:
                 workspace=workspace,
             )
         self.compilation_variant = (
-            "sample" if self.sample else ("record_context" if self.context is not None else "record")
+            ("sample.g" if getattr(self.completion, "grammar_delivery", None) is not None else "sample")
+            if self.sample
+            else ("record_context" if self.context is not None else "record")
         )
         decoder.release_outputs()
         self.validation.functional(session=session)
@@ -86,6 +96,15 @@ class PreparedGeneration:
     def _run(self, *, observe=False):
         validation, present = self.batch.validate()
         metadata = self.batch.begin(self.validation(validation), present=present)
+        if self.sample:
+            b = self.batch.inputs
+            publish_single_token_grammar_proposals(
+                self.batch.requests,
+                b.row_slot_ids[:self._rows],
+                b.row_generations[:self._rows],
+                b.live_rows,
+                self.sequence,
+            )
         hidden, logits, auxiliary, _ = self.decoder(metadata)
         if self.sample:
             save_hidden(

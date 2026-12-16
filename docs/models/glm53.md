@@ -44,9 +44,23 @@ reasoning effort is `max`.
   Trims full-vocabulary collective and declaration logit storage to request
   concurrency; exported-core Layer-3 qualification and A/B timing remain open
   in [docs/TODO.txt](../TODO.txt).
-- `--steering-sidecar PATH`: removes up to two orthonormal directions from
-  attention outputs scaled per request by `core_parameters.steering_scale` in
-  `[0, 1]`.
+- `--steering-sidecar PATH`: loads steering directions from a safetensors
+  sidecar. Schema v2 supports rank 1..3 orthonormal write bases, scalar or
+  per-direction vector `strength` with entries `<= 2.0`, and an optional unnormalized `read_basis`
+  for reduced-output reads (`post_o_proj`). Projections are scaled per request
+  by `core_parameters.steering_scale` in `[0, 1]`. Projection-input reads
+  (`pre_o_proj`) are designed, not implemented, and are rejected during sidecar
+  loading. Schema-v2 `post_o_proj` has CPU and component-level SM120 coverage.
+  Independent qualification by `@k3wio` on `f80dadc9` passed SM120 TP1 and TP2
+  `ignition export` and SM120 TP1 `--enable-offload` native `flare run`;
+  `9e13ea1511` changes no steering implementation or test lines relative to
+  that revision. Non-offload native serving, TP2 native serving, TP4, SM103,
+  SM121, and rebuilding a preparation cache with a second sidecar remain open
+  in [docs/TODO.txt](../TODO.txt). The unimplemented design assigns
+  8,192-wide reads to hybrid KDA layers and 16,384-wide reads to MLA layers;
+  an implementation must derive those widths from each
+  checkpoint layer's `block_type` and complete exported-core qualification
+  before admission.
 - `--no-context-parallel`, `--no-stream-overlap`, `--native-dense-activations`.
 
 ## Prefill context transport race

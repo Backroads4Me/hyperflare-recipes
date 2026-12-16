@@ -151,7 +151,11 @@ def _run(rank, world, rendezvous=None):
                     else:
                         commands.num_ops.fill_(0)
                 before = pool.backing.clone()
-                before_requests = {name: getattr(requests, name).clone() for name in requests.__dataclass_fields__}
+                before_requests = {
+                    name: value.clone()
+                    for name in requests.__dataclass_fields__
+                    if isinstance(value := getattr(requests, name), torch.Tensor)
+                }
                 caches = {name: cache.clone() for name, cache in pool.partial_pages()}
                 replay(mode)
                 assert commands.errors[0] == 8

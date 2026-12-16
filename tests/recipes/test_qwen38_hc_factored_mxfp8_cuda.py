@@ -89,6 +89,17 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
         eps=eps, has_next_injection=True, fuse_mlp=fuse_mlp,
     )
     assert len(nn_spec) == 6 and not callable(nn_spec[0])
+    from b12x._lib.utils.device import get_active_sm_count
+
+    if rows < 1024 or get_active_sm_count(device) < 48:
+        assert "N_PROD" not in nn_spec[1]
+        assert nn_spec[3]["BM"] == 8
+    elif "N_PROD" in nn_spec[1]:
+        assert nn_spec[1].get("launch_cooperative_grid") is True
+        assert nn_spec[3]["BM"] == 1
+    else:
+        # Clean occupancy-based fallback to lockstep kernel when resident CTAs < grid.
+        assert nn_spec[3]["BM"] == 8
 
     ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
         state, block, inj, gain, down_w, spec=ref_spec,
@@ -259,6 +270,16 @@ def test_no_norm_combine_down_preserves_cancellation_boundaries(hidden: int, ran
     nn_spec = warmup_tiled_combine_down_no_norm(
         state1, block, inj, gain1, down_w1, comb_d, bot_d, eps=eps, has_next_injection=True
     )
+    from b12x._lib.utils.device import get_active_sm_count
+
+    if get_active_sm_count(device) < 48:
+        assert "N_PROD" not in nn_spec[1]
+        assert nn_spec[3]["BM"] == 8
+    elif "N_PROD" in nn_spec[1]:
+        assert nn_spec[1].get("launch_cooperative_grid") is True
+        assert nn_spec[3]["BM"] == 1
+    else:
+        assert nn_spec[3]["BM"] == 8
     _, _, ref_bot1, ref_inj1 = launch_tiled_combine_down(state1, block, inj, gain1, down_w1, spec=ref_spec)
     _, _, nn_bot1, nn_inj1 = launch_tiled_combine_down_no_norm(state1, block, inj, gain1, down_w1, spec=nn_spec)
     torch.testing.assert_close(nn_bot1, ref_bot1, atol=0.0, rtol=0.0)
@@ -1192,3 +1213,703 @@ def test_sm121_hc_gate_bf16_and_mxfp8_feeds_real_prepared_gdn_parity_and_graph()
         torch.testing.assert_close(out_ba_fused, ref_ba, rtol=1e-3, atol=1e-3)
         torch.testing.assert_close(out_qkvz_fused, ref_qkvz, rtol=5e-2, atol=5e-2)
         graph.reset()
+
+
+
+@pytest.mark.parametrize(
+    "hidden,rank,rows,down_rows,has_next_injection,fuse_mlp",
+    [
+        (2560, 320, 4100, 336, True, True),
+        (2560, 320, 4096, 320, False, False),
+        (2560, 320, 16384, 336, True, False),
+        (2048, 256, 4100, 272, True, True),
+        (2048, 256, 4096, 256, False, False),
+        (2048, 256, 16384, 272, True, False),
+    ],
+)
+def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
+    hidden: int,
+    rank: int,
+    rows: int,
+    down_rows: int,
+    has_next_injection: bool,
+    fuse_mlp: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from b12x._lib.utils.device import get_active_sm_count
+    from cuda.bindings import driver as cuda_drv
+    from ignition.preparation.compilation import compile_forward
+
+    device = _require_sm121(rank)
+    if get_active_sm_count(device) < 48:
+        pytest.skip("SM121 cooperative producer-consumer combine-down requires >= 48 active SMs")
+
+    torch.manual_seed(101 + hidden + rows + int(has_next_injection) + int(fuse_mlp))
+    streams = 4
+    eps = 1e-6
+
+    state = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    block = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    inj = torch.randn((rows, streams), dtype=torch.bfloat16, device=device) * 0.25
+    gain = torch.randn((streams * hidden,), dtype=torch.float32, device=device) * 0.2 + 1.0
+    down_w = torch.randn((down_rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.05
+
+    if fuse_mlp:
+        shared_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        packed_buf = torch.randn((rows, 272), dtype=torch.bfloat16, device=device) * 0.5
+        shared_gate = packed_buf[:, 256:257]
+    else:
+        shared_proj = None
+        shared_gate = None
+
+    comb_d = torch.empty_like(state)
+    norm_d = torch.empty_like(state)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+
+    ref_spec = warmup_tiled_combine_down(
+        state, block, inj, gain, down_w, comb_d, norm_d, bot_d,
+        eps=eps, has_next_injection=has_next_injection, fuse_mlp=fuse_mlp,
+    )
+    nn_spec = warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb_d, bot_d,
+        eps=eps, has_next_injection=has_next_injection, fuse_mlp=fuse_mlp,
+    )
+    assert "N_PROD" in nn_spec[1], (
+        f"expected cooperative PC path on SM121 with active_sms={get_active_sm_count(device)} "
+        f"(rows={rows}, hidden={hidden}, rank={rank})"
+    )
+    assert nn_spec[1].get("launch_cooperative_grid") is True
+    assert nn_spec[3]["BM"] == 1
+
+    out_comb = torch.full_like(state, float("nan"))
+    out_inv_rms = torch.full((rows, streams), float("nan"), dtype=torch.float32, device=device)
+    out_bot = torch.full((rows, rank), float("nan"), dtype=torch.bfloat16, device=device)
+    out_inj = (
+        torch.full((rows, streams), float("nan"), dtype=torch.bfloat16, device=device)
+        if has_next_injection
+        else None
+    )
+
+    def pc_step():
+        c, ir, b, ni = launch_tiled_combine_down_no_norm(
+            state,
+            block,
+            inj,
+            gain,
+            down_w,
+            spec=nn_spec,
+            shared_projected=shared_proj,
+            shared_gate=shared_gate,
+        )
+        out_comb.copy_(c)
+        out_inv_rms.copy_(ir)
+        out_bot.copy_(b)
+        if has_next_injection:
+            assert ni is not None
+            out_inj.copy_(ni)
+        else:
+            assert ni is None
+
+    compiled = compile_forward(pc_step)
+    compiled()
+    torch.cuda.synchronize(device)
+
+    from contextlib import contextmanager
+    import threading
+
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+    from ignition.runtime_patches import static_triton as _static_triton
+
+    track_policies = getattr(_static_triton, "track_capture_cooperative_policies", None)
+    if track_policies is None:
+        # Mirror ignition.runtime_patches.static_triton's cooperative-policy tracker
+        # when running against an older ignition install without that export.
+        policy_local = threading.local()
+
+        def _fallback_record_policy(function: int, policy: str) -> None:
+            stack = getattr(policy_local, "stack", None)
+            if stack:
+                stack[-1][int(function)] = policy
+
+        @contextmanager
+        def _fallback_track_policies():
+            entry: dict[int, str] = {}
+            policy_local.stack = [entry]
+            try:
+                yield entry
+            finally:
+                policy_local.stack.pop()
+
+        monkeypatch.setattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", policy_local, raising=False)
+        monkeypatch.setattr(_static_triton, "record_cooperative_grid_policy", _fallback_record_policy, raising=False)
+        track_policies = _fallback_track_policies
+
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with track_capture_min_compute_sms() as sm_tracker, track_policies() as policy_tracker:
+        with torch.cuda.graph(graph):
+            compiled()
+    torch.cuda.synchronize(device)
+    assert sm_tracker["min_compute_sms"] >= 48
+
+    # Verify the captured CUDA Graph preserves CU_LAUNCH_ATTRIBUTE_COOPERATIVE == 1 on the PC kernel node,
+    # registers cooperative_grid_policy == "fixed" on that exact CUfunction handle, and introduces no
+    # snapshot copy from Inductor mutation fallback.
+    raw_graph = cuda_drv.CUgraph(int(graph.raw_cuda_graph()))
+    err, _empty, count = cuda_drv.cuGraphGetNodes(raw_graph)
+    assert err == cuda_drv.CUresult.CUDA_SUCCESS and count > 0
+    err, nodes, _ = cuda_drv.cuGraphGetNodes(raw_graph, count)
+    assert err == cuda_drv.CUresult.CUDA_SUCCESS
+    coop_funcs: list[int] = []
+    kernel_names: list[bytes] = []
+    for node in nodes:
+        err_t, ntype = cuda_drv.cuGraphNodeGetType(node)
+        if err_t == cuda_drv.CUresult.CUDA_SUCCESS and ntype == cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            err_p, params = cuda_drv.cuGraphKernelNodeGetParams(node)
+            assert err_p == cuda_drv.CUresult.CUDA_SUCCESS
+            err_n, name = cuda_drv.cuFuncGetName(params.func)
+            assert err_n == cuda_drv.CUresult.CUDA_SUCCESS
+            kernel_names.append(bytes(name))
+            err_a, attr = cuda_drv.cuGraphKernelNodeGetAttribute(
+                node, cuda_drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+            )
+            if err_a == cuda_drv.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 1:
+                coop_funcs.append(int(params.func))
+    assert len(coop_funcs) == 1, f"expected 1 cooperative kernel node, got {len(coop_funcs)} ({kernel_names})"
+    assert policy_tracker.get(coop_funcs[0]) == "fixed", (
+        f"expected cooperative_grid_policy 'fixed' for handle {coop_funcs[0]:#x}, got {policy_tracker!r}"
+    )
+    assert not any(b"snapshot" in name for name in kernel_names), f"unexpected snapshot node: {kernel_names}"
+
+    ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
+        state,
+        block,
+        inj,
+        gain,
+        down_w,
+        spec=ref_spec,
+        shared_projected=shared_proj,
+        shared_gate=shared_gate,
+    )
+
+    # Independent PyTorch FP32 reference.
+    if fuse_mlp:
+        sg_f = torch.sigmoid(shared_gate.float()).to(torch.bfloat16).float()
+        blk_eff = (block.float() + (shared_proj.float() * sg_f).to(torch.bfloat16).float()).to(torch.bfloat16).float()
+    else:
+        blk_eff = block.float()
+    inj_s = 2.0 * torch.sigmoid(inj.float() * (1.0 / streams))
+    pt_comb = (state.float().view(rows, streams, hidden) + inj_s[:, :, None] * blk_eff[:, None, :]).to(torch.bfloat16)
+    pt_inv_rms = torch.rsqrt(pt_comb.float().pow(2).mean(dim=-1, keepdim=True) + eps)
+    pt_norm = (pt_comb.float() * pt_inv_rms * gain.view(1, streams, hidden)).to(torch.bfloat16).view(rows, streams * hidden)
+    out_rows = rank + (streams if has_next_injection else 0)
+    pt_down = (pt_norm.float() @ down_w[:out_rows].float().t()).to(torch.bfloat16)
+    pt_scaled = (pt_down[:, :rank].float() * (1.0 / streams)).to(torch.bfloat16).float()
+    pt_bot = (pt_scaled * torch.sigmoid(pt_scaled)).to(torch.bfloat16)
+
+    # Replay twice from NaN-poisoned outputs to verify zero allocations and clean flag resets.
+    for _ in range(2):
+        out_comb.fill_(float("nan"))
+        out_inv_rms.fill_(float("nan"))
+        out_bot.fill_(float("nan"))
+        if out_inj is not None:
+            out_inj.fill_(float("nan"))
+        before_allocs = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before_allocs
+
+        torch.testing.assert_close(out_comb, ref_comb, atol=0.0, rtol=0.0)
+        reconstructed_norm = (
+            out_comb.float().view(rows, streams, hidden)
+            * out_inv_rms[:, :, None]
+            * gain.view(1, streams, hidden)
+        ).to(torch.bfloat16).view_as(ref_norm)
+        torch.testing.assert_close(reconstructed_norm, ref_norm, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(out_bot, ref_bot, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(out_bot, pt_bot, atol=2e-2, rtol=2e-2)
+        if has_next_injection:
+            torch.testing.assert_close(out_inj, ref_inj, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(out_inj, pt_down[:, rank:].contiguous(), atol=2e-2, rtol=2e-2)
+
+    graph.reset()
+
+
+@pytest.mark.parametrize(
+    "hidden,rank,rows,down_rows,has_next_injection,fuse_mlp,gate_col",
+    [
+        (2560, 320, 4096, 324, True, False, 0),
+        (2048, 256, 4100, 272, True, True, 256),
+        (2048, 256, 4100, 272, True, True, 257),
+    ],
+)
+def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile_in_capture(
+    hidden: int,
+    rank: int,
+    rows: int,
+    down_rows: int,
+    has_next_injection: bool,
+    fuse_mlp: bool,
+    gate_col: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from b12x._lib.utils.device import get_active_sm_count, track_capture_min_compute_sms
+    from cuda.bindings import driver as cuda_drv
+    from ignition.preparation.compilation import compile_forward
+    import triton.compiler.compiler as triton_compiler
+
+    import hyperflare_recipes.components.hyperconnection_combine as hc_comb
+
+    device = _require_sm121(rank)
+    if get_active_sm_count(device) < 48:
+        pytest.skip("SM121 cooperative producer-consumer combine-down requires >= 48 active SMs")
+
+    torch.manual_seed(303 + hidden + rows + int(has_next_injection) + int(fuse_mlp) + gate_col)
+    streams = 4
+    eps = 1e-6
+
+    state = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    block = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    inj = torch.randn((rows, streams), dtype=torch.bfloat16, device=device) * 0.25
+    gain = torch.randn((streams * hidden,), dtype=torch.float32, device=device) * 0.2 + 1.0
+    down_w = torch.randn((down_rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.05
+
+    if fuse_mlp:
+        shared_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        packed_buf = torch.randn((rows, 272), dtype=torch.bfloat16, device=device) * 0.5
+        shared_gate = packed_buf[:, gate_col : gate_col + 1]
+        if gate_col % 8 != 0:
+            assert shared_gate.data_ptr() % 16 != 0
+    else:
+        shared_proj = None
+        shared_gate = None
+
+    comb_d = torch.empty_like(state)
+    norm_d = torch.empty_like(state)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+
+    ref_spec = warmup_tiled_combine_down(
+        state,
+        block,
+        inj,
+        gain,
+        down_w,
+        comb_d,
+        norm_d,
+        bot_d,
+        eps=eps,
+        has_next_injection=has_next_injection,
+        fuse_mlp=fuse_mlp,
+    )
+
+    # Clear the in-memory JIT cache for the lockstep fallback kernel before cooperative PC warmup
+    # so this test fails deterministically if warmup_tiled_combine_down does not prewarm it.
+    lockstep_jit = hc_comb._combine_norm_down_tiled_split4_no_norm.fn
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    if dev_idx in lockstep_jit.device_caches:
+        lockstep_jit.device_caches[dev_idx][0].clear()
+
+    nn_spec = warmup_tiled_combine_down_no_norm(
+        state,
+        block,
+        inj,
+        gain,
+        down_w,
+        comb_d,
+        bot_d,
+        eps=eps,
+        has_next_injection=has_next_injection,
+        fuse_mlp=fuse_mlp,
+    )
+    assert "N_PROD" in nn_spec[1]
+    assert nn_spec[1].get("launch_cooperative_grid") is True
+    assert nn_spec[3]["BM"] == 1
+
+    out_comb = torch.full_like(state, float("nan"))
+    out_inv_rms = torch.full((rows, streams), float("nan"), dtype=torch.float32, device=device)
+    out_bot = torch.full((rows, rank), float("nan"), dtype=torch.bfloat16, device=device)
+    out_inj = (
+        torch.full((rows, streams), float("nan"), dtype=torch.bfloat16, device=device)
+        if has_next_injection
+        else None
+    )
+
+    def pc_step():
+        c, ir, b, ni = launch_tiled_combine_down_no_norm(
+            state,
+            block,
+            inj,
+            gain,
+            down_w,
+            spec=nn_spec,
+            shared_projected=shared_proj,
+            shared_gate=shared_gate,
+        )
+        out_comb.copy_(c)
+        out_inv_rms.copy_(ir)
+        out_bot.copy_(b)
+        if has_next_injection:
+            assert ni is not None
+            out_inj.copy_(ni)
+        else:
+            assert ni is None
+
+    # Eagerly execute once while active_sms >= 48 (uses cooperative PC, leaving lockstep unexecuted).
+    compiled = compile_forward(pc_step)
+    compiled()
+    torch.cuda.synchronize(device)
+
+    # Simulate a late active-SM residency drop (e.g., green context stream) right before graph capture.
+    # Forbid both Triton compilation and lazy CUDA module loading during capture.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 32)
+
+    def _forbid_compile(*_args, **_kwargs):
+        raise AssertionError("lockstep fallback kernel compiled inside CUDA graph capture")
+
+    def _forbid_init_handles(self):
+        if self.module is None:
+            raise AssertionError(
+                f"uninitialized Triton kernel {self.name!r} loaded module inside CUDA graph capture"
+            )
+
+    monkeypatch.setattr(lockstep_jit, "_do_compile", _forbid_compile)
+    monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles", _forbid_init_handles)
+
+    capture_stream = torch.cuda.Stream(device=device)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with track_capture_min_compute_sms() as min_sms_tracker:
+        with torch.cuda.graph(graph, stream=capture_stream):
+            compiled()
+    torch.cuda.synchronize(device)
+
+    assert min_sms_tracker["min_compute_sms"] == 0, (
+        f"expected lockstep fallback capture with min_compute_sms == 0, got {min_sms_tracker!r}"
+    )
+    assert len(lockstep_jit.device_caches[dev_idx][0]) == 1, (
+        f"expected 1 cached lockstep specialization across aligned warmup and gate_col={gate_col}, "
+        f"got {len(lockstep_jit.device_caches[dev_idx][0])}"
+    )
+
+    raw_graph = cuda_drv.CUgraph(int(graph.raw_cuda_graph()))
+    err, _empty, count = cuda_drv.cuGraphGetNodes(raw_graph)
+    assert err == cuda_drv.CUresult.CUDA_SUCCESS and count > 0
+    err, nodes, _ = cuda_drv.cuGraphGetNodes(raw_graph, count)
+    assert err == cuda_drv.CUresult.CUDA_SUCCESS
+    coop_nodes = 0
+    kernel_names: list[bytes] = []
+    for node in nodes:
+        err_t, ntype = cuda_drv.cuGraphNodeGetType(node)
+        if err_t == cuda_drv.CUresult.CUDA_SUCCESS and ntype == cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            err_p, params = cuda_drv.cuGraphKernelNodeGetParams(node)
+            assert err_p == cuda_drv.CUresult.CUDA_SUCCESS
+            err_n, name = cuda_drv.cuFuncGetName(params.func)
+            assert err_n == cuda_drv.CUresult.CUDA_SUCCESS
+            kernel_names.append(bytes(name))
+            err_a, attr = cuda_drv.cuGraphKernelNodeGetAttribute(
+                node, cuda_drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+            )
+            if err_a == cuda_drv.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 1:
+                coop_nodes += 1
+    assert coop_nodes == 0, f"expected 0 cooperative nodes on late fallback, got {coop_nodes} ({kernel_names})"
+    assert any(b"_combine_norm_down_tiled_split4_no_norm" in name for name in kernel_names), (
+        f"expected lockstep fallback kernel in captured graph, got {kernel_names}"
+    )
+    assert not any(b"_combine_norm_down_pc_splitn_no_norm" in name for name in kernel_names), (
+        f"unexpected cooperative PC kernel in fallback graph: {kernel_names}"
+    )
+    assert not any(b"snapshot" in name for name in kernel_names), f"unexpected snapshot node: {kernel_names}"
+
+    # Restore real _init_handles before launching the write_normalized=True reference kernel.
+    monkeypatch.undo()
+    ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
+        state,
+        block,
+        inj,
+        gain,
+        down_w,
+        spec=ref_spec,
+        shared_projected=shared_proj,
+        shared_gate=shared_gate,
+    )
+
+    if fuse_mlp:
+        sg_f = torch.sigmoid(shared_gate.float()).to(torch.bfloat16).float()
+        blk_eff = (
+            block.float() + (shared_proj.float() * sg_f).to(torch.bfloat16).float()
+        ).to(torch.bfloat16).float()
+    else:
+        blk_eff = block.float()
+    inj_s = 2.0 * torch.sigmoid(inj.float() * (1.0 / streams))
+    pt_comb = (state.float().view(rows, streams, hidden) + inj_s[:, :, None] * blk_eff[:, None, :]).to(
+        torch.bfloat16
+    )
+    pt_inv_rms = torch.rsqrt(pt_comb.float().pow(2).mean(dim=-1, keepdim=True) + eps)
+    pt_norm = (
+        (pt_comb.float() * pt_inv_rms * gain.view(1, streams, hidden))
+        .to(torch.bfloat16)
+        .view(rows, streams * hidden)
+    )
+    out_rows = rank + (streams if has_next_injection else 0)
+    pt_down = (pt_norm.float() @ down_w[:out_rows].float().t()).to(torch.bfloat16)
+    pt_scaled = (pt_down[:, :rank].float() * (1.0 / streams)).to(torch.bfloat16).float()
+    pt_bot = (pt_scaled * torch.sigmoid(pt_scaled)).to(torch.bfloat16)
+
+    for _ in range(2):
+        out_comb.fill_(float("nan"))
+        out_inv_rms.fill_(float("nan"))
+        out_bot.fill_(float("nan"))
+        if out_inj is not None:
+            out_inj.fill_(float("nan"))
+        before_allocs = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before_allocs
+
+        torch.testing.assert_close(out_comb, ref_comb, atol=0.0, rtol=0.0)
+        reconstructed_norm = (
+            out_comb.float().view(rows, streams, hidden)
+            * out_inv_rms[:, :, None]
+            * gain.view(1, streams, hidden)
+        ).to(torch.bfloat16).view_as(ref_norm)
+        torch.testing.assert_close(reconstructed_norm, ref_norm, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(out_bot, ref_bot, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(out_bot, pt_bot, atol=2e-2, rtol=2e-2)
+        if has_next_injection:
+            torch.testing.assert_close(out_inj, ref_inj, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(out_inj, pt_down[:, rank:].contiguous(), atol=2e-2, rtol=2e-2)
+
+    graph.reset()
+
+
+def test_sm121_pc_combine_down_rejects_unaligned_shared_projected():
+    from ignition.preparation.compilation import compile_forward
+
+    rows, hidden, rank, streams = 4096, 2560, 320, 4
+    device = _require_sm121(rank)
+    eps = 1e-6
+
+    state = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    block = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    inj = torch.randn((rows, streams), dtype=torch.bfloat16, device=device) * 0.25
+    gain = torch.randn((streams * hidden,), dtype=torch.float32, device=device) * 0.2 + 1.0
+    down_w = torch.randn((rank + streams, streams * hidden), dtype=torch.bfloat16, device=device) * 0.05
+    shared_gate = torch.randn((rows, 1), dtype=torch.bfloat16, device=device) * 0.5
+    shared_proj_backing = torch.randn((rows * hidden + 1,), dtype=torch.bfloat16, device=device) * 0.5
+    unaligned_proj = shared_proj_backing[1:].view(rows, hidden)
+    assert unaligned_proj.data_ptr() % 16 != 0
+
+    comb_d = torch.empty_like(state)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+    nn_spec = warmup_tiled_combine_down_no_norm(
+        state,
+        block,
+        inj,
+        gain,
+        down_w,
+        comb_d,
+        bot_d,
+        eps=eps,
+        has_next_injection=True,
+        fuse_mlp=True,
+    )
+
+    with pytest.raises(ValueError, match="16-byte aligned shared_projected"):
+        launch_tiled_combine_down_no_norm(
+            state,
+            block,
+            inj,
+            gain,
+            down_w,
+            spec=nn_spec,
+            shared_projected=unaligned_proj,
+            shared_gate=shared_gate,
+        )
+
+    if "N_PROD" in nn_spec[1]:
+        # Intermediate aligned FakeTensor under compile_forward traces and runs cleanly.
+        aligned_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        compiled_aligned = compile_forward(
+            lambda: launch_tiled_combine_down_no_norm(
+                state,
+                block,
+                inj,
+                gain,
+                down_w,
+                spec=nn_spec,
+                shared_projected=aligned_proj + 0.0,
+                shared_gate=shared_gate,
+            )
+        )
+        compiled_aligned()
+
+        # Persistent unaligned view traces without FakeTensor data_ptr() failure,
+        # then fails cleanly with ValueError inside _hc_combine_down_pc_splitn on concrete execution.
+        with pytest.raises(ValueError, match="16-byte aligned shared_projected"):
+            compiled_unaligned = compile_forward(
+                lambda: launch_tiled_combine_down_no_norm(
+                    state,
+                    block,
+                    inj,
+                    gain,
+                    down_w,
+                    spec=nn_spec,
+                    shared_projected=(shared_proj_backing + 0.0)[1:].view(rows, hidden),
+                    shared_gate=shared_gate,
+                )
+            )
+            compiled_unaligned()
+
+    import triton
+    # Also exercise compiled lockstep path unconditionally (strip PC keys when present).
+    cn_grid, cn_opts, red_grid, red_opts, out_rows, expected_tokens = nn_spec
+    if "N_PROD" in cn_opts:
+        lockstep_opts = {
+            k: v
+            for k, v in cn_opts.items()
+            if k not in ("N_PROD", "N_CONS_GROUPS", "N_SPLIT", "WINDOW", "launch_cooperative_grid")
+        }
+        lockstep_grid = (triton.cdiv(rows, lockstep_opts["BM"]) * 4, 1, 1)
+        lockstep_red_opts = {**red_opts, "BM": 8}
+        lockstep_red_grid = (triton.cdiv(rows, 8), 1, 1)
+        lockstep_spec = (lockstep_grid, lockstep_opts, lockstep_red_grid, lockstep_red_opts, out_rows, expected_tokens)
+    else:
+        lockstep_spec = nn_spec
+    with pytest.raises(ValueError, match="16-byte aligned shared_projected"):
+        compiled_lockstep_unaligned = compile_forward(
+            lambda: launch_tiled_combine_down_no_norm(
+                state,
+                block,
+                inj,
+                gain,
+                down_w,
+                spec=lockstep_spec,
+                shared_projected=(shared_proj_backing + 0.0)[1:].view(rows, hidden),
+                shared_gate=shared_gate,
+            )
+        )
+        compiled_lockstep_unaligned()
+
+    # Also exercise compiled normalized path (launch_tiled_combine_down) with persistent unaligned view.
+    norm_d = torch.empty_like(state)
+    norm_spec = warmup_tiled_combine_down(
+        state,
+        block,
+        inj,
+        gain,
+        down_w,
+        comb_d,
+        norm_d,
+        bot_d,
+        eps=eps,
+        has_next_injection=True,
+        fuse_mlp=True,
+        write_normalized=True,
+    )
+    with pytest.raises(ValueError, match="16-byte aligned shared_projected"):
+        compiled_norm_unaligned = compile_forward(
+            lambda: launch_tiled_combine_down(
+                state,
+                block,
+                inj,
+                gain,
+                down_w,
+                spec=norm_spec,
+                shared_projected=(shared_proj_backing + 0.0)[1:].view(rows, hidden),
+                shared_gate=shared_gate,
+            )
+        )
+        compiled_norm_unaligned()
+
+    # Standalone FakeTensorMode (without proxy tracing) must not touch data_ptr().
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components.hyperconnection_combine import _validate_tiled_combine_down_launch
+    with FakeTensorMode():
+        f_state = torch.empty((rows, 4 * hidden), dtype=torch.bfloat16, device=device)
+        f_block = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        f_inj = torch.empty((rows, 4), dtype=torch.bfloat16, device=device)
+        f_gain = torch.empty((4 * hidden,), dtype=torch.float32, device=device)
+        f_down = torch.empty((rank + 4, 4 * hidden), dtype=torch.bfloat16, device=device)
+        f_proj = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        f_gate = torch.empty((rows, 1), dtype=torch.bfloat16, device=device)
+        _validate_tiled_combine_down_launch(
+            f_state,
+            f_block,
+            f_inj,
+            f_gain,
+            f_down,
+            cn_options=lockstep_spec[1],
+            red_options=lockstep_spec[3],
+            out_rows=lockstep_spec[4],
+            expected_tokens=lockstep_spec[5],
+            shared_projected=f_proj,
+            shared_gate=f_gate,
+        )
+
+
+def test_qwen38_tiled_combine_down_offset1_block_warmup_matches_aligned_proj_shared(monkeypatch) -> None:
+    """Fused warmup with offset-1 block_output must still prewarm aligned PROJ_SHARED fallback."""
+    import triton.compiler.compiler as triton_compiler
+    from hyperflare_recipes.components import hyperconnection_combine as hc
+    from hyperflare_recipes.components.hyperconnection_combine import (
+        launch_tiled_combine_down_no_norm,
+        warmup_tiled_combine_down_no_norm,
+    )
+
+    rows, hidden, rank, eps = 4096, 2560, 320, 1e-6
+    device = _require_sm121(rank)
+    torch.manual_seed(4172)
+    state = torch.randn((rows, 4 * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    block_backing = torch.randn((rows * hidden + 1,), dtype=torch.bfloat16, device=device) * 0.5
+    offset1_block = block_backing[1:].view(rows, hidden)
+    assert offset1_block.data_ptr() % 16 != 0
+    aligned_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    assert aligned_proj.data_ptr() % 16 == 0
+    inj = torch.randn((rows, 4), dtype=torch.bfloat16, device=device) * 0.5
+    gain = torch.ones((4 * hidden,), dtype=torch.float32, device=device)
+    down_w = torch.randn((rank + 4, 4 * hidden), dtype=torch.bfloat16, device=device) * 0.1
+    shared_gate = torch.randn((rows, 1), dtype=torch.bfloat16, device=device) * 0.5
+
+    lockstep_jit = hc._combine_norm_down_tiled_split4_no_norm.fn
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    if dev_idx in lockstep_jit.device_caches:
+        lockstep_jit.device_caches[dev_idx][0].clear()
+
+    comb_d = torch.empty_like(state)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+    spec = warmup_tiled_combine_down_no_norm(
+        state,
+        offset1_block,
+        inj,
+        gain,
+        down_w,
+        comb_d,
+        bot_d,
+        eps=eps,
+        has_next_injection=True,
+        fuse_mlp=True,
+    )
+    assert "N_PROD" in spec[1]
+    assert len(lockstep_jit.device_caches[dev_idx][0]) == 1
+
+    # Force late residency drop so _hc_combine_down_pc_splitn falls back to lockstep,
+    # and fail immediately if lockstep JIT recompiles or lazily loads a module.
+    monkeypatch.setattr(hc, "get_active_sm_count", lambda _dev: 32)
+    def _forbid_compile(*_args, **_kwargs):
+        raise AssertionError("late lockstep fallback triggered an unprepared Triton compile")
+    def _forbid_init_handles(self):
+        if self.module is None:
+            raise AssertionError(f"uninitialized Triton kernel {self.name!r} loaded module on fallback")
+    monkeypatch.setattr(lockstep_jit, "_do_compile", _forbid_compile)
+    monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles", _forbid_init_handles)
+    comb, inv_rms, bot, next_inj = launch_tiled_combine_down_no_norm(
+        state,
+        offset1_block,
+        inj,
+        gain,
+        down_w,
+        spec=spec,
+        shared_projected=aligned_proj,
+        shared_gate=shared_gate,
+    )
+    torch.cuda.synchronize(device)
+    assert len(lockstep_jit.device_caches[dev_idx][0]) == 1
+    assert torch.isfinite(comb).all() and torch.isfinite(bot).all()

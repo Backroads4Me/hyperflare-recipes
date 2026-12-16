@@ -28,6 +28,8 @@ from .causal_prefix import PreparedCausalPrefixAllocation
 from .paged_batch import pack_engram_metadata
 from .split_draft import PreparedDraftConfidence
 
+_MISSING = object()
+
 
 @triton.jit
 def _packed_round_prologue_kernel(
@@ -300,6 +302,7 @@ class PreparedPackedSpeculativeRound:
         ):
             raise ValueError("host prefix limits must not overlap device-owned query lengths")
         self.source, self.target, self.prefix_limits = s, t, prefix_limits
+        self.compilation_variant = getattr(t, "compilation_variant", "shared")
         self.confidence_output = confidence_output
         device = o.pool.backing.device
         depth = s.width - 1
@@ -332,7 +335,12 @@ class PreparedPackedSpeculativeRound:
             else default_fuse_decode_prologue
         )
         self.on_tokens_ready = on_tokens_ready
-        self._can_defer_early_prefetch = callable(getattr(s, "run_deferred_early_embed_prefetch", None))
+        can_defer_early_prefetch = callable(getattr(s, "run_deferred_early_embed_prefetch", None))
+        if can_defer_early_prefetch:
+            prefetcher = getattr(s, "_early_embed_prefetcher", _MISSING)
+            if prefetcher is not _MISSING:
+                can_defer_early_prefetch = prefetcher is not None
+        self._can_defer_early_prefetch = can_defer_early_prefetch
         slots = torch.empty((b,), dtype=torch.int64, device=device)
         submitted, source_valid, admitted = (torch.empty((b,), dtype=torch.bool, device=device) for _ in range(3))
         self.allocator = PreparedCausalPrefixAllocation(

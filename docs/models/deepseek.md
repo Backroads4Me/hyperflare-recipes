@@ -19,15 +19,26 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   resident TP2 is also supported without `--enable-offload`, and unified multi-TP
   exports share canonical TrellisMX atoms across resident and offloaded topologies.
   Uniform-per-layer EXL3 `mul1` checkpoints (`quant_method == "exl3"`,
-  `codebook == "mul1"`, sentinel `0x83DCD12D`, bitrates `2..6`) are also
-  supported on SM120 and SM121 at resident TP1, TP2, TP3, and TP6 (TP4 is
-  excluded because 128-channel EXL3 Hadamard blocks require
-  `2304 % (TP * 128) == 0`). EXL3 checkpoints take precedence over co-located
-  TrellisMX sidecars, clear the implicit `csf` expert scale-compression default,
-  and reject SM103, `--enable-offload` / `--offload-extents-dir`, and
-  TrellisMX sidecars fail-closed. Present EXL3 qualification covers two-host
-  TP2 on SM121 (NVIDIA GB10); discrete SM120 EXL3 execution is implemented in
-  planning and loading but not yet qualified on SM120 hardware.
+  `codebook == "mul1"`, sentinel `0x83DCD12D`, routed expert bitrates `1.5`,
+  `2`, `2.5`, `3`, `3.5`, `4`, `5`, and `6`) are implemented on SM120 and
+  SM121 for resident TP1, TP2, TP3, and TP6 (TP4 is excluded because
+  128-channel EXL3 Hadamard blocks require `2304 % (TP * 128) == 0`). EXL3
+  checkpoints take precedence over co-located TrellisMX sidecars, clear the
+  implicit `csf` expert scale-compression default, and reject SM103,
+  `--enable-offload` / `--offload-extents-dir`, and TrellisMX sidecars
+  fail-closed. Unquantized floating-point dense projections without `.scale`
+  (such as FP16 `layers.{1,14}.engram.wkv.weight`) are quantized to MXFP8 at
+  load time; full export requires the external FP8 Engram tables
+  (`layers.{1,14}.engram.embed.weight` and `.scale`, e.g. `model-00047` and
+  `model-00048` from the matching base checkpoint) to be present and indexed
+  in the checkpoint snapshot. Present EXL3 qualification covers
+  integer-bitrate two-host TP2 exported-core serving on SM121 (NVIDIA GB10).
+  Half-bit SM121 verification covers synthetic dense and routed-expert parity
+  at `1.5`, `2.5`, and `3.5` bpw, plus
+  `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` routed-expert parity at
+  Layers 0 (`3` bpw) and 18 (`2.5` bpw) and FP16-to-MXFP8 Engram projection
+  loading at Layer 1. Half-bit exported-core serving (single-host or two-host)
+  and discrete SM120 EXL3 execution remain unqualified.
   TP3 splits 2,304-wide experts cleanly into 768-wide shards, pads 8 attention
   output groups to 9 (zero query/output weights on rank 2's extra group), and
   shards vocabulary into 43,136-row slices (excluding 128 padded logits before
@@ -65,7 +76,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
     on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
-    cross-host SM121 RoCE or when PCIe `DcpAllToAll` supports TP3; also admits
+    cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` supports TP3; also admits
     TP1 with `--enable-offload` for non-DFly2 unified exports, where TP1
     executes single-GPU full-vocabulary sampling while retaining the
     vocabulary-parallel `markov_head` LCM partition layout). Requires positive
@@ -78,7 +89,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill (and
     sequence-parallel attention when both are set; `--row-shard-attention`
     requires `--row-shard-prefill`). Admits TP2 and TP4 on SM120/SM121, plus TP3
-    when cross-host SM121 RoCE or PCIe `DcpAllToAll` TP3 support is available.
+    on cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` TP3 support is available.
     Rejected on standalone `--enable-offload` runs; permitted on unified
     `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`
     and `--row-shard-attention` while resident entries retain them. Qualified for

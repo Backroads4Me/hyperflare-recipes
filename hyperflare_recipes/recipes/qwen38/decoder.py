@@ -49,6 +49,7 @@ torch.utils._pytree.register_dataclass(DecoderAuxiliary)
 class PreparedDecoderForward:
     def __init__(self, decoder):
         self.decoder = decoder
+        self.compilation_variant = "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared"
 
     def _compiled_stages_with_pre_begin(self, pre_begin=None):
         from .staged import build_decoder_stages
@@ -66,6 +67,20 @@ class PreparedDecoderForward:
         decoder = self.decoder
         errors = None if decoder.embedding_injection is None else decoder.embedding_injection.validate()
         runtime = decoder.state.begin_runtime()
+        gd = getattr(decoder, "grammar_delivery", None)
+        if gd is not None:
+            from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
+
+            inputs = decoder.state.inputs
+            rows = decoder.state.rows
+            publish_single_token_grammar_proposals(
+                decoder.state.requests,
+                inputs.row_slot_ids[:rows],
+                inputs.row_generations[:rows],
+                inputs.live_rows,
+                decoder._submission_sequence,
+                grammar_delivery=gd,
+            )
         runtime.injection_errors = errors
         decoder(runtime)
 
@@ -557,6 +572,8 @@ class PreparedDecoder:
     only during preparation and capture.
     """
 
+    tether_ple_inactive = None
+
     def __init__(self, weights: ModelWeights, scratch: DecoderScratch, state,
                  qsa_states, rotary, ple_table, workspaces: ScratchArena,
                  completion, frame_index, submission_sequence,
@@ -567,7 +584,8 @@ class PreparedDecoder:
                  gdn_records=None, gdn_in_place: bool = False, runtime=None, barrier_runtime=None, vocabulary_runtime=None,
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
-                 lookahead_inputs=None, vocabulary_parallel: bool = False):
+                 lookahead_inputs=None, vocabulary_parallel: bool = False,
+                 tether_ple_inactive=None, grammar_delivery=None):
         from hyperflare_recipes.components.embedding import PreparedEmbedding
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -580,11 +598,18 @@ class PreparedDecoder:
 
         if not sample and (state.mode != "prefill" or verification or scoring is not None):
             raise ValueError("non-sampling decoders require unverified, unscored prefill state")
+        from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+
         self.sample = bool(sample)
+        self.grammar_delivery = resolve_grammar_delivery(
+            getattr(state, "requests", None), grammar_delivery, enabled=self.sample and not verification
+        )
+        self._submission_sequence = submission_sequence
 
         if verification and scratch.sample_hidden.shape == scratch.hidden.shape:
             scratch = replace(scratch, sample_hidden=scratch.hidden)
         self.weights, self.scratch, self.state = weights, scratch, state
+        self.tether_ple_inactive = tether_ple_inactive
         self.geometry = g = getattr(weights, "geometry", QWEN38_GEOMETRY)
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
 
@@ -1513,7 +1538,8 @@ class PreparedDecoder:
                 self.sampler = PreparedSampling(self.scratch.logits, state.requests,
                     inputs.row_slot_ids[:state.rows], inputs.row_generations[:state.rows],
                     inputs.live_rows, completion, frame_index, submission_sequence,
-                    sample_enabled=inputs.sample_enabled[:state.rows], workspace=sampling_workspace)
+                    sample_enabled=inputs.sample_enabled[:state.rows], workspace=sampling_workspace,
+                    grammar_delivery=self.grammar_delivery if self.grammar_delivery is not None else False)
                 self.sampler.prepare()
                 from hyperflare_recipes.components.collectives import prepare_sampling_broadcast
 
@@ -1738,6 +1764,8 @@ class PreparedDecoder:
             self.context_capture = self.context_capture.functional()
         if self.embedding_injection is not None:
             self.embedding_injection.functional()
+        if self.tether_ple_inactive is not None:
+            self.tether_ple_inactive.functional(session=session)
         return self
 
     def release_outputs(self):
@@ -2501,6 +2529,8 @@ class PreparedDecoder:
         residual_width = self.geometry.residual_width
         self.ple.publish_lookahead(runtime.ple)
         self.ple.embedding_lookup.publish(runtime.ple)
+        if self.tether_ple_inactive is not None:
+            self.tether_ple_inactive.publish(self.tokens)
         embedding = self.embedding(token_ids=runtime.ple.token_ids, num_rows=runtime.gdn.num_tokens)
         if self._tiered_moe is not None:
             self._tiered_moe.embed_prefetch(embedding, runtime.gdn.num_tokens)
@@ -2551,6 +2581,8 @@ class PreparedDecoder:
             defer_pred = pending_pred if self._tiered_moe is not None else None
             for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
                 if index == 1:
+                    if self.tether_ple_inactive is not None:
+                        self.tether_ple_inactive.wait_ready(residual)
                     if getattr(self.ple, "has_residual_down_mix", False):
                         residual, mixed1, mixed_enc1, inj1 = self.ple.add_to_residual_and_mix(
                             residual, runtime.ple, getattr(runtime, "ple_partitions", None), attn_hc,

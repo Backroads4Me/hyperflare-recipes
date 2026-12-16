@@ -35,7 +35,11 @@ def check_reference_packed_rounds(model, delivery, frame, sequence, session, res
         value[page_count].copy_(source_pool.pages[name][int(source_inputs.page_tables[0, 0])])
     history = ReferenceEngramHistory.from_config(pool.region("engram_history"), model.cfg)
     requests = DeviceRequestState.allocate("cuda", vocab_size=model.cfg.vocab_size, capacity=2)
-    for name in requests.__dataclass_fields__:
+    request_fields = tuple(
+        name for name in requests.__dataclass_fields__
+        if isinstance(getattr(requests, name), torch.Tensor)
+    )
+    for name in request_fields:
         getattr(requests, name).copy_(getattr(source_requests, name)[0])
     requests.seed.view(torch.int64)[1] += 21
     inputs = BatchInputs.allocate(192, 256, "cuda", capacity=2)
@@ -59,9 +63,9 @@ def check_reference_packed_rounds(model, delivery, frame, sequence, session, res
     proposals = torch.empty((2, 8), dtype=torch.int64, device="cuda")
     logits = torch.empty((2, 8, model.cfg.vocab_size), dtype=torch.float32, device="cuda")
     state = (pool.backing, *pool.pages.values(),
-        *(getattr(requests, name) for name in requests.__dataclass_fields__),
+        *(getattr(requests, name) for name in request_fields),
         *completion.buffers().values(), rng.generation, rng.target_offset, proposal_generation, proposal_offset)
-    names = ("continuation", *pool.pages, *requests.__dataclass_fields__, *completion.buffers(),
+    names = ("continuation", *pool.pages, *request_fields, *completion.buffers(),
              "target_rng_generation", "target_rng_offset", "proposal_generation", "proposal_offset")
     initial = tuple(value.clone() for value in state)
 

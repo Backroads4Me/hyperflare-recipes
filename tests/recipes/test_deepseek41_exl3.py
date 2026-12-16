@@ -23,10 +23,23 @@ from hyperflare_recipes.recipes.deepseek41.config import (
     ModelConfig,
 )
 from hyperflare_recipes.recipes.deepseek41.exl3 import (
+    EXL3_DENSE_BITS,
+    EXL3_EXPERT_BITS,
     EXL3_MUL1_SENTINEL,
+    Exl3DequantCache,
+    _exl3_bits_from_tile_i16,
+    _inspect_local_exl3_layer_bits,
+    _normalize_exl3_bits,
     dequantize_mul1_linear,
+    dequantize_mul1_source_slice,
+    dequantize_mul1_tiles,
+    quantize_mul1_source_to_mxfp8_blocks,
+    estimate_exl3_checkpoint_bytes,
+    expected_exl3_linear_shape,
     hadamard_128_matrix,
     load_exl3_mul1_experts,
+    mul1_codebook_lut,
+    quantize_float_source_to_mxfp8_blocks,
     validate_exl3_quantization,
     validate_mul1_sentinel,
 )
@@ -43,6 +56,8 @@ from ignition.errors import UsageError
 
 _RUN_CUDA = os.environ.get("FLARE_RUN_CUDA_TESTS") == "1" and torch.cuda.is_available()
 _EXL3_SNAPSHOT_ENV = "FLARE_DEEPSEEK41_EXL3_SNAPSHOT"
+_EXL3_HALF_BIT_SNAPSHOT_ENV = "FLARE_DEEPSEEK41_EXL3_HALF_BIT_SNAPSHOT"
+_EXL3_MIA1214_FP16_ENGRAM_ENV = "FLARE_DEEPSEEK41_MIA1214_FP16_ENGRAM"
 
 
 def _base_exl3_config(
@@ -94,15 +109,17 @@ def _make_exl3_tensors(
     *,
     in_features: int,
     out_features: int,
-    bits: int,
+    bits: int | float,
     gen: torch.Generator,
     scale: float = 0.08,
     mul1_value: int = (-2082680531),
 ) -> dict[str, torch.Tensor]:
+    half_bits = int(round(float(bits) * 2))
+    assert half_bits * 0.5 == float(bits)
     trellis = torch.randint(
         -32768,
         32768,
-        (in_features // 16, out_features // 16, 16 * bits),
+        (in_features // 16, out_features // 16, 8 * half_bits),
         generator=gen,
         dtype=torch.int16,
     )
@@ -426,13 +443,36 @@ def _mxfp8_to_fp32(proj) -> torch.Tensor:
 @pytest.mark.skipif(
     not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU"
 )
-@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
-def test_exl3_mul1_dequantizer_matches_b12x_trellis_linear_cuda(bits: int) -> None:
+def test_exl3_mul1_dequantizer_8bpw_finite_cuda() -> None:
+    """Dequantizer-only CUDA check for 8-bpw dense EXL3 MUL1 projections (b12x trellis_linear covers up to 6 bpw)."""
+    device = torch.device("cuda", 0)
+    gen = torch.Generator().manual_seed(116)
+    K, N = 512, 256
+    raw = _make_exl3_tensors(
+        "proj", in_features=K, out_features=N, bits=8, gen=gen, scale=0.1
+    )
+    w_nk = dequantize_mul1_linear(
+        raw["proj.trellis"].to(device),
+        raw["proj.suh"].to(device),
+        raw["proj.svh"].to(device),
+        mul1=raw["proj.mul1"].to(device),
+        out_dtype=torch.float32,
+    )
+    assert w_nk.shape == (N, K) and torch.isfinite(w_nk).all()
+
+
+@pytest.mark.skipif(
+    not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU"
+)
+@pytest.mark.parametrize("bits", [1.5, 2, 2.5, 3, 3.5, 4, 5, 6])
+def test_exl3_mul1_dequantizer_matches_b12x_trellis_linear_cuda(
+    bits: int | float,
+) -> None:
     from b12x.gemm import trellis_linear
     from b12x.preparation import PreparationSession, PreparedCall
 
     device = torch.device("cuda", 0)
-    gen = torch.Generator().manual_seed(100 + bits)
+    gen = torch.Generator().manual_seed(100 + int(round(float(bits) * 2)))
     K, N, M = 512, 256, 8
     raw = _make_exl3_tensors(
         "proj", in_features=K, out_features=N, bits=bits, gen=gen, scale=0.1
@@ -444,9 +484,6 @@ def test_exl3_mul1_dequantizer_matches_b12x_trellis_linear_cuda(bits: int) -> No
 
     w_nk = dequantize_mul1_linear(trellis, suh, svh, out_dtype=torch.float32)
     assert w_nk.shape == (N, K) and torch.isfinite(w_nk).all()
-
-    if bits > 6:
-        return
 
     had = hadamard_128_matrix(device)
 
@@ -506,15 +543,15 @@ def test_exl3_mul1_dequantizer_matches_b12x_trellis_linear_cuda(bits: int) -> No
 @pytest.mark.skipif(
     not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU"
 )
-@pytest.mark.parametrize("bits", [2, 3, 4])
+@pytest.mark.parametrize("bits", [1.5, 2, 2.5, 3, 3.5, 4])
 def test_exl3_synthetic_moe_tp1_tp2_swiglu_limit_and_cudagraph_cuda(
-    tmp_path: Path, bits: int
+    tmp_path: Path, bits: int | float
 ) -> None:
     from b12x.moe import fused_moe
     from b12x.preparation import PreparationSession, PreparedCall
 
     device = torch.device("cuda", 0)
-    gen = torch.Generator().manual_seed(200 + bits)
+    gen = torch.Generator().manual_seed(200 + int(round(float(bits) * 2)))
     H, inter, E, top_k, M = 512, 512, 8, 2, 4
     limit = 10.0
 
@@ -730,7 +767,7 @@ def test_exl3_synthetic_moe_tp1_tp2_swiglu_limit_and_cudagraph_cuda(
     assert F.cosine_similarity(y_tp2.flatten(), y_tp1.flatten(), dim=0).item() > 0.9999
 
     # Verify annotate_deepseek41_weights marks MUL1 suh/svh tensors Replicated.
-    if bits == 3:
+    if bits in (2.5, 3):
         from b12x.gemm import blockscaled, wo_projection
 
         rep_val = w_r0._impl.representation.value
@@ -934,6 +971,127 @@ def test_exl3_synthetic_dense_mxfp8_wo_slices_and_f16_promotions_cuda(
         assert markov.dtype == torch.bfloat16 and markov.shape == (256, 256)
 
 
+def _read_indexed_tensor(
+    snap: Path, weight_map: dict[str, str], key: str, device: torch.device
+) -> torch.Tensor:
+    from safetensors import safe_open
+
+    with safe_open(snap / weight_map[key], framework="pt", device="cpu") as fh:
+        return fh.get_tensor(key).to(device)
+
+
+@pytest.mark.skipif(
+    not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU"
+)
+def test_exl3_synthetic_fp16_dense_mxfp8_quantization_cuda(tmp_path: Path) -> None:
+    """Unquantized FP16/BF16 dense .weight projections without .scale quantize to MXFP8 via _dense_blocks."""
+    device = torch.device("cuda", 0)
+    gen = torch.Generator().manual_seed(4109)
+    cfg = _base_exl3_config(out_scales="auto")
+    H = int(cfg["text_config"]["hidden_size"])
+    q_lora = int(cfg["text_config"]["q_lora_rank"])
+
+    head_dim = int(cfg["text_config"]["head_dim"])
+    wq_a_fp16 = (torch.randn((q_lora, H), generator=gen, dtype=torch.float32) * 0.08).to(
+        torch.float16
+    )
+    wkv_fp16 = (torch.randn((head_dim, H), generator=gen, dtype=torch.float32) * 0.05).to(
+        torch.float16
+    )
+    tensors = {
+        "layers.0.attn.wq_a.weight": wq_a_fp16,
+        "layers.0.attn.wkv.weight": wkv_fp16,
+    }
+    ckpt_dir = _write_indexed_checkpoint(tmp_path / "fp16_dense_exl3", cfg, tensors)
+    manifest = inspect_indexed_checkpoint(ckpt_dir)
+
+    with DeepSeekWeightLoader(
+        manifest,
+        device,
+        shard=TensorParallelShard(0, 1),
+        prefixes=("layers.0.attn.",),
+    ) as loader:
+        wq_a = loader.load_linear("layers.0.attn.wq_a")
+        wq_a_got = _mxfp8_to_fp32(wq_a)
+        assert wq_a_got.shape == (q_lora, H) and torch.isfinite(wq_a_got).all()
+        wq_a_ref = wq_a_fp16.to(device=device, dtype=torch.float32)
+        assert F.cosine_similarity(wq_a_got.flatten(), wq_a_ref.flatten(), dim=0).item() > 0.999
+
+        # Column-gather across disjoint 32-col + 96-col slices summing to 128 columns (plus 256-col gather).
+        for col_ranges in (((0, 32), (32, 128)), ((0, 256), (512, 768))):
+            gathered = loader.load_linear_columns("layers.0.attn.wkv", col_ranges)
+            gathered_got = _mxfp8_to_fp32(gathered)
+            gathered_ref = torch.cat(
+                [wkv_fp16[:, c0:c1] for c0, c1 in col_ranges], dim=1
+            ).to(device=device, dtype=torch.float32)
+            expected_cols = sum(c1 - c0 for c0, c1 in col_ranges)
+            assert gathered_got.shape == (head_dim, expected_cols) and torch.isfinite(gathered_got).all()
+            assert (
+                F.cosine_similarity(gathered_got.flatten(), gathered_ref.flatten(), dim=0).item()
+                > 0.999
+            )
+
+        # Padded row/column slice zero-fills out-of-bounds entries and sets neutral UE8M0 scale 127.
+        vals, scales, rblk, cblk = quantize_float_source_to_mxfp8_blocks(
+            loader,
+            "layers.0.attn.wkv",
+            rows=(head_dim - 256, head_dim + 128),
+            columns=(H - 256, H + 128),
+            pad=True,
+            temporary=True,
+        )
+        assert (rblk, cblk) == (1, 32)
+        assert vals.shape == (384, 384) and scales.shape == (384, 12)
+        assert (vals[256:, :].float() == 0).all()
+        assert (vals[:, 256:].float() == 0).all()
+        assert (scales[256:, :] == 127).all()
+        assert (scales[:, 8:] == 127).all()
+
+    # Mixed sliced EXL3 wo_a.slice.{0,1} + unquantized FP16 wo_b.weight plus BF16/FP32 float projections.
+    o_groups = int(cfg["text_config"]["o_groups"])
+    o_rank = int(cfg["text_config"]["o_lora_rank"])
+    group_width = (
+        int(cfg["text_config"]["num_attention_heads"]) * head_dim // o_groups
+    )
+    mixed_tensors: dict[str, torch.Tensor] = {}
+    for g in range(2):
+        mixed_tensors.update(
+            _make_exl3_tensors(
+                f"layers.0.attn.wo_a.slice.{g}",
+                in_features=group_width,
+                out_features=o_rank,
+                bits=5,
+                gen=gen,
+            )
+        )
+    wo_b_fp16 = (
+        torch.randn((H, o_groups * o_rank), generator=gen, dtype=torch.float32) * 0.04
+    ).to(torch.float16)
+    mixed_tensors["layers.0.attn.wo_b.weight"] = wo_b_fp16
+    wq_a_bf16 = wq_a_fp16.to(torch.bfloat16)
+    wkv_fp32 = wkv_fp16.to(torch.float32)
+    mixed_tensors["layers.0.attn.wq_a.weight"] = wq_a_bf16
+    mixed_tensors["layers.0.attn.wkv.weight"] = wkv_fp32
+    mixed_dir = _write_indexed_checkpoint(tmp_path / "mixed_wo_and_dtypes", cfg, mixed_tensors)
+    mixed_manifest = inspect_indexed_checkpoint(mixed_dir)
+    with DeepSeekWeightLoader(
+        mixed_manifest,
+        device,
+        shard=TensorParallelShard(0, 1),
+        prefixes=("layers.0.attn.",),
+    ) as loader:
+        wo = loader.load_attention_output("layers.0.attn", (0, 2 * o_rank))
+        wo_b_got = _mxfp8_to_fp32(wo.wo_b)
+        wo_b_ref = wo_b_fp16[:, : 2 * o_rank].to(device=device, dtype=torch.float32)
+        assert wo_b_got.shape == (H, 2 * o_rank) and torch.isfinite(wo_b_got).all()
+        assert F.cosine_similarity(wo_b_got.flatten(), wo_b_ref.flatten(), dim=0).item() > 0.999
+
+        bf16_got = _mxfp8_to_fp32(loader.load_linear("layers.0.attn.wq_a"))
+        fp32_got = _mxfp8_to_fp32(loader.load_linear("layers.0.attn.wkv"))
+        assert F.cosine_similarity(bf16_got.flatten(), wq_a_bf16.to(device).float().flatten(), dim=0).item() > 0.999
+        assert F.cosine_similarity(fp32_got.flatten(), wkv_fp32.to(device).flatten(), dim=0).item() > 0.999
+
+
 @pytest.mark.skipif(
     not _RUN_CUDA or not os.environ.get(_EXL3_SNAPSHOT_ENV),
     reason=f"requires FLARE_RUN_CUDA_TESTS=1 and {_EXL3_SNAPSHOT_ENV}",
@@ -941,7 +1099,6 @@ def test_exl3_synthetic_dense_mxfp8_wo_slices_and_f16_promotions_cuda(
 def test_exl3_real_checkpoint_layer0_tp2_parity_cuda() -> None:
     from b12x.moe import fused_moe
     from b12x.preparation import PreparationSession, PreparedCall
-    from safetensors import safe_open
 
     snap = Path(os.environ[_EXL3_SNAPSHOT_ENV])
     idx = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
@@ -974,15 +1131,12 @@ def test_exl3_real_checkpoint_layer0_tp2_parity_cuda() -> None:
         mats = {}
         for proj in ("w1", "w3", "w2"):
             key = f"layers.0.ffn.experts.{e}.{proj}"
-            with safe_open(
-                snap / idx[f"{key}.trellis"], framework="pt", device="cpu"
-            ) as f:
-                mats[proj] = dequantize_mul1_linear(
-                    f.get_tensor(f"{key}.trellis").to(device),
-                    f.get_tensor(f"{key}.suh").to(device),
-                    f.get_tensor(f"{key}.svh").to(device),
-                    out_dtype=torch.float32,
-                )
+            mats[proj] = dequantize_mul1_linear(
+                _read_indexed_tensor(snap, idx, f"{key}.trellis", device),
+                _read_indexed_tensor(snap, idx, f"{key}.suh", device),
+                _read_indexed_tensor(snap, idx, f"{key}.svh", device),
+                out_dtype=torch.float32,
+            )
         for m in range(M):
             for k_idx in range(top_k):
                 if int(topk_ids[m, k_idx].item()) != e:
@@ -1053,7 +1207,18 @@ def test_exl3_real_checkpoint_layer0_tp2_parity_cuda() -> None:
             out.fill_(float("nan"))
             fused_moe.run(binding=binding)
             torch.cuda.synchronize(device)
-            partials.append(out.float().clone())
+            eager = out.clone()
+            out.fill_(float("nan"))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fused_moe.run(binding=binding)
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.equal(
+                eager, out
+            ), f"real Layer0 r{rank}: CUDAGraph replay not bit-exact"
+            partials.append(eager.float())
         del experts
         torch.cuda.empty_cache()
 
@@ -1061,6 +1226,261 @@ def test_exl3_real_checkpoint_layer0_tp2_parity_cuda() -> None:
     rel = (y_tp2 - y_ref).norm().item() / max(y_ref.norm().item(), 1e-12)
     cos = F.cosine_similarity(y_tp2.flatten(), y_ref.flatten(), dim=0).item()
     assert cos > 0.9995 and rel < 0.02, f"real Layer0 TP=2: cos={cos}, rel={rel}"
+
+
+@pytest.mark.skipif(
+    not _RUN_CUDA
+    or not (
+        os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
+        or os.environ.get(_EXL3_SNAPSHOT_ENV)
+    ),
+    reason=(
+        f"requires FLARE_RUN_CUDA_TESTS=1 and "
+        f"{_EXL3_HALF_BIT_SNAPSHOT_ENV} or {_EXL3_SNAPSHOT_ENV}"
+    ),
+)
+def test_exl3_real_checkpoint_layer18_half_bit_tp2_parity_cuda() -> None:
+    from b12x.moe import fused_moe
+    from b12x.preparation import PreparationSession, PreparedCall
+    from safetensors import safe_open
+
+    explicit_half_bit = os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
+    snap = Path(explicit_half_bit or os.environ[_EXL3_SNAPSHOT_ENV])
+    idx = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
+    probe_key = "layers.18.ffn.experts.0.w1.trellis"
+    with safe_open(snap / idx[probe_key], framework="pt", device="cpu") as f:
+        tile_i16 = int(f.get_slice(probe_key).get_shape()[2])
+    if tile_i16 % 16 == 0:
+        msg = (
+            f"snapshot {snap} Layer 18 has integer tile width {tile_i16}; "
+            "half-bit checkpoint required"
+        )
+        if explicit_half_bit:
+            pytest.fail(msg)
+        pytest.skip(msg)
+    expected_bits = _exl3_bits_from_tile_i16(
+        tile_i16, allowed=EXL3_EXPERT_BITS, name=probe_key
+    )
+    assert type(expected_bits) is float and tile_i16 in (24, 40, 56), (
+        f"expected half-bit tile width in (24, 40, 56) on Layer 18, got {tile_i16}"
+    )
+
+    device = torch.device("cuda", 0)
+    manifest = inspect_indexed_checkpoint(snap)
+    cfg = ModelConfig.load(snap)
+    assert cfg.is_exl3
+    text = cfg.text
+    E, H, inter, top_k = (
+        int(text["n_routed_experts"]),
+        int(text["hidden_size"]),
+        int(text["moe_intermediate_size"]),
+        int(text["num_experts_per_tok"]),
+    )
+    limit = float(text["swiglu_limit"])
+    gen = torch.Generator().manual_seed(18)
+    M = 4
+    x = (torch.randn((M, H), generator=gen, dtype=torch.float32) * 2.5).to(
+        device=device, dtype=torch.bfloat16
+    )
+    topk_ids = torch.stack(
+        [torch.randperm(E, generator=gen)[:top_k].to(torch.int32) for _ in range(M)]
+    ).to(device)
+    topk_weights = torch.softmax(
+        torch.randn((M, top_k), generator=gen, dtype=torch.float32), dim=-1
+    ).to(device)
+
+    y_ref = torch.zeros((M, H), device=device, dtype=torch.float32)
+    for e in sorted(set(topk_ids.flatten().tolist())):
+        mats = {}
+        for proj in ("w1", "w3", "w2"):
+            key = f"layers.18.ffn.experts.{e}.{proj}"
+            mats[proj] = dequantize_mul1_linear(
+                _read_indexed_tensor(snap, idx, f"{key}.trellis", device),
+                _read_indexed_tensor(snap, idx, f"{key}.suh", device),
+                _read_indexed_tensor(snap, idx, f"{key}.svh", device),
+                out_dtype=torch.float32,
+            )
+        for m in range(M):
+            for k_idx in range(top_k):
+                if int(topk_ids[m, k_idx].item()) != e:
+                    continue
+                xm = x[m : m + 1].float()
+                gate = (xm @ mats["w1"].T).clamp(max=limit)
+                up = (xm @ mats["w3"].T).clamp(min=-limit, max=limit)
+                y_ref[m : m + 1] += float(topk_weights[m, k_idx].item()) * (
+                    (F.silu(gate) * up) @ mats["w2"].T
+                )
+
+    prefixes = [f"layers.18.ffn.experts.{i}" for i in range(E)]
+    partials = []
+    for rank, interval in ((0, (0, inter // 2)), (1, (inter // 2, inter))):
+        with DeepSeekWeightLoader(
+            manifest,
+            device,
+            shard=TensorParallelShard(rank, 2),
+            prefixes=("layers.18.ffn.experts.",),
+        ) as loader:
+            experts = loader.load_experts(prefixes, interval, layer=18)
+        trellis = experts.representation.value.trellis
+        assert trellis.bits == expected_bits and type(trellis.bits) is float
+        out = torch.full((M, H), float("nan"), device=device, dtype=torch.bfloat16)
+        plan = fused_moe.plan_execution(
+            experts=experts,
+            capacity=fused_moe.ExecutionCapacity(
+                max_tokens=M,
+                top_k=top_k,
+                route_num_experts=0,
+                output_layout="token",
+                input_format="bf16",
+            ),
+        )
+        scratch = {
+            s.name: torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in plan.scratch_specs()
+        }
+        req = plan.request(
+            name=f"real_l18_r{rank}",
+            prepare_call=lambda state: PreparedCall(
+                run=lambda: state.run(
+                    state.bind(
+                        a=x,
+                        topk_ids=topk_ids,
+                        topk_weights=topk_weights,
+                        output=out,
+                        scratch={
+                            s.name: torch.empty(s.shape, dtype=s.dtype, device=device)
+                            for s in state.scratch.scratch_specs()
+                        },
+                        input_scales_static=True,
+                    )
+                )
+            ),
+        )
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=1
+        ) as sess:
+            sess.prepare((req,))
+            binding = fused_moe.bind(
+                plan,
+                a=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                output=out,
+                scratch=scratch,
+                input_scales_static=True,
+            )
+            out.fill_(float("nan"))
+            fused_moe.run(binding=binding)
+            torch.cuda.synchronize(device)
+            eager = out.clone()
+            out.fill_(float("nan"))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fused_moe.run(binding=binding)
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.equal(eager, out), f"real Layer18 r{rank}: CUDAGraph replay not bit-exact"
+            partials.append(eager.float())
+        del experts
+        torch.cuda.empty_cache()
+
+    y_tp2 = partials[0] + partials[1]
+    max_abs = (y_tp2 - y_ref).abs().max().item()
+    rel = (y_tp2 - y_ref).norm().item() / max(y_ref.norm().item(), 1e-12)
+    cos = F.cosine_similarity(y_tp2.flatten(), y_ref.flatten(), dim=0).item()
+    assert cos > 0.9995 and rel < 0.02, (
+        f"real Layer18 ({expected_bits} bpw) TP=2: cos={cos}, rel={rel}, max_abs={max_abs}"
+    )
+
+
+@pytest.mark.skipif(
+    not _RUN_CUDA
+    or not (
+        os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
+        or os.environ.get(_EXL3_SNAPSHOT_ENV)
+    ),
+    reason=(
+        f"requires FLARE_RUN_CUDA_TESTS=1 and "
+        f"{_EXL3_HALF_BIT_SNAPSHOT_ENV} or {_EXL3_SNAPSHOT_ENV}"
+    ),
+)
+def test_exl3_real_checkpoint_engram_wkv_fp16_mxfp8_cuda() -> None:
+    """Real EXL3 checkpoint layers.1.engram.wkv loads via load_linear_columns into MXFP8 across EXL3, float, or native FP8 encodings."""
+    from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+    from safetensors import safe_open
+
+    snap = Path(
+        os.environ.get(_EXL3_HALF_BIT_SNAPSHOT_ENV)
+        or os.environ[_EXL3_SNAPSHOT_ENV]
+    )
+    idx = json.loads((snap / "model.safetensors.index.json").read_text())["weight_map"]
+    prefix = "layers.1.engram.wkv"
+    weight_key = f"{prefix}.weight"
+    scale_key = f"{prefix}.scale"
+    trellis_key = f"{prefix}.trellis"
+    require_fp16_engram = os.environ.get(_EXL3_MIA1214_FP16_ENGRAM_ENV) == "1"
+
+    if require_fp16_engram:
+        assert weight_key in idx, f"snapshot {snap} must contain unquantized {weight_key}"
+        assert scale_key not in idx and trellis_key not in idx
+        with safe_open(snap / idx[weight_key], framework="pt", device="cpu") as fh:
+            assert fh.get_slice(weight_key).get_dtype() == "F16"
+    elif weight_key not in idx and trellis_key not in idx:
+        pytest.skip(f"snapshot {snap} does not store {prefix}")
+
+    device = torch.device("cuda", 0)
+    manifest = inspect_indexed_checkpoint(snap)
+    engram_heads = tuple(EmbeddingHeadPartition.rank_heads(24, 0, 2))
+    col_ranges = tuple((head * 256, (head + 1) * 256) for head in engram_heads)
+
+    with DeepSeekWeightLoader(
+        manifest,
+        device,
+        shard=TensorParallelShard(0, 2),
+        prefixes=("layers.1.engram.",),
+    ) as loader:
+        proj = loader.load_linear_columns(prefix, col_ranges)
+
+    got = _mxfp8_to_fp32(proj)
+    assert got.shape == (25600, len(engram_heads) * 256)
+    assert torch.isfinite(got).all()
+
+    if trellis_key in idx:
+        full_ref = dequantize_mul1_linear(
+            _read_indexed_tensor(snap, idx, trellis_key, device),
+            _read_indexed_tensor(snap, idx, f"{prefix}.suh", device),
+            _read_indexed_tensor(snap, idx, f"{prefix}.svh", device),
+            out_dtype=torch.float32,
+        )
+        ref = torch.cat([full_ref[:, c0:c1] for c0, c1 in col_ranges], dim=1)
+        del full_ref
+    elif scale_key in idx:
+        w_fp8 = _read_indexed_tensor(snap, idx, weight_key, device)
+        sc_u8 = _read_indexed_tensor(snap, idx, scale_key, device).view(torch.uint8)
+        sc_f32 = torch.pow(2.0, (sc_u8.to(torch.int32) - 127).to(torch.float32))
+        if sc_f32.shape == (w_fp8.shape[0] // 32, w_fp8.shape[1] // 32):
+            sc_f32 = sc_f32.repeat_interleave(32, dim=0)
+        full_ref = (
+            w_fp8.float().view(w_fp8.shape[0], w_fp8.shape[1] // 32, 32)
+            * sc_f32.unsqueeze(-1)
+        ).reshape(w_fp8.shape)
+        ref = torch.cat([full_ref[:, c0:c1] for c0, c1 in col_ranges], dim=1)
+        del w_fp8, sc_u8, sc_f32, full_ref
+    else:
+        with safe_open(snap / idx[weight_key], framework="pt", device="cpu") as fh:
+            assert fh.get_slice(weight_key).get_dtype() in ("F16", "BF16", "F32")
+        src_float = _read_indexed_tensor(snap, idx, weight_key, device)
+        ref = torch.cat([src_float[:, c0:c1] for c0, c1 in col_ranges], dim=1).float()
+        del src_float
+
+    rel_l2 = (got - ref).norm().item() / max(ref.norm().item(), 1e-12)
+    cos = F.cosine_similarity(got.flatten(), ref.flatten(), dim=0).item()
+    assert cos > 0.999 and rel_l2 < 0.05, (
+        f"real Layer1 engram.wkv -> MXFP8: cos={cos}, rel_l2={rel_l2}"
+    )
+    del proj, got, ref
+    torch.cuda.empty_cache()
 
 
 def test_exl3_registry_resolve_preserves_backbone_and_dspark_budgets(
@@ -1414,7 +1834,11 @@ def test_exl3_suppresses_trellismx_sidecar_rediscovery(tmp_path: Path) -> None:
     cfg = _base_exl3_config()
     gen = torch.Generator().manual_seed(77)
     tensors = _make_exl3_tensors(
-        "layers.0.ffn.experts.0.w1", in_features=256, out_features=256, bits=3, gen=gen
+        "layers.0.ffn.experts.0.w1",
+        in_features=int(cfg["text_config"]["hidden_size"]),
+        out_features=int(cfg["text_config"]["moe_intermediate_size"]),
+        bits=3,
+        gen=gen,
     )
     ckpt_dir = _write_indexed_checkpoint(tmp_path / "exl3_with_tmx", cfg, tensors)
 
@@ -1783,7 +2207,9 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
             return hidden, 3 * hidden
         raise AssertionError(f"unexpected linear prefix: {prefix}")
 
-    def _fake_init_direct(self, manifest, device, *, progress=None, prefixes=None, progress_label="Load weights"):
+    def _fake_init_direct(
+        self, manifest, device, *, progress=None, prefixes=None, progress_label="Load weights"
+    ):
         del manifest, progress, prefixes, progress_label
         self.device = device
         self._sources = {
@@ -2329,3 +2755,1096 @@ def test_exl3_fp16_dtype_promotion_covers_load_tensors_vision_biases_and_attn_si
     sink = loader.load_padded_tensor("layers.0.attn.attn_sink", rows=(0, 32), temporary=True)
     assert sink.dtype == torch.float32
     assert sink.shape == (32,)
+
+
+# ---------------------------------------------------------------------------
+# Half-bit EXL3 (1.5, 2.5, 3.5 bpw) CPU contract & estimation tests
+# ---------------------------------------------------------------------------
+
+
+def _scalar_half_bit_state_reference(
+    tile_i16: torch.Tensor, half_bits: int
+) -> torch.Tensor:
+    """Independent MASK=0xAAAA bit-cursor oracle returning raw 16-bit trellis states [16, 16]."""
+    ka = half_bits // 2
+    mask = 0xAAAA
+    width = 4 * half_bits
+    ring_bits = 32 * width
+    u16 = tile_i16.view(torch.uint16).to(torch.int64).reshape(width, 2)
+    words = (u16[:, 0] | (u16[:, 1] << 16)).tolist()
+    bitstream = []
+    for w in words:
+        for b in range(31, -1, -1):
+            bitstream.append((w >> b) & 1)
+    out = torch.empty((16, 16), dtype=torch.float32)
+    bit_pos = 0
+    for idx in range(256):
+        step = ka + ((mask >> (idx & 15)) & 1)
+        bit_pos += step
+        state = 0
+        for offset in range(-16, 0):
+            state = (state << 1) | bitstream[(bit_pos + offset) % ring_bits]
+        lane = idx // 8
+        j = idx % 8
+        r = lane % 4
+        n_local = 2 * (lane // 8) + ((lane >> 2) & 1) + (8 if j >= 4 else 0)
+        k_local = (2 * r, 2 * r + 1, 2 * r + 8, 2 * r + 9)[j % 4]
+        out[k_local, n_local] = float(state)
+    return out
+
+
+def test_exl3_half_bit_normalization_dequant_and_cache_cpu() -> None:
+    """Half-bit EXL3 bitrates normalize canonically, decode identical 16-bit states to MASK=0xAAAA oracle, and keep distinct cache keys."""
+    assert EXL3_EXPERT_BITS == (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+    assert EXL3_DENSE_BITS == (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
+
+    for b in (1.5, 2.5, 3.5):
+        norm = _normalize_exl3_bits(b, allowed=EXL3_EXPERT_BITS)
+        assert type(norm) is float and norm == b
+        decoded = _exl3_bits_from_tile_i16(int(round(b * 16)), allowed=EXL3_EXPERT_BITS)
+        assert type(decoded) is float and decoded == b
+
+    for b in (2, 3, 4, 5, 6):
+        norm_int = _normalize_exl3_bits(b, allowed=EXL3_EXPERT_BITS)
+        norm_flt = _normalize_exl3_bits(float(b), allowed=EXL3_EXPERT_BITS)
+        assert type(norm_int) is int and norm_int == b
+        assert type(norm_flt) is int and norm_flt == b
+        decoded = _exl3_bits_from_tile_i16(16 * b, allowed=EXL3_EXPERT_BITS)
+        assert type(decoded) is int and decoded == b
+
+    for bad in (True, False, 0.5, 1.25, 4.5, 5.5, float("nan"), float("inf"), "2.5"):
+        with pytest.raises(ValueError):
+            _normalize_exl3_bits(bad, allowed=EXL3_EXPERT_BITS)
+
+    for bad_width in (0, -8, 12, 20, 16, 72, 112, 128):
+        with pytest.raises(ValueError):
+            _exl3_bits_from_tile_i16(bad_width, allowed=EXL3_EXPERT_BITS)
+
+    # Compare exact 16-bit trellis state indices using an identity LUT (no MUL1 LUT collisions).
+    cache = Exl3DequantCache()
+    identity_lut = torch.arange(65536, dtype=torch.float32)
+    gen = torch.Generator().manual_seed(4125)
+    for bits in (1.5, 2, 2.5, 3, 3.5):
+        half_bits = int(round(bits * 2))
+        trellis = torch.randint(
+            -32768, 32768, (2, 3, 8 * half_bits), generator=gen, dtype=torch.int16
+        )
+        got_states = dequantize_mul1_tiles(trellis, lut=identity_lut, cache=cache)
+        assert got_states.shape == (32, 48) and torch.isfinite(got_states).all()
+        if half_bits % 2 == 1:
+            for kt in range(2):
+                for nt in range(3):
+                    ref_states = _scalar_half_bit_state_reference(
+                        trellis[kt, nt], half_bits
+                    )
+                    assert torch.equal(
+                        got_states[kt * 16 : (kt + 1) * 16, nt * 16 : (nt + 1) * 16],
+                        ref_states,
+                    )
+
+    cpu_dev = torch.device("cpu")
+    expected_keys = {
+        (cpu_dev, 1.5),
+        (cpu_dev, 2),
+        (cpu_dev, 2.5),
+        (cpu_dev, 3),
+        (cpu_dev, 3.5),
+    }
+    assert set(cache._tile_indices.keys()) == expected_keys
+    assert all(
+        type(k[1]) is (float if k[1] in (1.5, 2.5, 3.5) else int)
+        for k in cache._tile_indices
+    )
+
+    # Full linear dequantization with MUL1 LUT + Hadamard + scales on CPU for 1.5, 2.5, 3.5 bpw.
+    lut = mul1_codebook_lut("cpu", cache=cache)
+    assert lut.shape == (65536,)
+    for bits in (1.5, 2.5, 3.5):
+        raw = _make_exl3_tensors(
+            "dense", in_features=128, out_features=128, bits=bits, gen=gen
+        )
+        w = dequantize_mul1_linear(
+            raw["dense.trellis"],
+            raw["dense.suh"],
+            raw["dense.svh"],
+            mul1=raw["dense.mul1"],
+            out_dtype=torch.float32,
+            cache=cache,
+        )
+        assert w.shape == (128, 128) and torch.isfinite(w).all()
+
+
+def test_exl3_half_bit_estimate_and_mia1214_config_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local header inspection validates I16 dtype & 3D tile grid, handles partial caches and single-file safetensors, isolates draft errors, and validates fallback bounds."""
+    # Full DeepSeek V4.1 geometry Mia-1214 config check + partial-cache planning (layers 0..1 at 3 bpw, 18 at 2.5 bpw).
+    full_cfg = _base_exl3_config(out_scales="auto")
+    full_cfg["quantization_config"].update(
+        {
+            "version": "1.7.1",
+            "avg_bits": 2.92,
+            "mtp_bits": 4,
+            "head_bits": 6,
+            "original_quantization_config": {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [32, 32],
+                "scale_fmt": "ue8m0",
+                "expert_dtype": "fp4",
+            },
+        }
+    )
+    full_meta = tmp_path / "mia1214_full_meta"
+    full_meta.mkdir()
+    (full_meta / "config.json").write_text(json.dumps(full_cfg))
+    assert ModelConfig.load(full_meta).is_exl3
+
+    # Compact synthetic geometry (H=256, I=256 -> tile grid 16x16, 4 backbone + 3 draft layers)
+    # so every test validates exact real 3D tile grids (16, 16, tile_i16) without gigabyte temp files.
+    cfg = _base_exl3_config(
+        out_scales="auto",
+        hidden_size=256,
+        moe_intermediate_size=256,
+        num_hidden_layers=4,
+        n_routed_experts=8,
+    )
+    cfg["quantization_config"].update(
+        {"version": "1.7.1", "avg_bits": 2.92, "mtp_bits": 4, "head_bits": 6}
+    )
+    H, inter, E, E_draft = 256, 256, 8, 128
+    ht, it = H // 16, inter // 16
+
+    # Backbone: layers 0, 1, 3 at 3 bpw (48), layer 2 at 2.5 bpw (40); draft: mtp.0..2 at 4 bpw (64).
+    tensors: dict[str, torch.Tensor] = {}
+    for layer in range(4):
+        tile_i16 = 40 if layer == 2 else 48
+        tensors[f"layers.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (ht, it, tile_i16), dtype=torch.int16
+        )
+        tensors[f"layers.{layer}.ffn.experts.0.w2.trellis"] = torch.zeros(
+            (it, ht, tile_i16), dtype=torch.int16
+        )
+    for layer in range(3):
+        tensors[f"mtp.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (ht, it, 64), dtype=torch.int16
+        )
+    ckpt_dir = _write_indexed_checkpoint(tmp_path / "mixed_compact", cfg, tensors)
+
+    bb_bits, dr_bits, dr_err = _inspect_local_exl3_layer_bits(
+        ckpt_dir, 4, 3, hidden_size=H, intermediate_size=inter
+    )
+    assert bb_bits == [3, 3, 2.5, 3]
+    assert dr_bits == [4, 4, 4]
+    assert dr_err is None
+    assert all(type(b) is int for b in (bb_bits[0], bb_bits[1], bb_bits[3]))
+    assert type(bb_bits[2]) is float
+
+    est = estimate_exl3_checkpoint_bytes(ckpt_dir, cfg, include_draft=True)
+    expected_routed_w = (
+        3 * (3 * E * ht * it * 48 * 2) + 1 * (3 * E * ht * it * 40 * 2)
+    )
+    expected_routed_inter = 4 * E * 3 * inter * 2
+    assert type(est.backbone_routed_sharded_bytes) is int
+    assert est.backbone_routed_sharded_bytes == expected_routed_w + expected_routed_inter
+
+    # Single-file model.safetensors (without model.safetensors.index.json) inspects identically.
+    single_dir = tmp_path / "single_file_compact"
+    single_dir.mkdir()
+    (single_dir / "config.json").write_text(json.dumps(cfg))
+    save_file(tensors, str(single_dir / "model.safetensors"))
+    assert estimate_exl3_checkpoint_bytes(single_dir, cfg, include_draft=True) == est
+
+    # Partial local cache: shard 1 (layers 0=3 bpw, 2=2.5 bpw) present, shard 2 (layers 1, 3) missing.
+    # Lighter-than-avg_bits cached layers must NEVER understate below checkpoint-wide avg_bits.
+    partial_dir = tmp_path / "partial_cache"
+    partial_dir.mkdir()
+    (partial_dir / "config.json").write_text(json.dumps(cfg))
+    present_tensors = {
+        k: v
+        for k, v in tensors.items()
+        if k.startswith(("layers.0.", "layers.2."))
+    }
+    save_file(present_tensors, str(partial_dir / "model-00001-of-00002.safetensors"))
+    partial_wmap = {
+        k: (
+            "model-00001-of-00002.safetensors"
+            if k in present_tensors
+            else "model-00002-of-00002.safetensors"
+        )
+        for k in sorted(tensors)
+    }
+    (partial_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": partial_wmap})
+    )
+    p_bb, p_dr, p_err = _inspect_local_exl3_layer_bits(
+        partial_dir, 4, 3, hidden_size=H, intermediate_size=inter
+    )
+    assert p_bb == [3, None, 2.5, None] and p_dr is None and p_err is None
+    est_partial = estimate_exl3_checkpoint_bytes(partial_dir, cfg)
+    full_avg_w = int(round(4 * 3 * E * H * inter * 2.92 / 8.0))
+    assert est_partial.backbone_routed_sharded_bytes == full_avg_w + expected_routed_inter
+
+    # Heavier-than-avg_bits partial cache (layers 0, 2 at 3.5 bpw, layers 1, 3 missing) charges the heavier known layers.
+    heavy_partial_dir = tmp_path / "partial_cache_heavy"
+    heavy_partial_dir.mkdir()
+    (heavy_partial_dir / "config.json").write_text(json.dumps(cfg))
+    heavy_present = {
+        "layers.0.ffn.experts.0.w1.trellis": torch.zeros((ht, it, 56), dtype=torch.int16),
+        "layers.2.ffn.experts.0.w1.trellis": torch.zeros((ht, it, 56), dtype=torch.int16),
+    }
+    save_file(heavy_present, str(heavy_partial_dir / "model-00001-of-00002.safetensors"))
+    (heavy_partial_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "layers.0.ffn.experts.0.w1.trellis": "model-00001-of-00002.safetensors",
+                    "layers.1.ffn.experts.0.w1.trellis": "model-00002-of-00002.safetensors",
+                    "layers.2.ffn.experts.0.w1.trellis": "model-00001-of-00002.safetensors",
+                    "layers.3.ffn.experts.0.w1.trellis": "model-00002-of-00002.safetensors",
+                },
+            }
+        )
+    )
+    est_heavy_partial = estimate_exl3_checkpoint_bytes(heavy_partial_dir, cfg)
+    expected_heavy_w = 2 * (3 * E * ht * it * 56 * 2) + 2 * int(
+        round(3 * E * H * inter * 2.92 / 8.0)
+    )
+    assert est_heavy_partial.backbone_routed_sharded_bytes == expected_heavy_w + expected_routed_inter
+    assert est_heavy_partial.backbone_routed_sharded_bytes > full_avg_w + expected_routed_inter
+
+    # Full 40-layer DeepSeek V4.1 TP2 regression: 20 cached 2.5-bpw layers + 20 uncached layers with avg_bits=3.0
+    # must stay conservative (>= full avg_bits=3.0 estimate, never understating by 7.91 GiB/rank).
+    from hyperflare_recipes.recipes.deepseek41 import exl3 as exl3_mod
+
+    full_avg3_cfg = _base_exl3_config(out_scales="auto")
+    full_avg3_cfg["quantization_config"]["avg_bits"] = 3.0
+    est_full_avg3 = estimate_exl3_checkpoint_bytes(full_meta, full_avg3_cfg)
+    monkeypatch.setattr(
+        exl3_mod,
+        "_inspect_local_exl3_layer_bits",
+        lambda *_a, **_kw: ([2.5] * 20 + [None] * 20, None, None),
+    )
+    est_partial_20x25 = estimate_exl3_checkpoint_bytes(full_meta, full_avg3_cfg)
+    monkeypatch.undo()
+    assert est_partial_20x25.rank_weights_bytes(
+        2, include_dspark=False
+    ) == est_full_avg3.rank_weights_bytes(2, include_dspark=False)
+
+    # P1 #1: Out-of-range expert index (>= num_experts, e.g. experts.8 when E=8 or experts.384 when E=384)
+    # must NOT populate layer_bits or bypass the conservative avg_bits floor.
+    oor_dir = tmp_path / "out_of_range_expert_idx"
+    oor_dir.mkdir()
+    (oor_dir / "config.json").write_text(json.dumps(cfg))
+    oor_tensors = {
+        f"layers.{layer}.ffn.experts.{E}.w1.trellis": torch.zeros(
+            (ht, it, 40), dtype=torch.int16
+        )
+        for layer in range(4)
+    }
+    save_file(oor_tensors, str(oor_dir / "model-00001-of-00001.safetensors"))
+    (oor_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    k: "model-00001-of-00001.safetensors" for k in sorted(oor_tensors)
+                },
+            }
+        )
+    )
+    oor_bb, oor_dr, oor_err = _inspect_local_exl3_layer_bits(
+        oor_dir, 4, 3, hidden_size=H, intermediate_size=inter, num_experts=E, draft_experts=E_draft
+    )
+    assert oor_bb is None and oor_dr is None and oor_err is None
+    est_oor = estimate_exl3_checkpoint_bytes(oor_dir, cfg)
+    assert est_oor.backbone_routed_sharded_bytes == full_avg_w + expected_routed_inter
+
+    # P2 #1: Trailing-newline key names must not match trellis regexes or bypass conservative avg_bits floor.
+    assert exl3_mod._EXL3_BACKBONE_EXPERT_TRELLIS_RE.fullmatch("layers.0.ffn.experts.0.w1.trellis\n") is None
+    assert exl3_mod._EXL3_DRAFT_EXPERT_TRELLIS_RE.fullmatch("mtp.0.ffn.experts.0.w1.trellis\n") is None
+    nl_dir = tmp_path / "trailing_newline_keys"
+    nl_dir.mkdir()
+    (nl_dir / "config.json").write_text(json.dumps(cfg))
+    nl_tensors = {
+        f"layers.{layer}.ffn.experts.0.w1.trellis\n": torch.zeros(
+            (ht, it, 40), dtype=torch.int16
+        )
+        for layer in range(4)
+    }
+    save_file(nl_tensors, str(nl_dir / "model-00001-of-00001.safetensors"))
+    (nl_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    k: "model-00001-of-00001.safetensors" for k in sorted(nl_tensors)
+                },
+            }
+        )
+    )
+    nl_bb, nl_dr, nl_err = _inspect_local_exl3_layer_bits(
+        nl_dir, 4, 3, hidden_size=H, intermediate_size=inter, num_experts=E, draft_experts=E_draft
+    )
+    assert nl_bb is None and nl_dr is None and nl_err is None
+    est_nl = estimate_exl3_checkpoint_bytes(nl_dir, cfg)
+    assert est_nl.backbone_routed_sharded_bytes == full_avg_w + expected_routed_inter
+
+    # Half-bit backbone (1.5 / 3.5 bpw) AND half-bit MTP draft (2.5 bpw) exact byte accounting.
+    half_tensors: dict[str, torch.Tensor] = {}
+    for layer in range(4):
+        w = 24 if layer < 2 else 56
+        half_tensors[f"layers.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (ht, it, w), dtype=torch.int16
+        )
+    for layer in range(3):
+        half_tensors[f"mtp.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (ht, it, 40), dtype=torch.int16
+        )
+    half_dir = _write_indexed_checkpoint(tmp_path / "half_15_35", cfg, half_tensors)
+    est_half = estimate_exl3_checkpoint_bytes(half_dir, cfg, include_draft=True)
+    half_4bpw_draft = dict(half_tensors)
+    for layer in range(3):
+        half_4bpw_draft[f"mtp.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (ht, it, 64), dtype=torch.int16
+        )
+    half_4bpw_dir = _write_indexed_checkpoint(
+        tmp_path / "half_15_35_draft4", cfg, half_4bpw_draft
+    )
+    est_half_draft4 = estimate_exl3_checkpoint_bytes(
+        half_4bpw_dir, cfg, include_draft=True
+    )
+    draft_25_delta = est_half.rank_weights_bytes(
+        2, include_dspark=True
+    ) - est_half.rank_weights_bytes(2, include_dspark=False)
+    draft_40_delta = est_half_draft4.rank_weights_bytes(
+        2, include_dspark=True
+    ) - est_half_draft4.rank_weights_bytes(2, include_dspark=False)
+    expected_tp2_draft_diff = (
+        3 * (3 * E_draft * ht * it * (64 - 40) * 2) // 2
+    )
+    assert draft_40_delta - draft_25_delta == expected_tp2_draft_diff
+
+    # Invalid backbone bitrate (4.5 bpw), dtype (F16), tile grid, and mixed-rate layer fail closed even in partial caches.
+    bad_bb_rate = dict(present_tensors)
+    bad_bb_rate["layers.2.ffn.experts.0.w1.trellis"] = torch.zeros(
+        (ht, it, 72), dtype=torch.int16
+    )
+    bad_bb_dir = _write_indexed_checkpoint(tmp_path / "bad_bb_45", cfg, bad_bb_rate)
+    with pytest.raises(ValueError, match="unsupported EXL3 MUL1 bitrate"):
+        estimate_exl3_checkpoint_bytes(bad_bb_dir, cfg)
+
+    bad_dtype = dict(tensors)
+    bad_dtype["layers.2.ffn.experts.0.w1.trellis"] = torch.zeros(
+        (ht, it, 40), dtype=torch.float16
+    )
+    with pytest.raises(ValueError, match="expected I16 EXL3 trellis dtype"):
+        estimate_exl3_checkpoint_bytes(
+            _write_indexed_checkpoint(tmp_path / "bad_dtype", cfg, bad_dtype), cfg
+        )
+
+    bad_grid = dict(tensors)
+    bad_grid["layers.2.ffn.experts.0.w1.trellis"] = torch.zeros(
+        (ht - 1, it, 40), dtype=torch.int16
+    )
+    with pytest.raises(ValueError, match="expected EXL3 tile grid"):
+        estimate_exl3_checkpoint_bytes(
+            _write_indexed_checkpoint(tmp_path / "bad_grid", cfg, bad_grid), cfg
+        )
+
+    mixed_bb = dict(tensors)
+    mixed_bb["layers.2.ffn.experts.1.w1.trellis"] = torch.zeros(
+        (ht, it, 48), dtype=torch.int16
+    )
+    with pytest.raises(ValueError, match="mixed-bitrate EXL3 routed expert layer"):
+        estimate_exl3_checkpoint_bytes(
+            _write_indexed_checkpoint(tmp_path / "mixed_bb", cfg, mixed_bb), cfg
+        )
+
+    # Corrupt draft-only shard (SafetensorError) AND invalid available mtp.0 while mtp.2 is missing:
+    # both preserve exact backbone estimate for plain mode and fail closed when draft is requested.
+    corrupt_draft_dir = tmp_path / "corrupt_draft_only"
+    corrupt_draft_dir.mkdir()
+    (corrupt_draft_dir / "config.json").write_text(json.dumps(cfg))
+    bb_only = {k: v for k, v in tensors.items() if k.startswith("layers.")}
+    save_file(bb_only, str(corrupt_draft_dir / "model-00001-of-00002.safetensors"))
+    (corrupt_draft_dir / "model-00002-of-00002.safetensors").write_bytes(b"not-a-safetensors-file")
+    corrupt_wmap = {
+        **{k: "model-00001-of-00002.safetensors" for k in bb_only},
+        "mtp.0.ffn.experts.0.w1.trellis": "model-00002-of-00002.safetensors",
+        "mtp.2.ffn.experts.0.w1.trellis": "model-00003-of-00003.safetensors",
+    }
+    (corrupt_draft_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": corrupt_wmap})
+    )
+    est_corrupt_draft = estimate_exl3_checkpoint_bytes(
+        corrupt_draft_dir, cfg, include_draft=False
+    )
+    assert (
+        est_corrupt_draft.backbone_routed_sharded_bytes
+        == est.backbone_routed_sharded_bytes
+    )
+    with pytest.raises(ValueError):
+        est_corrupt_draft.rank_weights_bytes(2, include_dspark=True)
+    with pytest.raises(ValueError):
+        estimate_exl3_checkpoint_bytes(corrupt_draft_dir, cfg, include_draft=True)
+
+    # Invalid available mtp.0 (7 bpw) while mtp.2 shard is missing must still be caught,
+    # and recipe planning must surface deferred draft errors as UsageError while allowing plain fit.
+    bad_draft_partial_dir = tmp_path / "bad_draft_partial_fullcfg"
+    bad_draft_partial_dir.mkdir()
+    (bad_draft_partial_dir / "config.json").write_text(json.dumps(full_cfg))
+    bad_mtp0 = {
+        "mtp.0.ffn.experts.0.w1.trellis": torch.zeros(
+            (5120 // 16, 2304 // 16, 112), dtype=torch.int16
+        )
+    }
+    save_file(bad_mtp0, str(bad_draft_partial_dir / "model-draft.safetensors"))
+    (bad_draft_partial_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "mtp.0.ffn.experts.0.w1.trellis": "model-draft.safetensors",
+                    "mtp.2.ffn.experts.0.w1.trellis": "model-missing.safetensors",
+                },
+            }
+        )
+    )
+    ckpt_bad_draft = recipe.RECIPE.inspect_replacement(
+        bad_draft_partial_dir, recipe.RECIPE.checkpoints[0]
+    )
+    assert ckpt_bad_draft is not None
+    gpus_2 = tuple(
+        planning.Gpu(i, "GB10", f"GPU-{i}", 128 << 30, 120 << 30, (12, 1))
+        for i in range(2)
+    )
+    plan_plain = planning.fit(
+        recipe.RECIPE,
+        ckpt_bad_draft,
+        gpus_2,
+        parameters=replace(recipe.RECIPE.parameters, max_concurrency=4, speculation=None),
+        reserve_bytes=6 << 30,
+    )
+    assert len(plan_plain.gpus) == 2 and plan_plain.pages > 0
+    with pytest.raises(UsageError, match="unsupported EXL3 MUL1 bitrate"):
+        planning.fit(
+            recipe.RECIPE,
+            ckpt_bad_draft,
+            gpus_2,
+            parameters=replace(
+                recipe.RECIPE.parameters,
+                max_concurrency=4,
+                speculation=SpeculationParameters(
+                    draft_tokens=5,
+                    max_draft_tokens=7,
+                    token_capacity=64,
+                    packed_verification=True,
+                    draft_prefix_selection="gpu",
+                    graph_budget=32,
+                ),
+            ),
+            reserve_bytes=6 << 30,
+        )
+
+    # Invalid fallback avg_bits (including <1.5, >8.0, and big-int 10**400) and mtp_bits fail closed with ValueError.
+    meta_only = tmp_path / "meta_only_validation"
+    meta_only.mkdir()
+    (meta_only / "config.json").write_text(json.dumps(cfg))
+    for bad_avg in (
+        False,
+        True,
+        -1.0,
+        0.0,
+        1.0,
+        1.49,
+        8.01,
+        9,
+        10**400,
+        float("nan"),
+        float("inf"),
+        "3.0",
+    ):
+        bad_cfg = _base_exl3_config()
+        bad_cfg["quantization_config"]["avg_bits"] = bad_avg
+        with pytest.raises(ValueError, match="avg_bits"):
+            validate_exl3_quantization(bad_cfg["quantization_config"])
+        with pytest.raises(ValueError, match="avg_bits"):
+            estimate_exl3_checkpoint_bytes(meta_only, bad_cfg)
+    for bad_mtp in (False, True, 4.5, -1, 0, 10**400, float("nan"), float("inf"), 7, "4"):
+        bad_cfg = _base_exl3_config()
+        bad_cfg["quantization_config"]["mtp_bits"] = bad_mtp
+        with pytest.raises(ValueError, match="mtp_bits"):
+            validate_exl3_quantization(bad_cfg["quantization_config"])
+        with pytest.raises(ValueError, match="mtp_bits"):
+            estimate_exl3_checkpoint_bytes(meta_only, bad_cfg)
+
+
+def test_exl3_half_bit_expert_validation_rejected_fail_closed() -> None:
+    """Half-bit mixed-rate layers (e.g. 2.5 + 3) and unsupported widths (4.5 bpw, non-multiple of 8) fail closed."""
+    gen = torch.Generator().manual_seed(91)
+    H, inter = 256, 256
+
+    class _CpuStubLoader:
+        def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+            self._sources = tensors
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src: torch.Tensor, **_kwargs) -> None:
+            dst.copy_(src)
+
+    prefixes = [f"layers.18.ffn.experts.{e}" for e in range(2)]
+
+    # Mixed 2.5 + 3 within one layer must fail closed.
+    mixed_tensors: dict[str, torch.Tensor] = {}
+    for e, bits in ((0, 2.5), (1, 3)):
+        for proj, (inf, outf) in (("w1", (H, inter)), ("w3", (H, inter)), ("w2", (inter, H))):
+            mixed_tensors.update(
+                _make_exl3_tensors(
+                    f"layers.18.ffn.experts.{e}.{proj}",
+                    in_features=inf,
+                    out_features=outf,
+                    bits=bits,
+                    gen=gen,
+                )
+            )
+    with pytest.raises(ValueError, match="uniform"):
+        load_exl3_mul1_experts(
+            _CpuStubLoader(mixed_tensors),
+            prefixes,
+            hidden_size=H,
+            intermediate_size=inter,
+            intermediate_range=(0, inter),
+            swiglu_limit=10.0,
+            layer=18,
+        )
+
+    # Unsupported tile widths (4.5 bpw / tile_i16=72 and non-multiple-of-8 tile_i16=20) must fail closed.
+    for bad_width, match in ((72, "unsupported EXL3 MUL1 bitrate"), (20, "invalid tile width")):
+        bad_tensors = dict(mixed_tensors)
+        bad_tensors["layers.18.ffn.experts.0.w1.trellis"] = torch.zeros(
+            (H // 16, inter // 16, bad_width), dtype=torch.int16
+        )
+        with pytest.raises(ValueError, match=match):
+            load_exl3_mul1_experts(
+                _CpuStubLoader(bad_tensors),
+                prefixes,
+                hidden_size=H,
+                intermediate_size=inter,
+                intermediate_range=(0, inter),
+                swiglu_limit=10.0,
+                layer=18,
+            )
+
+
+def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflight_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify unsliced wo_a and native FP8 wo_b truncation rejection, all conflict paths with meta tensors, FP16 single-rounding MXFP8, corrupt backbone UsageError mapping, and local/remote Engram preflight."""
+    from hyperflare_recipes.recipes.deepseek41.exl3 import load_exl3_attention_output
+    from ignition import registry
+    from ignition.preparation import checkpoint_source
+
+    cfg = _base_exl3_config(out_scales="auto")
+    cfg_dir = tmp_path / "cfg_only"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(json.dumps(cfg))
+    model_cfg = ModelConfig.load(cfg_dir)
+
+    assert expected_exl3_linear_shape(model_cfg, "layers.0.attn.wo_a") == (8192, 4096)
+
+    class _FakeSource:
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self._t = tensor
+            self.shape = tuple(tensor.shape)
+            self.dtype = tensor.dtype
+
+        def __getitem__(self, item):
+            return self._t[item]
+
+    class _CpuExl3Loader(DeepSeekWeightLoader):
+        def __init__(self, sources: dict[str, torch.Tensor]) -> None:
+            self.config = model_cfg
+            self._sources = {k: _FakeSource(v) for k, v in sources.items()}
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src, **_kwargs) -> None:
+            raw = src._t if isinstance(src, _FakeSource) else src
+            dst.copy_(raw.to(dst.dtype))
+
+    # P1 #1: Truncated unsliced FP16 attn.wo_a (4096x4096 instead of 8192x4096) fails closed on TP2 and TP3 (meta tensors -> 0 RAM).
+    trunc_loader = _CpuExl3Loader(
+        {"layers.0.attn.wo_a.weight": torch.empty((4096, 4096), dtype=torch.float16, device="meta")}
+    )
+    for rows in ((4096, 8192), (6144, 9216)):
+        with pytest.raises(ValueError, match="expected global EXL3 source shape"):
+            quantize_float_source_to_mxfp8_blocks(
+                trunc_loader, "layers.0.attn.wo_a", rows=rows, pad=True, temporary=True
+            )
+
+    # P1 #3: Truncated native scaled FP8 wo_b ([5120, 7168] E4M3 + E8M0 scale) on TP2 rank 1 fails closed instead of zero-padding.
+    trunc_fp8_wo_b = _CpuExl3Loader(
+        {
+            "layers.0.attn.wo_b.weight": torch.empty(
+                (5120, 7168), dtype=torch.float8_e4m3fn, device="meta"
+            ),
+            "layers.0.attn.wo_b.scale": torch.empty(
+                (5120 // 32, 7168 // 32), dtype=torch.float8_e8m0fnu, device="meta"
+            ),
+        }
+    )
+    with pytest.raises(ValueError, match="expected global EXL3 source shape"):
+        trunc_fp8_wo_b._dense_blocks(
+            "layers.0.attn.wo_b", columns=(4096, 8192), pad=True, temporary=False
+        )
+
+    # P1 #2 + P2 #7: All conflict paths tested with meta tensors (0 bytes host RAM).
+    for stray_dtype in (torch.float16, torch.bfloat16, torch.float32):
+        conflict_loader = _CpuExl3Loader(
+            {
+                "layers.0.attn.wq_a.weight": torch.empty((1280, 5120), dtype=stray_dtype, device="meta"),
+                "layers.0.attn.wq_a.trellis": torch.empty((320, 80, 80), dtype=torch.int16, device="meta"),
+                "head.weight": torch.empty((129280, 5120), dtype=stray_dtype, device="meta"),
+                "head.suh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+            }
+        )
+        with pytest.raises(ValueError, match="conflicting dense"):
+            conflict_loader._dense_blocks("layers.0.attn.wq_a")
+        with pytest.raises(ValueError, match="conflicting dense"):
+            conflict_loader.load_linear_columns("layers.0.attn.wq_a", ((0, 128),))
+        with pytest.raises(ValueError, match="conflicting dense"):
+            conflict_loader.load_tensor("head.weight", temporary=True)
+        with pytest.raises(ValueError, match="conflicting dense"):
+            conflict_loader.load_padded_tensor("head.weight", rows=(0, 64), temporary=True)
+        # P1 #2c: batched load_tensors(("head.weight",)) with head.suh must also fail closed.
+        with pytest.raises(ValueError, match="conflicting dense"):
+            conflict_loader.load_tensors(("head.weight",), temporary=True)
+
+    # P1 #2a: wo_a.slice.0.weight alongside EXL3 companions, and sliced + unsliced wo_a coexistence.
+    slice_conflict_loader = _CpuExl3Loader(
+        {
+            "layers.0.attn.wo_a.slice.0.weight": torch.empty((1024, 4096), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.trellis": torch.empty((256, 64, 80), dtype=torch.int16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.suh": torch.empty((4096,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.svh": torch.empty((1024,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        load_exl3_attention_output(slice_conflict_loader, "layers.0.attn", (0, 1024))
+
+    coexist_wo_a_loader = _CpuExl3Loader(
+        {
+            "layers.0.attn.wo_a.weight": torch.empty((8192, 4096), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.trellis": torch.empty((256, 64, 80), dtype=torch.int16, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting sliced"):
+        coexist_wo_a_loader.load_attention_output("layers.0.attn", (0, 1024))
+    with pytest.raises(ValueError, match="conflicting sliced"):
+        load_exl3_attention_output(coexist_wo_a_loader, "layers.0.attn", (0, 1024))
+
+    # P1 #2b: routed expert w1.weight alongside EXL3 expert companions must fail closed.
+    expert_conflict_loader = _CpuExl3Loader(
+        {
+            "layers.0.ffn.experts.0.w1.weight": torch.empty((256, 256), dtype=torch.float16, device="meta"),
+            "layers.0.ffn.experts.0.w1.trellis": torch.empty((16, 16, 48), dtype=torch.int16, device="meta"),
+            "layers.0.ffn.experts.0.w1.suh": torch.empty((256,), dtype=torch.float16, device="meta"),
+            "layers.0.ffn.experts.0.w1.svh": torch.empty((256,), dtype=torch.float16, device="meta"),
+            "layers.0.ffn.experts.0.w1.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        load_exl3_mul1_experts(
+            expert_conflict_loader,
+            ("layers.0.ffn.experts.0",),
+            hidden_size=256,
+            intermediate_size=256,
+            intermediate_range=(0, 256),
+            swiglu_limit=10.0,
+            layer=0,
+        )
+
+    # P2 #4: Corrupt backbone shard raises ValueError (NOT raw SafetensorError) and maps to UsageError via registry.
+    corrupt_bb_dir = tmp_path / "corrupt_backbone_shard"
+    corrupt_bb_dir.mkdir()
+    (corrupt_bb_dir / "config.json").write_text(json.dumps(cfg))
+    (corrupt_bb_dir / "model-00001-of-00001.safetensors").write_bytes(b"corrupt-backbone-bytes")
+    (corrupt_bb_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    "layers.0.ffn.experts.0.w1.trellis": "model-00001-of-00001.safetensors"
+                },
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="failed to open EXL3 safetensors shard"):
+        estimate_exl3_checkpoint_bytes(corrupt_bb_dir, cfg)
+    with pytest.raises(UsageError, match="unreadable checkpoint metadata"):
+        registry._resolve_replacement(
+            recipe.RECIPE,
+            recipe.RECIPE.checkpoints[0],
+            corrupt_bb_dir,
+            "local/corrupt-exl3",
+            "main",
+            1 << 30,
+            "local/corrupt-exl3",
+        )
+
+    # P2 #6: Direct FP32 single-rounding (no BF16 double rounding) on FP16 0.06646728515625 -> 0.0703125,
+    # plus disjoint 32-col + 96-col gather directly via quantize_float_source_to_mxfp8_blocks.
+    row_fp16 = torch.zeros((1, 128), dtype=torch.float16)
+    row_fp16[0, 0] = torch.tensor(0.06646728515625, dtype=torch.float16)
+    row_fp16[0, 1] = torch.tensor(1.0, dtype=torch.float16)
+    sr_loader = _CpuExl3Loader({"custom.single_round.weight": row_fp16})
+    vals, scales, rblk, cblk = quantize_float_source_to_mxfp8_blocks(
+        sr_loader,
+        "custom.single_round",
+        columns=((0, 32), (32, 128)),
+        temporary=True,
+    )
+    assert (rblk, cblk) == (1, 32) and vals.shape == (1, 128) and scales.shape == (1, 4)
+    scale0 = float(2.0 ** (int(scales[0, 0].item()) - 127))
+    reconstructed = float(vals[0, 0].float().item()) * scale0
+    assert reconstructed == 0.0703125, f"expected single-rounded 0.0703125, got {reconstructed}"
+
+    # Invalid dtype/shape/missing sources fail closed.
+    bad_loader = _CpuExl3Loader(
+        {
+            "bad_1d.weight": torch.empty((64,), dtype=torch.float16, device="meta"),
+            "bad_int.weight": torch.empty((64, 64), dtype=torch.int16, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="expected 2D float16/bfloat16/float32 weight"):
+        quantize_float_source_to_mxfp8_blocks(bad_loader, "bad_1d")
+    with pytest.raises(ValueError, match="expected 2D float16/bfloat16/float32 weight"):
+        quantize_float_source_to_mxfp8_blocks(bad_loader, "bad_int")
+    with pytest.raises(ValueError, match="missing floating-point weight"):
+        quantize_float_source_to_mxfp8_blocks(bad_loader, "missing_proj")
+
+    # P1 #2: Conflict validation MUST consult the complete unfiltered manifest before _selected_names() / prefixes filter _sources.
+    # Reproduce all four previously bypassed triggers with zero-allocation meta tensors:
+    #   (1) embed.weight + embed.suh, (2) norm.weight + norm.svh,
+    #   (3) prefixes=("head.weight",) + head.mul1,
+    #   (4) batched load_tensors(("layers.0.attn.wo_a.weight",)) + layers.0.attn.wo_a.slice.0.suh.
+    class _UnfilteredManifestLoader(DeepSeekWeightLoader):
+        def __init__(self, all_tensors: dict[str, torch.Tensor], *, prefixes=None) -> None:
+            self.config = model_cfg
+            self.dspark = False
+            self.trellismx_source = None
+            self._all_names = frozenset(all_tensors.keys())
+            self._unfiltered_sources = {k: _FakeSource(v) for k, v in all_tensors.items()}
+            # Apply the exact same _selected_names() + prefix filtering that DirectWeightLoader performs.
+            selected = set(all_tensors.keys())
+            if prefixes is not None:
+                selected = {k for k in selected if any(k.startswith(p) for p in prefixes)}
+            # Simulate DeepSeekWeightLoader._selected_names() dropping embed.suh / norm.svh.
+            allowed_root = {
+                "embed.weight", "norm.weight", "head.weight",
+                "head.trellis", "head.suh", "head.svh", "head.mul1",
+            }
+            selected = {
+                k for k in selected
+                if k.startswith(("layers.", "vision.", "aligner.", "image_")) or k in allowed_root
+            }
+            self._sources = {k: self._unfiltered_sources[k] for k in selected}
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src, **_kwargs) -> None:
+            del dst, src
+
+    embed_norm_conflict = _UnfilteredManifestLoader(
+        {
+            "embed.weight": torch.empty((129280, 5120), dtype=torch.bfloat16, device="meta"),
+            "embed.suh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+            "norm.weight": torch.empty((5120,), dtype=torch.bfloat16, device="meta"),
+            "norm.svh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+        }
+    )
+    assert "embed.suh" not in embed_norm_conflict._sources
+    assert "norm.svh" not in embed_norm_conflict._sources
+    with pytest.raises(ValueError, match="conflicting dense"):
+        embed_norm_conflict.load_tensor("embed.weight", temporary=True)
+    with pytest.raises(ValueError, match="conflicting dense"):
+        embed_norm_conflict.load_tensors(("embed.weight",), temporary=True)
+    with pytest.raises(ValueError, match="conflicting dense"):
+        embed_norm_conflict.load_tensor("norm.weight", temporary=True)
+    with pytest.raises(ValueError, match="conflicting dense"):
+        embed_norm_conflict.load_tensors(("norm.weight",), temporary=True)
+
+    head_prefix_conflict = _UnfilteredManifestLoader(
+        {
+            "head.weight": torch.empty((129280, 5120), dtype=torch.bfloat16, device="meta"),
+            "head.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+        },
+        prefixes=("head.weight",),
+    )
+    assert "head.mul1" not in head_prefix_conflict._sources
+    with pytest.raises(ValueError, match="conflicting dense"):
+        head_prefix_conflict.load_padded_tensor("head.weight", rows=(0, 64), temporary=True)
+    with pytest.raises(ValueError, match="conflicting dense"):
+        head_prefix_conflict.load_tensor("head.weight", temporary=True)
+
+    batched_wo_a_conflict = _UnfilteredManifestLoader(
+        {
+            "layers.0.attn.wo_a.weight": torch.empty((8192, 4096), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.suh": torch.empty((4096,), dtype=torch.float16, device="meta"),
+        },
+        prefixes=("layers.0.attn.wo_a.weight",),
+    )
+    assert "layers.0.attn.wo_a.slice.0.suh" not in batched_wo_a_conflict._sources
+    # P2 #5: _manifest_names() returns cached _all_names in O(1) without rebuilding.
+    assert batched_wo_a_conflict._manifest_names() is batched_wo_a_conflict._all_names
+    with pytest.raises(ValueError, match="conflicting unsliced"):
+        batched_wo_a_conflict.load_tensors(("layers.0.attn.wo_a.weight",), temporary=True)
+
+    # P2 #2: FP16 weight + .scale filtered out of _sources by prefixes must still be rejected via _manifest_names().
+    fp16_with_scale = _UnfilteredManifestLoader(
+        {
+            "layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wkv.scale": torch.empty((16, 160), dtype=torch.float8_e8m0fnu, device="meta"),
+        },
+        prefixes=("layers.0.attn.wkv.weight",),
+    )
+    assert "layers.0.attn.wkv.scale" not in fp16_with_scale._sources
+    with pytest.raises(ValueError, match="conflicting floating-point"):
+        fp16_with_scale._dense_blocks("layers.0.attn.wkv")
+    with pytest.raises(ValueError, match="conflicting floating-point"):
+        fp16_with_scale.load_linear_columns("layers.0.attn.wkv", ((0, 128),))
+
+    # P2 #3: Direct public helper calls enforce exclusivity (quantize_float_source_to_mxfp8_blocks and dequantize_mul1_source_slice).
+    direct_float_conflict = _CpuExl3Loader(
+        {
+            "layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wkv.suh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        quantize_float_source_to_mxfp8_blocks(direct_float_conflict, "layers.0.attn.wkv")
+    scale_conflict_loader = _CpuExl3Loader(
+        {"layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta")}
+    )
+    scale_conflict_loader._all_names = frozenset(
+        {"layers.0.attn.wkv.weight", "layers.0.attn.wkv.scale"}
+    )
+    with pytest.raises(ValueError, match="conflicting floating-point"):
+        quantize_float_source_to_mxfp8_blocks(scale_conflict_loader, "layers.0.attn.wkv")
+
+    # DirectWeightLoader-shaped loader (has manifest.tensors + prefix-filtered _sources, no _manifest_names()):
+    # must still detect unfiltered .scale / .suh / .weight conflicts in public conversion helpers.
+    class _DirectLikeLoader:
+        def __init__(self, all_keys: set[str], sources: dict[str, torch.Tensor]) -> None:
+            self.config = model_cfg
+            self.manifest = SimpleNamespace(tensors={k: object() for k in all_keys})
+            self._sources = {k: _FakeSource(v) for k, v in sources.items()}
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+    direct_fp16_with_scale = _DirectLikeLoader(
+        {"layers.0.attn.wkv.weight", "layers.0.attn.wkv.scale"},
+        {"layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta")},
+    )
+    with pytest.raises(ValueError, match="conflicting floating-point"):
+        quantize_float_source_to_mxfp8_blocks(direct_fp16_with_scale, "layers.0.attn.wkv")
+
+    direct_fp16_with_suh = _DirectLikeLoader(
+        {"layers.0.attn.wkv.weight", "layers.0.attn.wkv.suh"},
+        {"layers.0.attn.wkv.weight": torch.empty((512, 5120), dtype=torch.float16, device="meta")},
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        quantize_float_source_to_mxfp8_blocks(direct_fp16_with_suh, "layers.0.attn.wkv")
+
+    # 2.5-bpw EXL3 projection filtered to its 4 EXL3 companions with stray .weight in manifest.tensors.
+    direct_exl3_with_weight = _DirectLikeLoader(
+        {
+            "layers.0.attn.wkv.trellis",
+            "layers.0.attn.wkv.suh",
+            "layers.0.attn.wkv.svh",
+            "layers.0.attn.wkv.mul1",
+            "layers.0.attn.wkv.weight",
+        },
+        {
+            "layers.0.attn.wkv.trellis": torch.empty((5120 // 16, 512 // 16, 40), dtype=torch.int16, device="meta"),
+            "layers.0.attn.wkv.suh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wkv.svh": torch.empty((512,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wkv.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+        },
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        dequantize_mul1_source_slice(direct_exl3_with_weight, "layers.0.attn.wkv")
+    with pytest.raises(ValueError, match="conflicting dense"):
+        quantize_mul1_source_to_mxfp8_blocks(direct_exl3_with_weight, "layers.0.attn.wkv")
+
+    # P2 #3: Non-finite (NaN / +Inf / -Inf) weights in FP16, BF16, and FP32 must fail closed.
+    for dt in (torch.float16, torch.bfloat16, torch.float32):
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            bad_w = torch.zeros((1, 64), dtype=dt)
+            bad_w[0, 7] = bad_val
+            nf_loader = _CpuExl3Loader({"custom.nonfinite.weight": bad_w})
+            with pytest.raises(ValueError, match="non-finite"):
+                quantize_float_source_to_mxfp8_blocks(
+                    nf_loader, "custom.nonfinite", temporary=True
+                )
+
+    direct_mul1_wo_conflict = _CpuExl3Loader(
+        {
+            "layers.0.attn.wo_a.slice.0.trellis": torch.empty((256, 64, 80), dtype=torch.int16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.suh": torch.empty((4096,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.svh": torch.empty((1024,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_a.slice.0.mul1": torch.empty((), dtype=torch.int32, device="meta"),
+            "layers.0.attn.wo_a.weight": torch.empty((8192, 4096), dtype=torch.float16, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting sliced"):
+        dequantize_mul1_source_slice(direct_mul1_wo_conflict, "layers.0.attn.wo_a.slice.0")
+
+    # P2 #4: Floating-point sliced wo_a.slice.{0..7}.weight (no scales) + FP16 wo_b.weight loads via load_attention_output.
+    from b12x.gemm import wo_projection
+
+    small_cfg = SimpleNamespace(
+        is_exl3=True,
+        text={
+            "hidden_size": 128,
+            "num_attention_heads": 8,
+            "head_dim": 64,
+            "o_groups": 8,
+            "o_lora_rank": 32,
+            "q_lora_rank": 64,
+            "moe_intermediate_size": 128,
+        },
+    )
+    gen_wo = torch.Generator().manual_seed(512)
+    fp16_sliced_sources: dict[str, torch.Tensor] = {
+        f"layers.0.attn.wo_a.slice.{g}.weight": (
+            torch.randn((32, 64), generator=gen_wo, dtype=torch.float32) * 0.05
+        ).to(torch.float16)
+        for g in range(8)
+    }
+    fp16_sliced_sources["layers.0.attn.wo_b.weight"] = (
+        torch.randn((128, 8 * 32), generator=gen_wo, dtype=torch.float32) * 0.05
+    ).to(torch.float16)
+
+    class _CpuSmallWoLoader(_CpuExl3Loader):
+        def __init__(self, sources: dict[str, torch.Tensor]) -> None:
+            super().__init__(sources)
+            self.config = small_cfg
+            self._all_names = frozenset(sources.keys())
+            self._wo_a_sliced_prefixes = frozenset({"layers.0.attn"})
+
+    captured_pack: dict[str, object] = {}
+
+    def _fake_pack_weights(a, sa, b, sb, **kwargs):
+        captured_pack["a_shape"] = tuple(a.shape)
+        captured_pack["sa_shape"] = tuple(sa.shape)
+        captured_pack["b_shape"] = tuple(b.shape)
+        captured_pack["sb_shape"] = tuple(sb.shape)
+        captured_pack["kwargs"] = kwargs
+        return SimpleNamespace(a=a, sa=sa, b=b, sb=sb)
+
+    monkeypatch.setattr(wo_projection, "pack_weights", _fake_pack_weights)
+    small_loader = _CpuSmallWoLoader(fp16_sliced_sources)
+    packed_wo = small_loader.load_attention_output("layers.0.attn", (0, 8 * 32))
+    monkeypatch.undo()
+    assert packed_wo.a.dtype == torch.float8_e4m3fn
+    assert captured_pack["a_shape"] == (8 * 32, 64)
+    assert captured_pack["sa_shape"] == (8 * 32, 2)
+    assert captured_pack["b_shape"] == (128, 8 * 32)
+    assert captured_pack["sb_shape"] == (128, 8)
+    assert captured_pack["kwargs"]["groups"] == 8
+
+    # P1 #1 + P2 #3 + P2 #5: Engram preflight checks mismatched config lengths (including empty layer_ids), local files, AND RemoteSource non-local ranks.
+    for bad_ids, bad_counts, tag in (
+        ([1, 14], [100], "engram_len_mismatch"),
+        ([], [100], "engram_empty_ids_nonempty_counts"),
+    ):
+        bad_len_cfg = _base_exl3_config(out_scales="auto")
+        bad_len_cfg["text_config"]["engram_layer_ids"] = bad_ids
+        bad_len_cfg["text_config"]["engram_num_embeddings"] = bad_counts
+        bad_len_dir = tmp_path / tag
+        bad_len_dir.mkdir()
+        (bad_len_dir / "config.json").write_text(json.dumps(bad_len_cfg))
+        with pytest.raises(ValueError, match="mismatched engram_layer_ids"):
+            bootstrap._preflight_exl3_engram_tables(
+                bad_len_dir, SimpleNamespace(snapshot=bad_len_dir, tensors={})
+            )
+
+    engram_cfg = _base_exl3_config(out_scales="auto")
+    engram_cfg["text_config"]["engram_layer_ids"] = [1, 14]
+    engram_cfg["text_config"]["engram_num_embeddings"] = [100, 200]
+    engram_dir = tmp_path / "engram_preflight"
+    engram_dir.mkdir()
+    (engram_dir / "config.json").write_text(json.dumps(engram_cfg))
+    missing_manifest = SimpleNamespace(snapshot=engram_dir, tensors={})
+    with pytest.raises(ValueError, match="model-00047-of-00048"):
+        bootstrap._preflight_exl3_engram_tables(engram_dir, missing_manifest)
+
+    # RemoteSource-like non-root rank: local shard files do NOT exist on disk (Path.is_file() is False),
+    # yet checkpoint_source.source_size resolves shard sizes cleanly via RemoteSource catalog.
+    remote_dir = tmp_path / "engram_remote_rank"
+    remote_dir.mkdir()
+    (remote_dir / "config.json").write_text(json.dumps(engram_cfg))
+    remote_manifest = SimpleNamespace(
+        snapshot=remote_dir,
+        tensors={
+            "layers.1.engram.embed.weight": SimpleNamespace(
+                shape=(100, 256), dtype="F8_E4M3", shard="model-00047-of-00048.safetensors", offset=0
+            ),
+            "layers.1.engram.embed.scale": SimpleNamespace(
+                shape=(100, 8), dtype="F8_E8M0", shard="model-00047-of-00048.safetensors", offset=100 * 256
+            ),
+            "layers.14.engram.embed.weight": SimpleNamespace(
+                shape=(200, 256), dtype="F8_E4M3", shard="model-00048-of-00048.safetensors", offset=0
+            ),
+            "layers.14.engram.embed.scale": SimpleNamespace(
+                shape=(200, 8), dtype="F8_E8M0", shard="model-00048-of-00048.safetensors", offset=200 * 256
+            ),
+        },
+    )
+    assert not (remote_dir / "model-00047-of-00048.safetensors").is_file()
+    remote_sizes = {
+        (remote_dir / "model-00047-of-00048.safetensors").resolve(): 100 * 256 + 100 * 8,
+        (remote_dir / "model-00048-of-00048.safetensors").resolve(): 200 * 256 + 200 * 8,
+    }
+    monkeypatch.setattr(
+        checkpoint_source,
+        "source_size",
+        lambda p: remote_sizes[Path(p).resolve()],
+    )
+    bootstrap._preflight_exl3_engram_tables(remote_dir, remote_manifest)
+
+    # Truncated remote shard payload fails closed.
+    remote_sizes[(remote_dir / "model-00048-of-00048.safetensors").resolve()] = 1024
+    with pytest.raises(ValueError, match="exceeds shard"):
+        bootstrap._preflight_exl3_engram_tables(remote_dir, remote_manifest)
+    monkeypatch.undo()
+
+    # Local rank with real shard files on disk passes cleanly.
+    (engram_dir / "model-00047-of-00048.safetensors").write_bytes(b"\0" * (100 * 256 + 100 * 8))
+    (engram_dir / "model-00048-of-00048.safetensors").write_bytes(b"\0" * (200 * 256 + 200 * 8))
+    ok_manifest = SimpleNamespace(
+        snapshot=engram_dir,
+        tensors=remote_manifest.tensors,
+    )
+    bootstrap._preflight_exl3_engram_tables(engram_dir, ok_manifest)

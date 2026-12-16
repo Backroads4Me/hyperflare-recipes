@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
+import math
+import numbers
 from pathlib import Path
 import re
 
@@ -39,6 +42,7 @@ __all__ = [
     "load_exl3_attention_output",
     "load_exl3_mul1_experts",
     "mul1_codebook_lut",
+    "quantize_float_source_to_mxfp8_blocks",
     "quantize_mul1_source_to_mxfp8_blocks",
     "validate_exl3_quantization",
     "validate_mul1_sentinel",
@@ -47,10 +51,78 @@ __all__ = [
 EXL3_MUL1_SENTINEL = 0x83DCD12D
 EXL3_HADAMARD_BLOCK_SIZE = 128
 EXL3_SLOT_CHANNELS = 32
-EXL3_EXPERT_BITS = (2, 3, 4, 5, 6)
-EXL3_DENSE_BITS = (1, 2, 3, 4, 5, 6, 7, 8)
+EXL3_EXPERT_BITS: tuple[int | float, ...] = (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+EXL3_DENSE_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
 _DEFAULT_CHUNK_N = 4096
 _EXPERT_COPY_BATCH = 64
+
+
+def _normalize_exl3_bits(
+    bits: object, *, allowed: tuple[int | float, ...] = EXL3_DENSE_BITS
+) -> int | float:
+    """Validate and canonicalize an EXL3 bitrate (integer rates as ``int``, half-bit rates as ``float``)."""
+    if isinstance(bits, bool):
+        raise ValueError(
+            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+        )
+    if isinstance(bits, numbers.Integral):
+        canonical: int | float = int(bits)
+    elif isinstance(bits, numbers.Real):
+        value = float(bits)
+        if not math.isfinite(value):
+            raise ValueError(
+                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+            )
+        doubled = value * 2.0
+        if not doubled.is_integer():
+            raise ValueError(
+                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+            )
+        half = int(doubled)
+        if value != half / 2.0:
+            raise ValueError(
+                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+            )
+        canonical = half // 2 if half % 2 == 0 else half / 2.0
+    else:
+        raise ValueError(
+            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+        )
+    if not any(type(v) is type(canonical) and v == canonical for v in allowed):
+        raise ValueError(
+            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
+        )
+    return canonical
+
+
+def _exl3_half_bits(
+    bits: int | float, *, allowed: tuple[int | float, ...] = EXL3_DENSE_BITS
+) -> int:
+    """Return ``2 * bits`` as an exact integer (e.g. ``2.5 -> 5``, ``3 -> 6``)."""
+    canonical = _normalize_exl3_bits(bits, allowed=allowed)
+    return canonical * 2 if type(canonical) is int else int(canonical * 2)
+
+
+def _exl3_bits_from_tile_i16(
+    tile_i16: int,
+    *,
+    allowed: tuple[int | float, ...],
+    name: str = "EXL3 trellis",
+) -> int | float:
+    """Decode and validate canonical EXL3 bitrate from a tile's int16 width (``8 * half_bits``)."""
+    if isinstance(tile_i16, bool) or tile_i16 <= 0 or tile_i16 % 8 != 0:
+        raise ValueError(
+            f"{name}: invalid tile width {tile_i16}; expected a positive multiple of 8"
+        )
+    half_bits = tile_i16 // 8
+    canonical: int | float = half_bits // 2 if half_bits % 2 == 0 else half_bits / 2.0
+    if not any(type(v) is type(canonical) and v == canonical for v in allowed):
+        raise ValueError(
+            f"{name}: unsupported EXL3 MUL1 bitrate K{canonical} (tile width {tile_i16}); "
+            f"expected one of {allowed}"
+        )
+    return canonical
+
 
 class Exl3DequantCache:
     """Loader-scoped cache for EXL3 MUL1 dequantization helper tables.
@@ -62,7 +134,9 @@ class Exl3DequantCache:
     def __init__(self) -> None:
         self._lut: dict[torch.device, torch.Tensor] = {}
         self._had128: dict[torch.device, torch.Tensor] = {}
-        self._tile_indices: dict[tuple[torch.device, int], tuple[torch.Tensor, ...]] = {}
+        self._tile_indices: dict[
+            tuple[torch.device, int | float], tuple[torch.Tensor, ...]
+        ] = {}
 
     def clear(self) -> None:
         self._lut.clear()
@@ -127,6 +201,7 @@ class Exl3CheckpointBytes:
     group_width: int
     vision_replicated_bytes: int = 0
     draft_confidence_head_bytes: int = 0
+    draft_validation_error: str | None = None
 
     @property
     def backbone_non_moe_bytes(self) -> int:
@@ -204,6 +279,8 @@ class Exl3CheckpointBytes:
         )
         if not include_dspark:
             return backbone
+        if self.draft_validation_error is not None:
+            raise ValueError(self.draft_validation_error)
 
         main_sharded = world_size > 1 and self.hidden_size % (world_size * 64) == 0
         main_bytes = (
@@ -242,6 +319,44 @@ def is_exl3_quantization(quant: object) -> bool:
     return isinstance(quant, dict) and quant.get("quant_method") == "exl3"
 
 
+def _validate_exl3_avg_bits(value: object) -> float:
+    """Validate ``quantization_config.avg_bits`` fallback metadata fail-closed."""
+    min_bits = float(min(EXL3_EXPERT_BITS))
+    max_bits = float(max(EXL3_DENSE_BITS))
+    min_half = _exl3_half_bits(min(EXL3_EXPERT_BITS), allowed=EXL3_DENSE_BITS)
+    max_half = _exl3_half_bits(max(EXL3_DENSE_BITS), allowed=EXL3_DENSE_BITS)
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(
+            f"DeepSeek V4.1 EXL3 avg_bits must be a finite number in [{min_bits}, {max_bits}]; "
+            f"got {value!r}"
+        )
+    if isinstance(value, numbers.Integral):
+        iv = int(value)
+        if iv * 2 < min_half or iv * 2 > max_half:
+            raise ValueError(
+                f"DeepSeek V4.1 EXL3 avg_bits must be a finite number in [{min_bits}, {max_bits}]; "
+                f"got {value!r}"
+            )
+        return float(iv)
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < min_bits or parsed > max_bits:
+        raise ValueError(
+            f"DeepSeek V4.1 EXL3 avg_bits must be a finite number in [{min_bits}, {max_bits}]; "
+            f"got {value!r}"
+        )
+    return parsed
+
+
+def _validate_exl3_mtp_bits(value: object) -> int | float:
+    """Validate ``quantization_config.mtp_bits`` fallback metadata fail-closed."""
+    try:
+        return _normalize_exl3_bits(value, allowed=EXL3_EXPERT_BITS)
+    except ValueError as exc:
+        raise ValueError(
+            f"DeepSeek V4.1 EXL3 mtp_bits must be one of {EXL3_EXPERT_BITS}; got {value!r}"
+        ) from exc
+
+
 def validate_exl3_quantization(quant: object) -> None:
     """Validate DeepSeek V4.1 EXL3 checkpoint quantization metadata fail-closed."""
     if not is_exl3_quantization(quant):
@@ -257,6 +372,10 @@ def validate_exl3_quantization(quant: object) -> None:
         raise ValueError(
             f"unsupported DeepSeek V4.1 EXL3 out_scales setting: {out_scales!r}"
         )
+    if quant.get("avg_bits") is not None:
+        _validate_exl3_avg_bits(quant["avg_bits"])
+    if quant.get("mtp_bits") is not None:
+        _validate_exl3_mtp_bits(quant["mtp_bits"])
 
 
 def validate_mul1_sentinel(value: torch.Tensor | int, *, name: str) -> None:
@@ -341,18 +460,29 @@ def hadamard_128_matrix(
 
 def _tile_index_tables(
     device: torch.device,
-    bits: int,
+    bits: int | float,
     *,
     cache: Exl3DequantCache | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    key = (device, bits)
+    canonical = _normalize_exl3_bits(bits, allowed=EXL3_DENSE_BITS)
+    key = (device, canonical)
     if cache is not None:
         cached = cache._tile_indices.get(key)
         if cached is not None:
             return cached
-    width = 8 * bits
+    half_bits = _exl3_half_bits(canonical, allowed=EXL3_DENSE_BITS)
+    width = 4 * half_bits
     idx = torch.arange(256, device=device, dtype=torch.int64)
-    end_bit = (idx + 257) * bits
+    if half_bits % 2 == 1:
+        # ExLlamaV3 half-bit tiles alternate KA bits on even indices and KA+1 bits on odd indices.
+        ka = half_bits // 2
+        pair = idx >> 1
+        end_bit = (
+            torch.where((idx & 1) == 0, pair * half_bits + ka, (pair + 1) * half_bits)
+            + 128 * half_bits
+        )
+    else:
+        end_bit = (idx + 257) * int(canonical)
     start_bit = end_bit - 16
     first_word = (start_bit // 32) % width
     last_word = ((end_bit - 1) // 32) % width
@@ -376,25 +506,22 @@ def dequantize_mul1_tiles(
     lut: torch.Tensor | None = None,
     cache: Exl3DequantCache | None = None,
 ) -> torch.Tensor:
-    """Decode ``[K/16, N/16, 16*bits]`` int16 EXL3 MUL1 tiles to FP32 ``[K, N]``."""
+    """Decode ``[K/16, N/16, 8*half_bits]`` int16 EXL3 MUL1 tiles to FP32 ``[K, N]``."""
     if trellis.ndim != 3 or trellis.dtype != torch.int16:
         raise ValueError(
-            f"EXL3 trellis must be 3D int16 [K/16, N/16, 16*bits], got {trellis.dtype} {tuple(trellis.shape)}"
+            f"EXL3 trellis must be 3D int16 [K/16, N/16, 8*half_bits], got {trellis.dtype} {tuple(trellis.shape)}"
         )
     k_tiles, n_tiles, tile_i16 = trellis.shape
-    if tile_i16 <= 0 or tile_i16 % 16 != 0:
-        raise ValueError(
-            f"EXL3 trellis tile width must be a positive multiple of 16, got {tile_i16}"
-        )
-    bits = tile_i16 // 16
-    if bits not in EXL3_DENSE_BITS:
-        raise ValueError(f"unsupported EXL3 MUL1 bitrate {bits}; expected 1..8")
+    bits = _exl3_bits_from_tile_i16(
+        int(tile_i16), allowed=EXL3_DENSE_BITS, name="EXL3 trellis"
+    )
+    half_bits = _exl3_half_bits(bits, allowed=EXL3_DENSE_BITS)
     device = trellis.device
     table = mul1_codebook_lut(device, cache=cache) if lut is None else lut
     first_word, last_word, shift, k_local, n_local = _tile_index_tables(
         device, bits, cache=cache
     )
-    width = 8 * bits
+    width = 4 * half_bits
     words = (
         trellis.contiguous()
         .view(torch.uint16)
@@ -448,7 +575,7 @@ def dequantize_mul1_linear(
     if mul1 is not None:
         validate_mul1_sentinel(mul1, name=name or "exl3.linear")
     if trellis.ndim != 3 or trellis.dtype != torch.int16:
-        raise ValueError(f"{name}: expected int16 [K/16, N/16, 16*bits] trellis")
+        raise ValueError(f"{name}: expected int16 [K/16, N/16, 8*half_bits] trellis")
     k_tiles, n_tiles, _ = trellis.shape
     k_dim, n_dim = k_tiles * 16, n_tiles * 16
     if k_dim % EXL3_HADAMARD_BLOCK_SIZE != 0 or n_dim % EXL3_HADAMARD_BLOCK_SIZE != 0:
@@ -515,6 +642,8 @@ def expected_exl3_linear_shape(config, prefix: str) -> tuple[int, int] | None:
         return (head_dim, hidden)
     if suffix == "attn.wq_b":
         return (num_heads * head_dim, q_lora)
+    if suffix == "attn.wo_a":
+        return (o_groups * o_rank, num_heads * head_dim // o_groups)
     if suffix == "attn.wo_b":
         return (hidden, o_groups * o_rank)
     if suffix.startswith("attn.wo_a.slice."):
@@ -560,7 +689,64 @@ def _validate_expected_exl3_shape(
         )
 
 
+def _loader_manifest_names(loader):
+    fn = getattr(loader, "_manifest_names", None)
+    if callable(fn):
+        return fn()
+    manifest = getattr(loader, "manifest", None)
+    tensors = None if manifest is None else getattr(manifest, "tensors", None)
+    if tensors is not None:
+        return tensors
+    return loader._sources
+
+
+def _has_sliced_wo_a(loader, attn_prefix: str, names) -> bool:
+    cached = getattr(loader, "_wo_a_sliced_prefixes", None)
+    if cached is not None and names is getattr(loader, "_all_names", None):
+        return attn_prefix in cached
+    slice_prefix = f"{attn_prefix}.wo_a.slice."
+    return any(k.startswith(slice_prefix) for k in names)
+
+
+def _validate_exl3_representation_exclusivity(
+    loader,
+    prefix: str,
+) -> None:
+    """Reject conflicting dense ``.weight`` + EXL3 companions or competing sliced/unsliced ``wo_a`` tensors."""
+    names = _loader_manifest_names(loader)
+    exl3_keys = tuple(
+        f"{prefix}.{suffix}"
+        for suffix in ("trellis", "suh", "svh", "mul1")
+        if f"{prefix}.{suffix}" in names
+    )
+    if f"{prefix}.weight" in names and exl3_keys:
+        raise ValueError(
+            f"{prefix}: conflicting dense {prefix}.weight and EXL3 tensor(s) "
+            f"({", ".join(exl3_keys)}) on the same projection"
+        )
+    if prefix.endswith(".attn.wo_a"):
+        attn_prefix = prefix[: -len(".wo_a")]
+        if _has_sliced_wo_a(loader, attn_prefix, names):
+            raise ValueError(
+                f"{prefix}: conflicting unsliced {prefix}.* and sliced "
+                f"({prefix}.slice.*) representations on the same attention layer"
+            )
+    elif ".attn.wo_a.slice." in prefix:
+        wo_a_prefix = prefix.split(".slice.", 1)[0]
+        unsliced = tuple(
+            f"{wo_a_prefix}.{suffix}"
+            for suffix in ("weight", "scale", "trellis", "suh", "svh", "mul1")
+            if f"{wo_a_prefix}.{suffix}" in names
+        )
+        if unsliced:
+            raise ValueError(
+                f"{wo_a_prefix}: conflicting sliced ({wo_a_prefix}.slice.*) and unsliced "
+                f"({", ".join(unsliced)}) representations on the same attention layer"
+            )
+
+
 def _inspect_exl3_linear_sources(loader, prefix: str):
+    _validate_exl3_representation_exclusivity(loader, prefix)
     keys = (f"{prefix}.trellis", f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.mul1")
     missing = [k for k in keys if k not in loader._sources]
     if missing:
@@ -571,8 +757,9 @@ def _inspect_exl3_linear_sources(loader, prefix: str):
             f"{prefix}.trellis: expected 3D int16, got {trellis_src.dtype} {tuple(trellis_src.shape)}"
         )
     k_tiles, n_tiles, tile_i16 = trellis_src.shape
-    if tile_i16 <= 0 or tile_i16 % 16 != 0 or (tile_i16 // 16) not in EXL3_DENSE_BITS:
-        raise ValueError(f"{prefix}.trellis: invalid tile width {tile_i16}")
+    _exl3_bits_from_tile_i16(
+        int(tile_i16), allowed=EXL3_DENSE_BITS, name=f"{prefix}.trellis"
+    )
     k_dim, n_dim = k_tiles * 16, n_tiles * 16
     if k_dim % EXL3_HADAMARD_BLOCK_SIZE != 0 or n_dim % EXL3_HADAMARD_BLOCK_SIZE != 0:
         raise ValueError(
@@ -792,6 +979,173 @@ def quantize_mul1_source_to_mxfp8_blocks(
     return values, scales, 1, 32
 
 
+_FP8_E4M3_MAX = 448.0
+
+
+def _quantize_fp32_to_mxfp8_blocks(
+    chunk_f32: torch.Tensor, *, name: str = "EXL3 dense weight"
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D FP32 ``[rows, cols]`` chunk (``cols % 32 == 0``) directly to ``(1, 32)`` MXFP8.
+
+    Uses the same UE8M0 power-of-two scale law as ``b12x.quantization.mxfp8.quantize_mxfp8_rows_torch``
+    while avoiding intermediate BF16 double-rounding for FP16/FP32 inputs and supporting any
+    32-column-aligned width.
+    """
+    if not bool(torch.isfinite(chunk_f32).all()):
+        raise ValueError(
+            f"{name}: floating-point weight contains non-finite (NaN or Inf) values"
+        )
+    rows, cols = chunk_f32.shape
+    chunks = cols // 32
+    blocked = chunk_f32.reshape(rows, chunks, 32)
+    max_abs = blocked.abs().amax(dim=-1)
+    safe = torch.where(
+        max_abs > 0,
+        max_abs / _FP8_E4M3_MAX,
+        torch.ones_like(max_abs),
+    )
+    exponent = torch.ceil(torch.log2(safe)).clamp(-127, 127)
+    scale_u8 = (exponent + 127).to(torch.uint8)
+    scale = torch.ldexp(torch.ones_like(max_abs), exponent.to(torch.int32))
+    quant = (blocked / scale.unsqueeze(-1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+    values_fp8 = quant.to(torch.float8_e4m3fn).reshape(rows, cols)
+    return values_fp8, scale_u8
+
+
+@torch.no_grad()
+def quantize_float_source_to_mxfp8_blocks(
+    loader,
+    prefix: str,
+    *,
+    rows: tuple[int, int] | None = None,
+    columns: tuple[int, int] | Sequence[tuple[int, int]] | None = None,
+    pad: bool = False,
+    temporary: bool = True,
+    k_alignment: int = 128,
+    chunk_n: int = _DEFAULT_CHUNK_N,
+    expected_shape: tuple[int, int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+    """Quantize an unquantized floating-point ``.weight`` slice (or sequence of column slices) to ``(1, 32)`` MXFP8.
+
+    Returns ``(values_fp8, scales_u8, 1, 32)`` matching ``BlockFP8WeightLoader._dense_blocks`` so
+    ``load_linear``, ``load_linear_group``, and ``load_linear_columns`` (such as FP16 ``engram.wkv``)
+    consume it without downstream changes. Quantizes directly through FP32 without BF16 double-rounding.
+    """
+    loader._require_open()
+    _validate_exl3_representation_exclusivity(loader, prefix)
+    names = _loader_manifest_names(loader)
+    if f"{prefix}.scale" in names:
+        raise ValueError(
+            f"{prefix}: conflicting floating-point {prefix}.weight and {prefix}.scale on the same projection"
+        )
+    weight_key = f"{prefix}.weight"
+    if weight_key not in loader._sources:
+        raise ValueError(f"{prefix}: missing floating-point weight tensor {weight_key}")
+    weight_src = loader._sources[weight_key]
+    if len(weight_src.shape) != 2 or weight_src.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError(
+            f"{weight_key}: expected 2D float16/bfloat16/float32 weight, "
+            f"got {weight_src.dtype} {tuple(weight_src.shape)}"
+        )
+    if chunk_n <= 0:
+        raise ValueError("chunk_n must be positive")
+
+    n_dim, k_dim = int(weight_src.shape[0]), int(weight_src.shape[1])
+    _validate_expected_exl3_shape(loader, prefix, n_dim, k_dim, expected_shape)
+
+    r0, r1 = _aligned_range(rows, max(n_dim, rows[1]) if pad and rows else n_dim, 1)
+    if columns is None:
+        col_ranges: tuple[tuple[int, int], ...] = (_aligned_range(None, k_dim, 32),)
+        multi_slice = False
+    elif (
+        isinstance(columns, tuple)
+        and len(columns) == 2
+        and isinstance(columns[0], int)
+        and isinstance(columns[1], int)
+    ):
+        col_ranges = (
+            _aligned_range(
+                columns, max(k_dim, columns[1]) if pad else k_dim, 32
+            ),
+        )
+        multi_slice = False
+    else:
+        raw_ranges = tuple(columns)
+        if not raw_ranges:
+            raise ValueError(f"{prefix}: expected at least one column range")
+        if pad:
+            raise ValueError(f"{prefix}: pad=True is not supported with multiple column ranges")
+        col_ranges = tuple(_aligned_range(rng, k_dim, 32) for rng in raw_ranges)
+        multi_slice = True
+
+    out_rows = r1 - r0
+    out_cols = sum(c1 - c0 for c0, c1 in col_ranges)
+    allocate = torch.empty if temporary or out_cols % k_alignment else persistent_empty
+    values = allocate(
+        (out_rows, out_cols), dtype=torch.float8_e4m3fn, device=loader.device
+    )
+    scales = torch.empty(
+        (out_rows, out_cols // 32), dtype=torch.uint8, device=loader.device
+    )
+
+    nr = max(0, min(r1, n_dim) - r0)
+    if not multi_slice:
+        c0, c1 = col_ranges[0]
+        nc = max(0, min(c1, k_dim) - c0)
+        if nr != out_rows or nc != out_cols:
+            values.zero_()
+            scales.fill_(127)
+        if nr == 0 or nc == 0:
+            return values, scales, 1, 32
+        if nc % 32 != 0:
+            raise ValueError(
+                f"{weight_key}: valid column span {nc} must be divisible by 32 for MXFP8 quantization"
+            )
+        valid_ranges: tuple[tuple[int, int], ...] = ((c0, c0 + nc),)
+        valid_cols = nc
+    else:
+        if nr != out_rows:
+            values.zero_()
+            scales.fill_(127)
+        if nr == 0 or out_cols == 0:
+            return values, scales, 1, 32
+        valid_ranges = col_ranges
+        valid_cols = out_cols
+
+    for cn0 in range(r0, r0 + nr, chunk_n):
+        cn1 = min(cn0 + chunk_n, r0 + nr)
+        raw_chunk = torch.empty(
+            (cn1 - cn0, valid_cols), dtype=weight_src.dtype, device=loader.device
+        )
+        cursor = 0
+        for sc0, sc1 in valid_ranges:
+            width = sc1 - sc0
+            loader._copy(
+                raw_chunk[:, cursor : cursor + width],
+                weight_src[cn0:cn1, sc0:sc1],
+                numeric=False,
+            )
+            cursor += width
+        loader._session.flush()
+        chunk_f32 = (
+            raw_chunk
+            if raw_chunk.dtype == torch.float32
+            else raw_chunk.to(torch.float32)
+        )
+        del raw_chunk
+        q_vals, q_scales = _quantize_fp32_to_mxfp8_blocks(chunk_f32, name=weight_key)
+        del chunk_f32
+        values[cn0 - r0 : cn1 - r0, :valid_cols].copy_(q_vals)
+        scales[cn0 - r0 : cn1 - r0, : valid_cols // 32].copy_(q_scales)
+        del q_vals, q_scales
+
+    return values, scales, 1, 32
+
+
 @torch.no_grad()
 def load_exl3_attention_output(
     loader, prefix: str, groups: tuple[int, int], *, pad: bool = False
@@ -804,6 +1158,29 @@ def load_exl3_attention_output(
     o_groups = int(text["o_groups"])
     o_rank = int(text["o_lora_rank"])
     group_width = int(text["num_attention_heads"]) * int(text["head_dim"]) // o_groups
+    names = _loader_manifest_names(loader)
+    unsliced_wo_a = [
+        f"{prefix}.wo_a.{suffix}"
+        for suffix in ("weight", "scale", "trellis", "suh", "svh", "mul1")
+        if f"{prefix}.wo_a.{suffix}" in names
+    ]
+    if unsliced_wo_a:
+        raise ValueError(
+            f"{prefix}.wo_a: conflicting sliced ({prefix}.wo_a.slice.*) and unsliced "
+            f"({", ".join(unsliced_wo_a)}) representations on the same attention layer"
+        )
+    for grp in range(o_groups):
+        slice_prefix = f"{prefix}.wo_a.slice.{grp}"
+        slice_exl3 = [
+            f"{slice_prefix}.{suffix}"
+            for suffix in ("trellis", "suh", "svh", "mul1")
+            if f"{slice_prefix}.{suffix}" in names
+        ]
+        if f"{slice_prefix}.weight" in names and slice_exl3:
+            raise ValueError(
+                f"{slice_prefix}: conflicting dense {slice_prefix}.weight and EXL3 tensor(s) "
+                f"({", ".join(slice_exl3)}) on the same projection"
+            )
     g0, g1 = groups
     if g0 < 0 or g1 <= g0 or g0 % o_rank != 0 or g1 % o_rank != 0:
         raise ValueError(
@@ -831,12 +1208,36 @@ def load_exl3_attention_output(
         r_start = idx * o_rank
         r_stop = r_start + o_rank
         if grp < o_groups:
-            vals, sc, _, _ = quantize_mul1_source_to_mxfp8_blocks(
-                loader,
-                f"{prefix}.wo_a.slice.{grp}",
-                temporary=True,
-                expected_shape=(o_rank, group_width),
-            )
+            slice_prefix = f"{prefix}.wo_a.slice.{grp}"
+            if hasattr(loader, "_dense_blocks"):
+                vals, sc, ra, ca = loader._dense_blocks(slice_prefix, temporary=True)
+                loader._session.flush()
+                if (ra, ca) != (1, 32):
+                    sc = sc.repeat_interleave(ra, dim=0).repeat_interleave(ca // 32, dim=1)
+            elif (
+                f"{slice_prefix}.weight" in loader._sources
+                and f"{slice_prefix}.scale" not in names
+                and loader._sources[f"{slice_prefix}.weight"].dtype
+                in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                vals, sc, _, _ = quantize_float_source_to_mxfp8_blocks(
+                    loader,
+                    slice_prefix,
+                    temporary=True,
+                    expected_shape=(o_rank, group_width),
+                )
+            else:
+                vals, sc, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+                    loader,
+                    slice_prefix,
+                    temporary=True,
+                    expected_shape=(o_rank, group_width),
+                )
+            if tuple(vals.shape) != (o_rank, group_width):
+                raise ValueError(
+                    f"{slice_prefix}: expected slice shape {(o_rank, group_width)}, "
+                    f"got {tuple(vals.shape)}"
+                )
             a[r_start:r_stop].copy_(vals)
             sa[r_start:r_stop].copy_(sc)
             del vals, sc
@@ -844,14 +1245,40 @@ def load_exl3_attention_output(
             a[r_start:r_stop].zero_()
             sa[r_start:r_stop].fill_(127)
 
-    b, sb, _, _ = quantize_mul1_source_to_mxfp8_blocks(
-        loader,
-        f"{prefix}.wo_b",
-        columns=groups,
-        pad=pad,
-        temporary=False,
-        expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
-    )
+    wo_b_prefix = f"{prefix}.wo_b"
+    if hasattr(loader, "_dense_blocks"):
+        b, sb, rb, cb = loader._dense_blocks(
+            wo_b_prefix,
+            columns=groups,
+            pad=pad,
+            temporary=False,
+        )
+        loader._session.flush()
+        if (rb, cb) != (1, 32):
+            sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
+    elif (
+        f"{wo_b_prefix}.weight" in loader._sources
+        and f"{wo_b_prefix}.scale" not in names
+        and loader._sources[f"{wo_b_prefix}.weight"].dtype
+        in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        b, sb, _, _ = quantize_float_source_to_mxfp8_blocks(
+            loader,
+            wo_b_prefix,
+            columns=groups,
+            pad=pad,
+            temporary=False,
+            expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
+        )
+    else:
+        b, sb, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+            loader,
+            wo_b_prefix,
+            columns=groups,
+            pad=pad,
+            temporary=False,
+            expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
+        )
     return wo_projection.pack_weights(
         a,
         sa.view(torch.float8_e8m0fnu),
@@ -880,6 +1307,7 @@ def load_exl3_mul1_experts(
 ):
     """Load uniform per-layer EXL3 MUL1 routed experts directly into ``b12x.moe.fused_moe`` without requantization."""
     from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.trellis_codebooks import trellis_uniform_rate_byte
 
     loader._require_open()
     prefixes = tuple(prefixes)
@@ -921,10 +1349,15 @@ def load_exl3_mul1_experts(
     )
 
     # Fail-closed validation of presence, shapes, dtypes, and uniform bitrate across every expert/projection.
-    layer_bits: int | None = None
+    names = _loader_manifest_names(loader)
+    layer_bits: int | float | None = None
     for exp_idx, prefix in enumerate(prefixes):
         for proj in ("w1", "w3", "w2"):
             base = f"{prefix}.{proj}"
+            if f"{base}.weight" in names:
+                raise ValueError(
+                    f"{base}: conflicting dense {base}.weight and EXL3 expert tensors on the same projection"
+                )
             for suffix in ("trellis", "suh", "svh", "mul1"):
                 key = f"{base}.{suffix}"
                 if key not in loader._sources:
@@ -938,13 +1371,9 @@ def load_exl3_mul1_experts(
                     f"{base}.trellis: expected 3D int16, got {t_src.dtype} {tuple(t_src.shape)}"
                 )
             tile_i16 = int(t_src.shape[2])
-            if tile_i16 <= 0 or tile_i16 % 16 != 0:
-                raise ValueError(f"{base}.trellis: invalid tile width {tile_i16}")
-            bits = tile_i16 // 16
-            if bits not in EXL3_EXPERT_BITS:
-                raise ValueError(
-                    f"{base}.trellis: unsupported EXL3 expert bitrate K{bits}; expected 2..6"
-                )
+            bits = _exl3_bits_from_tile_i16(
+                tile_i16, allowed=EXL3_EXPERT_BITS, name=f"{base}.trellis"
+            )
             if layer_bits is None:
                 layer_bits = bits
             elif bits != layer_bits:
@@ -976,7 +1405,8 @@ def load_exl3_mul1_experts(
                 )
 
     assert layer_bits is not None
-    tile_i16 = 16 * layer_bits
+    half_bits = _exl3_half_bits(layer_bits, allowed=EXL3_EXPERT_BITS)
+    tile_i16 = 8 * half_bits
 
     with phase(
         loader.progress, f"Load EXL3 MUL1 K{layer_bits} experts ({layer_label})"
@@ -1116,9 +1546,11 @@ def load_exl3_mul1_experts(
             del g_buf, u_buf, d_buf, sent_buf, slot_chunk
 
         codes = codes_i16.view(torch.uint8).reshape(
-            slots, num_experts * 3 * hidden_tiles * 64 * layer_bits
+            slots, num_experts * 3 * hidden_tiles * 32 * half_bits
         )
-        rate = torch.tensor([(layer_bits << 4) | layer_bits], dtype=torch.uint8)
+        rate = torch.tensor(
+            [trellis_uniform_rate_byte(layer_bits)], dtype=torch.uint8
+        )
 
         trellis_cfg = moe.TrellisConfig.from_dict(
             {
@@ -1192,63 +1624,221 @@ def load_exl3_mul1_experts(
     return prepared
 
 
+_EXL3_BACKBONE_EXPERT_TRELLIS_RE = re.compile(
+    r"\Alayers\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\.trellis\Z"
+)
+_EXL3_DRAFT_EXPERT_TRELLIS_RE = re.compile(
+    r"\Amtp\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\.trellis\Z"
+)
+
+
+def _inspect_component_exl3_layer_bits(
+    entries_by_layer: dict[int, list[tuple[Path, str, str]]],
+    expected_layers: int,
+    *,
+    label: str,
+    hidden_size: int | None = None,
+    intermediate_size: int | None = None,
+) -> list[int | float | None] | None:
+    """Validate every locally available expert trellis header for one component (backbone or draft).
+
+    Preserves exact bitrates for every layer with at least one locally available shard even when
+    other shards are absent in a partial cache (setting absent layers to ``None``). Returns
+    ``None`` only when no local shard exists for any layer of the component. Raises ``ValueError``
+    fail-closed when any locally available header has invalid dtype (not ``I16``), invalid 3D
+    tile geometry, unsupported bitrate, or mixed bitrates within a layer.
+    """
+    if expected_layers <= 0:
+        return []
+    shard_entries: dict[Path, list[tuple[int, str, str]]] = {}
+    for layer in range(expected_layers):
+        for shard_path, proj, key in entries_by_layer.get(layer, ()):
+            if shard_path.is_file():
+                shard_entries.setdefault(shard_path, []).append((layer, proj, key))
+    if not shard_entries:
+        return None
+
+    from safetensors import SafetensorError, safe_open
+
+    hidden_tiles = None if hidden_size is None else hidden_size // 16
+    inter_tiles = None if intermediate_size is None else intermediate_size // 16
+
+    layer_bits: list[int | float | None] = [None] * expected_layers
+    for shard_path, items in shard_entries.items():
+        try:
+            fh_ctx = safe_open(str(shard_path), framework="pt", device="cpu")
+        except (SafetensorError, OSError) as exc:
+            raise ValueError(
+                f"{label}: failed to open EXL3 safetensors shard {shard_path.name}: {exc}"
+            ) from exc
+        with fh_ctx as fh:
+            for layer, proj, key in items:
+                try:
+                    sl = fh.get_slice(key)
+                except (SafetensorError, KeyError, IndexError) as exc:
+                    raise ValueError(
+                        f"{key}: failed to read EXL3 header from {shard_path.name}: {exc}"
+                    ) from exc
+                dtype = sl.get_dtype()
+                if dtype != "I16":
+                    raise ValueError(
+                        f"{key}: expected I16 EXL3 trellis dtype, got {dtype}"
+                    )
+                shape = tuple(int(d) for d in sl.get_shape())
+                if len(shape) != 3:
+                    raise ValueError(
+                        f"{key}: expected 3D EXL3 trellis shape, got {shape}"
+                    )
+                if hidden_tiles is not None and inter_tiles is not None:
+                    expected_grid = (
+                        (hidden_tiles, inter_tiles)
+                        if proj in ("w1", "w3")
+                        else (inter_tiles, hidden_tiles)
+                    )
+                    if (shape[0], shape[1]) != expected_grid:
+                        raise ValueError(
+                            f"{key}: expected EXL3 tile grid {expected_grid}, "
+                            f"got {(shape[0], shape[1])}"
+                        )
+                bits = _exl3_bits_from_tile_i16(
+                    shape[2], allowed=EXL3_EXPERT_BITS, name=key
+                )
+                prev = layer_bits[layer]
+                if prev is None:
+                    layer_bits[layer] = bits
+                elif prev != bits:
+                    raise ValueError(
+                        f"{label}.{layer}: mixed-bitrate EXL3 routed expert layer is unsupported "
+                        f"(found K{prev} and K{bits} at {key})"
+                    )
+    return layer_bits
+
+
 def _inspect_local_exl3_layer_bits(
-    metadata: Path, num_layers: int, draft_layers: int
-) -> tuple[list[int] | None, list[int] | None]:
-    """Read exact per-layer EXL3 expert bitrates from local safetensors headers when available."""
+    metadata: Path,
+    num_layers: int,
+    draft_layers: int,
+    *,
+    hidden_size: int | None = None,
+    intermediate_size: int | None = None,
+    num_experts: int | None = None,
+    draft_experts: int | None = None,
+) -> tuple[list[int | float | None] | None, list[int | float | None] | None, str | None]:
+    """Read and validate exact per-layer EXL3 expert bitrates from local safetensors headers.
+
+    Supports indexed (``model.safetensors.index.json``) and single-file (``model.safetensors``)
+    checkpoints, including partial local caches. Backbone and draft headers are inspected
+    independently: invalid or mixed backbone headers raise immediately, while invalid, mixed,
+    or corrupt draft-only headers preserve the exact backbone bitrates and return the draft
+    validation error message.
+    """
+    backbone_entries: dict[int, list[tuple[Path, str, str]]] = {}
+    draft_entries: dict[int, list[tuple[Path, str, str]]] = {}
+
     index_path = metadata / "model.safetensors.index.json"
-    if not index_path.is_file():
-        return None, None
+    single_path = metadata / "model.safetensors"
+    if index_path.is_file():
+        try:
+            index = json.loads(index_path.read_text())
+        except (OSError, ValueError):
+            return None, None, None
+        weight_map = index.get("weight_map")
+        if not isinstance(weight_map, dict):
+            return None, None, None
+        def _record_key(shard_path: Path, key: str) -> None:
+            m = _EXL3_BACKBONE_EXPERT_TRELLIS_RE.fullmatch(key)
+            if m is not None:
+                layer = int(m.group(1))
+                expert_idx = int(m.group(2))
+                if (
+                    m.group(1) == str(layer)
+                    and m.group(2) == str(expert_idx)
+                    and 0 <= layer < num_layers
+                    and (num_experts is None or 0 <= expert_idx < num_experts)
+                ):
+                    backbone_entries.setdefault(layer, []).append(
+                        (shard_path, m.group(3), key)
+                    )
+                return
+            m = _EXL3_DRAFT_EXPERT_TRELLIS_RE.fullmatch(key)
+            if m is not None:
+                layer = int(m.group(1))
+                expert_idx = int(m.group(2))
+                if (
+                    m.group(1) == str(layer)
+                    and m.group(2) == str(expert_idx)
+                    and 0 <= layer < draft_layers
+                    and (draft_experts is None or 0 <= expert_idx < draft_experts)
+                ):
+                    draft_entries.setdefault(layer, []).append(
+                        (shard_path, m.group(3), key)
+                    )
+
+        for key, shard in weight_map.items():
+            if not isinstance(key, str) or not isinstance(shard, str):
+                continue
+            _record_key(metadata / shard, key)
+    elif single_path.is_file():
+        from safetensors import SafetensorError, safe_open
+
+        try:
+            fh_ctx = safe_open(str(single_path), framework="pt", device="cpu")
+        except (SafetensorError, OSError) as exc:
+            raise ValueError(
+                f"failed to open EXL3 safetensors file {single_path.name}: {exc}"
+            ) from exc
+        with fh_ctx as fh:
+            for key in fh.keys():
+                m = _EXL3_BACKBONE_EXPERT_TRELLIS_RE.fullmatch(key)
+                if m is not None:
+                    layer = int(m.group(1))
+                    expert_idx = int(m.group(2))
+                    if (
+                        m.group(1) == str(layer)
+                        and m.group(2) == str(expert_idx)
+                        and 0 <= layer < num_layers
+                        and (num_experts is None or 0 <= expert_idx < num_experts)
+                    ):
+                        backbone_entries.setdefault(layer, []).append(
+                            (single_path, m.group(3), key)
+                        )
+                    continue
+                m = _EXL3_DRAFT_EXPERT_TRELLIS_RE.fullmatch(key)
+                if m is not None:
+                    layer = int(m.group(1))
+                    expert_idx = int(m.group(2))
+                    if (
+                        m.group(1) == str(layer)
+                        and m.group(2) == str(expert_idx)
+                        and 0 <= layer < draft_layers
+                        and (draft_experts is None or 0 <= expert_idx < draft_experts)
+                    ):
+                        draft_entries.setdefault(layer, []).append(
+                            (single_path, m.group(3), key)
+                        )
+    else:
+        return None, None, None
+
+    backbone_bits = _inspect_component_exl3_layer_bits(
+        backbone_entries,
+        num_layers,
+        label="layers",
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+    )
+    draft_bits: list[int | float | None] | None = None
+    draft_error: str | None = None
     try:
-        index = json.loads(index_path.read_text())
-    except (OSError, ValueError):
-        return None, None
-    weight_map = index.get("weight_map")
-    if not isinstance(weight_map, dict):
-        return None, None
-
-    from safetensors import safe_open
-
-    shard_keys: dict[str, list[tuple[bool, int, str]]] = {}
-    for layer in range(num_layers):
-        key = f"layers.{layer}.ffn.experts.0.w1.trellis"
-        shard = weight_map.get(key)
-        if not isinstance(shard, str):
-            return None, None
-        shard_path = metadata / shard
-        if not shard_path.is_file():
-            return None, None
-        shard_keys.setdefault(str(shard_path), []).append((False, layer, key))
-
-    mtp_complete = True
-    for layer in range(draft_layers):
-        key = f"mtp.{layer}.ffn.experts.0.w1.trellis"
-        shard = weight_map.get(key)
-        if not isinstance(shard, str) or not (metadata / shard).is_file():
-            mtp_complete = False
-            break
-        shard_keys.setdefault(str(metadata / shard), []).append((True, layer, key))
-
-    backbone_bits = [0] * num_layers
-    draft_bits: list[int] | None = [0] * draft_layers if mtp_complete else None
-    try:
-        for shard_path, entries in shard_keys.items():
-            with safe_open(shard_path, framework="pt", device="cpu") as fh:
-                for is_draft, layer, key in entries:
-                    if is_draft and draft_bits is None:
-                        continue
-                    shape = fh.get_slice(key).get_shape()
-                    if len(shape) != 3 or shape[2] % 16 != 0:
-                        return None, None
-                    bits = int(shape[2]) // 16
-                    if is_draft:
-                        assert draft_bits is not None
-                        draft_bits[layer] = bits
-                    else:
-                        backbone_bits[layer] = bits
-    except Exception:
-        return None, None
-    return backbone_bits, draft_bits
+        draft_bits = _inspect_component_exl3_layer_bits(
+            draft_entries,
+            draft_layers,
+            label="mtp",
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+        )
+    except Exception as exc:
+        draft_error = str(exc)
+    return backbone_bits, draft_bits, draft_error
 
 
 def _vision_replicated_bytes(vision_cfg: dict | None, hidden: int) -> int:
@@ -1277,7 +1867,7 @@ def _vision_replicated_bytes(vision_cfg: dict | None, hidden: int) -> int:
 
 
 def estimate_exl3_checkpoint_bytes(
-    metadata: Path, raw_config: dict
+    metadata: Path, raw_config: dict, *, include_draft: bool = False
 ) -> Exl3CheckpointBytes:
     """Compute EXL3 resident device bytes directly from checkpoint geometry and shard headers.
 
@@ -1362,18 +1952,51 @@ def estimate_exl3_checkpoint_bytes(
         mxfp8_packed_bytes(index_heads * index_dim, q_lora) + index_heads * hidden * 2
     )
 
-    backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(
-        metadata, num_layers, draft_layers
+    backbone_bits, draft_bits, draft_error = _inspect_local_exl3_layer_bits(
+        metadata,
+        num_layers,
+        draft_layers,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        num_experts=num_experts,
+        draft_experts=draft_experts,
     )
-    if backbone_bits is not None:
+    if include_draft and draft_error is not None:
+        raise ValueError(draft_error)
+    raw_avg = quant.get("avg_bits")
+    avg_bits = 3.0 if raw_avg is None else _validate_exl3_avg_bits(raw_avg)
+    full_avg_routed_w_bytes = int(
+        round(num_layers * 3 * num_experts * hidden * inter * avg_bits / 8.0)
+    )
+    if backbone_bits is not None and all(b is not None for b in backbone_bits):
         routed_w_bytes = sum(
-            3 * num_experts * hidden * inter * b // 8 for b in backbone_bits
+            3
+            * num_experts
+            * hidden
+            * inter
+            * _exl3_half_bits(b, allowed=EXL3_EXPERT_BITS)
+            // 16
+            for b in backbone_bits
+            if b is not None
         )
+    elif backbone_bits is not None and any(b is not None for b in backbone_bits):
+        partial_routed_w_bytes = sum(
+            (
+                3
+                * num_experts
+                * hidden
+                * inter
+                * _exl3_half_bits(b, allowed=EXL3_EXPERT_BITS)
+                // 16
+            )
+            if b is not None
+            else int(round(3 * num_experts * hidden * inter * avg_bits / 8.0))
+            for b in backbone_bits
+        )
+        # Never understate below checkpoint-wide avg_bits when some layers are uncached.
+        routed_w_bytes = max(partial_routed_w_bytes, full_avg_routed_w_bytes)
     else:
-        avg_bits = float(quant.get("avg_bits", 3.0))
-        routed_w_bytes = int(
-            round(num_layers * 3 * num_experts * hidden * inter * avg_bits / 8.0)
-        )
+        routed_w_bytes = full_avg_routed_w_bytes
 
     # intermediate_rotations: [E, 3*I] fp16 (sharded across TP ranks).
     routed_inter_bytes = num_layers * num_experts * 3 * inter * 2
@@ -1399,15 +2022,40 @@ def estimate_exl3_checkpoint_bytes(
     )
     vision_replicated_bytes = _vision_replicated_bytes(vision_cfg, hidden)
 
-    if draft_bits is not None:
+    raw_mtp = quant.get("mtp_bits")
+    mtp_bits = 4 if raw_mtp is None else _validate_exl3_mtp_bits(raw_mtp)
+    mtp_half_bits = _exl3_half_bits(mtp_bits, allowed=EXL3_EXPERT_BITS)
+    full_avg_draft_w_bytes = (
+        draft_layers * 3 * draft_experts * hidden * inter * mtp_half_bits // 16
+    )
+    if draft_bits is not None and all(b is not None for b in draft_bits):
         draft_w_bytes = sum(
-            3 * draft_experts * hidden * inter * b // 8 for b in draft_bits
+            3
+            * draft_experts
+            * hidden
+            * inter
+            * _exl3_half_bits(b, allowed=EXL3_EXPERT_BITS)
+            // 16
+            for b in draft_bits
+            if b is not None
         )
+    elif draft_bits is not None and any(b is not None for b in draft_bits):
+        partial_draft_w_bytes = sum(
+            (
+                3
+                * draft_experts
+                * hidden
+                * inter
+                * _exl3_half_bits(b, allowed=EXL3_EXPERT_BITS)
+                // 16
+            )
+            if b is not None
+            else (3 * draft_experts * hidden * inter * mtp_half_bits // 16)
+            for b in draft_bits
+        )
+        draft_w_bytes = max(partial_draft_w_bytes, full_avg_draft_w_bytes)
     else:
-        mtp_bits = float(quant.get("mtp_bits", 4.0))
-        draft_w_bytes = int(
-            round(draft_layers * 3 * draft_experts * hidden * inter * mtp_bits / 8.0)
-        )
+        draft_w_bytes = full_avg_draft_w_bytes
     draft_inter_bytes = draft_layers * draft_experts * 3 * inter * 2
     draft_routed_replicated_bytes = draft_layers * (
         draft_experts * 3 * hidden * 2 + draft_experts * 4 + 8
@@ -1449,4 +2097,5 @@ def estimate_exl3_checkpoint_bytes(
         o_groups=o_groups,
         o_lora_rank=o_rank,
         group_width=group_width,
+        draft_validation_error=draft_error,
     )

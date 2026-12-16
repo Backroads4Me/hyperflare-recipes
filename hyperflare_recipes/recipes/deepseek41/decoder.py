@@ -1459,7 +1459,7 @@ class PreparedLayer:
                 num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
             self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
                 s.router.weights, s.routed, session=session, name=name + ".experts", workspace=workspace,
-                router_plan=self.router.plan)
+                router_plan=self.router.plan, prequant_mxfp8=self.split_mhc)
             if self.split_mhc:
                 ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
                 self.ffn_hc = SplitLaggedMHC(
@@ -1489,7 +1489,7 @@ class PreparedLayer:
             if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
                 rows = s.ffn_hc.normalized.shape[0]
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
-                    parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
+                    parallel_plans=(self.router.plan, self.experts.plan),
                     session=session, workspace=workspace,
                     defer_launch=(rows <= 4) or (rows > 64))
             self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
@@ -2671,8 +2671,11 @@ class PreparedLayer:
                 residual, normalized, prequant_v, prequant_s = self.ffn_hc.post_y_norm(
                     attention_output, residual, post, comb, pre_mix=attn_mix)
                 pending_ffn_hc = None
-            pending = None if self.concurrent_shared is None else self.concurrent_shared.start(normalized)
             router_logits = self.router_projection(normalized)
+            pending = (
+                None if self.concurrent_shared is None
+                else self.concurrent_shared.start(normalized, anchors=(router_logits,))
+            )
             router_kwargs = ({"num_valid_tokens": metadata.live_counts[:1]}
                              if getattr(self, "has_valid_tokens", False) else {})
             route = self.router(router_logits, image_mask=image_mask, **router_kwargs)
@@ -2718,8 +2721,11 @@ class PreparedLayer:
         next_mix = torch.empty_like(attn_mix)
         residual, post, comb, normalized = self.ffn_hc(attention_output, residual, post, comb,
             pre_mix=attn_mix, pre_out=next_mix)
-        pending = None if self.concurrent_shared is None else self.concurrent_shared.start(normalized)
         router_logits = self.router_projection(normalized)
+        pending = (
+            None if self.concurrent_shared is None
+            else self.concurrent_shared.start(normalized, anchors=(router_logits,))
+        )
         router_kwargs = ({"num_valid_tokens": metadata.live_counts[:1]}
                          if getattr(self, "has_valid_tokens", False) else {})
         route = self.router(router_logits, image_mask=image_mask, **router_kwargs)
@@ -3306,6 +3312,19 @@ class PreparedDecoder:
         self.staging_shape = None if self.window_commit is None else tuple(self.window_commit.staging.shape)
         if self.window_commit is not None:
             self.window_commit.functional()
+        table_layers = getattr(self.table_requests, "layer_ids", ())
+        self._first_engram_layer = table_layers[0] if table_layers else None
+        self.defer_l15_engram_publish = bool(
+            mode in ("decode", "verify")
+            and not self.encoder_only
+            and lookahead_inputs is None
+            and len(getattr(self.table_requests, "operations", ())) > 1
+            and self._first_engram_layer is not None
+            and 0 <= self._first_engram_layer < len(self.layers)
+            and all(layer_id > self._first_engram_layer for layer_id in table_layers[1:])
+            and not self.engram_overlaps
+            and not self.ffn_engram_overlaps
+        )
         register_finalizer(session, self.release_outputs)
 
     def _prepare_head(self, *, vocabulary_parallel, vocabulary_runtime, coordinator, session, name, workspace=None):
@@ -3393,11 +3412,17 @@ class PreparedDecoder:
         draft_ctx: torch.Tensor | None = None,
         draft_surv: torch.Tensor | None = None,
         skip_embed_prefetch: bool = False,
+        prepublished_raw_history: torch.Tensor | None = None,
     ):
         source_metadata = metadata
         if getattr(self.weights, "steering", None) is not None and getattr(metadata, "steering_scale", None) is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
-        raw_history = self.table_requests(metadata)
+        if prepublished_raw_history is not None:
+            raw_history = prepublished_raw_history
+        elif getattr(self, "defer_l15_engram_publish", False):
+            raw_history = self.table_requests.publish_first_layer(metadata)
+        else:
+            raw_history = self.table_requests(metadata)
         tokens = (metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
                   if self.vision is not None else metadata.token_ids)
         embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
@@ -3594,6 +3619,13 @@ class PreparedDecoder:
                 column = self.index_capture_layers.index(index)
                 auxiliary[:, column, :].copy_(selection[0])
             records.append(record)
+            if (
+                getattr(self, "defer_l15_engram_publish", False)
+                and index == getattr(self, "_first_engram_layer", None)
+            ):
+                self.table_requests.publish_remaining_layers(
+                    source_metadata, raw_history, dependencies=(incoming[0],),
+                )
         if self.encoder_only:
             self.encoder_boundary(incoming, pre_mix, metadata, indices)
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)

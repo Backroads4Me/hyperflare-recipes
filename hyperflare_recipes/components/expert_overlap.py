@@ -101,6 +101,7 @@ def _start_shared_expert(
     plans: list[int], activation: str, limit: float, round_silu: bool, auxiliary_stream: int,
     launch_order: int,
     encoded: list[torch.Tensor], encoding_offsets: list[int], quantizers: list[int],
+    dependencies: list[torch.Tensor],
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
@@ -114,7 +115,7 @@ def _start_shared_expert(
 @_start_shared_expert.register_fake
 def _fake_start_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                              workspace, plans, activation, limit, round_silu, auxiliary_stream, launch_order,
-                             encoded, encoding_offsets, quantizers):
+                             encoded, encoding_offsets, quantizers, dependencies):
     pass
 
 
@@ -306,6 +307,11 @@ class ConcurrentSharedExpert:
                 self.bound_encoded = refreshed
 
     def start(self, source, *, anchors=()):
+        seen: set[int] = set()
+        dep_list = [
+            tensor for tensor in anchors
+            if id(tensor) not in seen and not seen.add(id(tensor))
+        ]
         if self.outputs is None:
             outputs = [torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                        for shape, stride, dtype in self.output_layouts]
@@ -320,7 +326,8 @@ class ConcurrentSharedExpert:
             pending = PendingSharedExpert(source, outputs, workspace, encoded)
             _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
                 self.scale_kinds, outputs, workspace, self.plans, self.activation, self.limit, self.round_silu,
-                self.stream_handle, self.launch_order, encoded, self.encoding_offsets, self.quantizers)
+                self.stream_handle, self.launch_order, encoded, self.encoding_offsets, self.quantizers,
+                dep_list)
             order_barrier(source, [outputs[2]])
             for anchor in anchors:
                 order_barrier(anchor, [outputs[2]])
@@ -328,7 +335,7 @@ class ConcurrentSharedExpert:
         _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
                             self.scale_kinds, self.outputs, self.workspace, self.plans, self.activation, self.limit,
                             self.round_silu, self.stream_handle, self.launch_order,
-                            self.bound_encoded, self.encoding_offsets, self.quantizers)
+                            self.bound_encoded, self.encoding_offsets, self.quantizers, dep_list)
         order_barrier(source, [self.outputs[2]])
         for anchor in anchors:
             order_barrier(anchor, [self.outputs[2]])

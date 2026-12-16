@@ -301,11 +301,17 @@ class PreparedRound:
                 tile_masses=draft_tile_masses, name=self.name + ".proposal", **options)
             proposal.prepare()
             proposals = (proposal,)
+        row_offsets = (
+            self.metadata.recurrent.query_start_loc[:b]
+            if getattr(o.requests, "grammar_delivery", None) is not None
+            else None
+        )
         target = PreparedVocabularySoftmax(
             logits, torch.empty_like(logits, dtype=torch.float32),
             torch.empty((b, w), dtype=torch.bool, device=logits.device), o.requests, *rows, self.drafts,
             apply_filters=sampling_policy_uses_filters(RECIPE.sampling_defaults),
-            tile_masses=target_tile_masses, name=self.name + ".target", **options)
+            tile_masses=target_tile_masses, row_offsets=row_offsets,
+            name=self.name + ".target", **options)
         target.prepare()
         verify = PreparedVocabularyBlockVerification(
             self.probabilities, self.drafts, target.probabilities, o.requests, *rows,
@@ -325,6 +331,7 @@ class PreparedRound:
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
         target = PreparedSpeculativeDistributions(self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                                                  token_limits=o.inputs.query_lengths[:b],
+                                                 row_offsets=self.metadata.recurrent.query_start_loc[:b],
                                                  workspace=self.sampling_scratch["target"])
         proposals = tuple(PreparedDraftDistribution(self.draft_logits.view(b, 1, -1), *args,
             self.drafts, prefix_offset=i, seed=self.seed, offset=self.offset, sampled=self.sampled,
@@ -354,6 +361,12 @@ class PreparedRound:
         )
         commit.prepare()
         self.operations = target, proposals, verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if getattr(target, "grammar_delivery", None) is not None
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
         target.functional(session=o.session)
         for proposal in proposals:
             proposal.functional(session=o.session)
@@ -525,6 +538,28 @@ class PreparedRound:
         o, b, w = self.owner, self.batch, self.width
         target, _, verify, commit = self.operations
         metadata = self.target_metadata(slots, limits, active, before, candidates)
+        gd = getattr(target, "grammar_delivery", None)
+        cu_i32 = metadata.recurrent.query_start_loc[:b]
+        if gd is not None:
+            from ignition.components.grammar_delivery import publish_grammar_proposals
+
+            row_counts = metadata.recurrent.query_start_loc[1:b + 1] - cu_i32
+            publish_grammar_proposals(
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                cu_i32,
+                row_counts,
+                o.inputs.live_rows,
+                metadata.recurrent.num_tokens,
+                drafts,
+                o.requests.generation,
+                o.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                o.sequence,
+            )
         records = o.records()
         hidden, logits, _, _ = self.decoder(metadata, records=records)
         if self.vocabulary_parallel:
@@ -532,7 +567,13 @@ class PreparedRound:
             target_tile_masses = torch.empty(
                 (b, w, triton.cdiv(self.columns, 256)), dtype=torch.float32, device=local.device
             )
-            p, target_valid, _ = target.run(local, drafts, tile_masses=target_tile_masses, token_limits=limits)
+            p, target_valid, _ = target.run(
+                local,
+                drafts,
+                tile_masses=target_tile_masses,
+                token_limits=limits,
+                **({"row_offsets": cu_i32} if gd is not None else {}),
+            )
             acceptance = verify.run(
                 probabilities, drafts, p, valid, target_valid, token_limits=limits,
                 draft_tile_masses=draft_tile_masses, target_tile_masses=target_tile_masses,
@@ -540,7 +581,12 @@ class PreparedRound:
             committed = commit(local, acceptance=acceptance, inputs=candidates)
             return committed, hidden, records, metadata
         logits = logits.view(b, w, -1)
-        target.run(scratch['target'], logits, candidates=drafts)
+        target.run(
+            scratch['target'],
+            logits,
+            candidates=drafts,
+            **({"row_offsets": cu_i32} if gd is not None else {}),
+        )
         acceptance = verify.run(scratch['verify'], probabilities, scratch['target']['probabilities'],
             scratch['target']['valid'], drafts=drafts, draft_valid=valid)
         committed = commit(logits, acceptance=acceptance, inputs=candidates)

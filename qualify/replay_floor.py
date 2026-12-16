@@ -73,8 +73,11 @@ class ReplayCase:
         self.cache = decoders[0].qsa_states
         self.host = {name: tensor.cpu().clone() for name, tensor in model.buffers.items()}
         self.pristine_inputs = {name: tensor.clone() for name, tensor in self.host.items()}
-        self.pristine_requests = {field.name: getattr(self.requests, field.name).cpu().clone()
-                                  for field in fields(self.requests)}
+        self.pristine_requests = {
+            field.name: value.cpu().clone()
+            for field in fields(self.requests)
+            if isinstance(value := getattr(self.requests, field.name), torch.Tensor)
+        }
         self.admission = AdmissionBuffers(**{field.name: self.host[field.name]
                                             for field in fields(AdmissionBuffers)})
         self.stream = torch.cuda.Stream(device=model.device)
@@ -199,11 +202,15 @@ class ReplayCase:
         return initial
 
     def snapshot(self, cases):
+        import torch
+
         result = {}
         for slot in range(self.batch):
             result[f'hybrid.live.{slot}'] = self.state.backing[slot + 1].cpu()
         for field in fields(self.requests):
-            result['request.' + field.name] = getattr(self.requests, field.name)[:self.batch].cpu()
+            value = getattr(self.requests, field.name)
+            if isinstance(value, torch.Tensor):
+                result['request.' + field.name] = value[:self.batch].cpu()
         for index, cache in self.cache.items():
             for field in fields(cache):
                 tensor = getattr(cache, field.name)

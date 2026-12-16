@@ -168,6 +168,7 @@ jobs:
             tests/components/test_collective_plan_choice.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \
+            tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
             tests/components/test_paged_nvfp4_contracts.py \
@@ -176,8 +177,15 @@ jobs:
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_sm120_shared_components_fixes.py \
+            tests/components/test_fused_mhc_allreduce_wiring.py \
+            tests/components/test_hyperconnection_decode_pdl.py \
+            tests/components/test_image_sliding_attention.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
-            tests/components/test_tiered_moe_canonical_atoms.py
+            tests/components/test_tiered_moe_canonical_atoms.py \
+            tests/recipes/test_deepseek41_dspark.py \
+            tests/recipes/test_minimax_m3_packed_speculation.py \
+            tests/recipes/test_qwen38_bootstrap.py \
+            tests/recipes/test_qwen38_native_mxfp8_lmhead.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -209,9 +217,17 @@ jobs:
             tests/recipes/test_oneshot_allreduce_channel_sizing.py \
             tests/recipes/test_steering_aot.py \
             tests/recipes/test_deepseek4_hosts.py \
+            tests/recipes/test_deepseek41_hosts.py \
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_glm53_steering_sidecar.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py
+      - name: Run CPU Kimi draft KV layout contracts
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/recipes/test_kimi31_draft_kv_dtype.py
       - name: Run CPU external draft snapshot contracts
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -219,9 +235,12 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_gemma4.py \
+            tests/recipes/test_gemma4_functional.py \
+            tests/frontend/test_gemma4_images.py \
             tests/recipes/nemotron_h/test_config.py \
             tests/recipes/test_kimi3_preparation.py \
             tests/recipes/test_muse_spark_preparation.py \
+            tests/recipes/test_qwen4_tether.py \
             tests/recipes/test_qwen38_dense_dflash.py
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_dflash2.py -k "draft_snapshot or dflash2_geometry_import"

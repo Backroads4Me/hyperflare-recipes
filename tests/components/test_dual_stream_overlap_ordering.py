@@ -321,18 +321,25 @@ def test_glm53_moe_functional_call_anchors_router_logits(monkeypatch):
 
     lowered_ops, names, adj = _trace_storage_dag(forward)
     assert "flare::snapshot" not in lowered_ops
+    router_proj_h = names.index("flare::test_dep_read_write")
     start_h = names.index("flare::start_shared_expert")
     router_h = names.index("flare::test_moe_router_stub")
     experts_h = names.index("flare::test_moe_experts_stub")
     join_h = names.index("flare::join_shared_expert")
+    assert _has_dep_path(adj, router_proj_h, start_h)
     assert _has_dep_path(adj, start_h, router_h)
     assert _has_dep_path(adj, start_h, experts_h)
     assert _has_dep_path(adj, experts_h, join_h)
 
-    # Negative control: dropping anchors=(logits,) leaves start unordered before routing(logits).
+    # Negative control: dropping anchors=(logits,) leaves start unordered vs router_proj and routing(logits).
     orig_start = moe.concurrent_shared.start
     monkeypatch.setattr(moe.concurrent_shared, "start", lambda s, *, anchors=(): orig_start(s))
     _, names_no_logits, adj_no_logits = _trace_storage_dag(forward)
+    assert not _has_dep_path(
+        adj_no_logits,
+        names_no_logits.index("flare::test_dep_read_write"),
+        names_no_logits.index("flare::start_shared_expert"),
+    )
     assert not _has_dep_path(
         adj_no_logits,
         names_no_logits.index("flare::start_shared_expert"),
@@ -1260,3 +1267,95 @@ def test_start_compressor_chain_accepts_legacy_15_arg_arity():
             source, weights, history, meta, positions, frequencies, None,
             slots, borrowed, outputs, caches, [1], 4, 1e-6, 31, False, True,
         )
+
+
+@pytest.mark.parametrize("split_mhc", [False, True])
+def test_deepseek41_layer_orders_router_projection_before_shared_expert_start(monkeypatch, split_mhc):
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds41_decoder
+
+    layer = object.__new__(ds41_decoder.PreparedLayer)
+    layer.engram = layer.boundary = layer.post = None
+    layer.pipelined_ffn = False
+    layer.pipelined_attn = None
+    layer.pipelined_attn_hc = False
+    layer.split_mhc = split_mhc
+    layer.has_valid_tokens = False
+    layer.has_image_mask = False
+    layer.ffn_fused_mhc = None
+    layer.defer_mlp_reduce = False
+    layer.concurrent_shared = _make_shared_expert(defer_launch=True, functional=True)
+    layer.shared = None
+
+    pending_hc = SimpleNamespace(pre_out=torch.zeros((2, 4)))
+    if split_mhc:
+        layer.attention_hc = SimpleNamespace(
+            post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
+            start_sinkhorn=lambda *args, anchors=(): pending_hc,
+            finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+        )
+        layer.ffn_hc = SimpleNamespace(
+            post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
+            start_sinkhorn=lambda *args, anchors=(): pending_hc,
+            finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+        )
+    else:
+        layer.attention_hc = lambda source, **kwargs: (source, source, source, source)
+        layer.ffn_hc = lambda source, *args, **kwargs: (source, source, source, source)
+    layer.attention = lambda source, m, selected, **kwargs: (source, None, selected)
+    layer.attention_reduce = lambda source, **kwargs: source
+    layer.mlp_reduce = lambda source, **kwargs: source
+
+    def _router_proj(x):
+        out = torch.empty((2, 4), dtype=torch.bfloat16)
+        _dep_read_write(x, out)
+        return out
+
+    def _route(logits, **kw):
+        ids = torch.empty((2, 2), dtype=torch.int32)
+        weights = torch.empty((2, 2), dtype=torch.bfloat16)
+        _moe_router_stub(logits, ids, weights)
+        return SimpleNamespace(ids=ids, weights=weights, selected_logits=logits[:, :2])
+
+    def _experts(x, ids, weights, **kw):
+        out = torch.empty((2, 4), dtype=torch.bfloat16)
+        _moe_experts_stub(x, ids, weights, out)
+        return out
+
+    layer.router_projection = _router_proj
+    layer.router = _route
+    layer.experts = _experts
+
+    residual = torch.zeros((2, 4), dtype=torch.bfloat16)
+    pre_mix = torch.zeros((2, 4), dtype=torch.float32)
+    meta = SimpleNamespace(token_ids=torch.zeros(2, dtype=torch.int64))
+    selection = (torch.zeros((2, 1), dtype=torch.int32), None, None)
+
+    def forward():
+        incoming, _, _, _ = layer((residual,), pre_mix, meta, None, selection)
+        return incoming[0]
+
+    lowered_ops, names, adj = _trace_storage_dag(forward)
+    assert "flare::snapshot" not in lowered_ops
+    router_proj_h = names.index("flare::test_dep_read_write")
+    start_h = names.index("flare::start_shared_expert")
+    router_h = names.index("flare::test_moe_router_stub")
+    experts_h = names.index("flare::test_moe_experts_stub")
+    join_h = names.index("flare::join_shared_expert")
+    assert _has_dep_path(adj, router_proj_h, start_h)
+    assert _has_dep_path(adj, start_h, router_h)
+    assert _has_dep_path(adj, start_h, experts_h)
+    assert _has_dep_path(adj, experts_h, join_h)
+
+    orig_start = layer.concurrent_shared.start
+    monkeypatch.setattr(layer.concurrent_shared, "start", lambda s, *, anchors=(): orig_start(s))
+    _, names_no_anchor, adj_no_anchor = _trace_storage_dag(forward)
+    assert not _has_dep_path(
+        adj_no_anchor,
+        names_no_anchor.index("flare::test_dep_read_write"),
+        names_no_anchor.index("flare::start_shared_expert"),
+    )
+    assert not _has_dep_path(
+        adj_no_anchor,
+        names_no_anchor.index("flare::start_shared_expert"),
+        names_no_anchor.index("flare::test_moe_router_stub"),
+    )

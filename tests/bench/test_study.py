@@ -128,7 +128,11 @@ def test_private_sampling_capture_all_prefixes_and_clipping(width):
     verify.prepare()
     commit = PreparedSpeculativeStateCommit(state, verify.output, inputs, slots, epochs, live,
                                             None, None, None, rng=rng)
-    saved = {field.name: getattr(state, field.name).clone() for field in fields(state)}
+    saved = {
+        field.name: value.clone()
+        for field in fields(state)
+        if isinstance(value := getattr(state, field.name), torch.Tensor)
+    }
 
     def restore():
         for name, tensor in saved.items():

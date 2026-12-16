@@ -415,7 +415,7 @@ def test_deepseek41_split_mhc_layer_excludes_inactive_suffix_rows(monkeypatch, t
     arena = ScratchArena(device, overlap=True)
     monkeypatch.setattr(decoder.ConcurrentSharedExpert, "__init__", lambda self, shared, **kw: setattr(self, "shared", shared))
     monkeypatch.setattr(decoder.ConcurrentSharedExpert, "functional", lambda self, **kw: self)
-    monkeypatch.setattr(decoder.ConcurrentSharedExpert, "start", lambda self, x: x)
+    monkeypatch.setattr(decoder.ConcurrentSharedExpert, "start", lambda self, x, **kw: x)
     monkeypatch.setattr(decoder.ConcurrentSharedExpert, "finish", lambda self, p, dep: torch.zeros_like(dep))
 
     graph = None

@@ -38,8 +38,11 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
   `ignition.parameters` when supported, or leave them `None`.
 - Compose reusable recipe-domain groups from
   [`hyperflare_recipes/parameters.py`](../hyperflare_recipes/parameters.py):
-  - `KvCacheDtypeParameters` (`--kv-cache-dtype fp8|nvfp4`, block-16 `nvfp4_4o6k`
-    paged global KV caches on SM120/SM121 128-token-page recipes)
+  - `KvCacheDtypeParameters` (`--kv-cache-dtype fp8|nvfp4|bf16`; per-recipe
+    choices come from `supported_dtypes`, covering block-16 `nvfp4_4o6k`
+    paged global KV caches on SM120/SM121 128-token-page recipes and native
+    BF16 KV caches when a picklable `bf16_rank_costs_fn` is supplied, failing
+    closed with `UsageError` when unset)
   - `NativeDenseActivationsParameters` (`--native-dense-activations`)
   - `PackedPrefillParameters` (`--packed-prefill` / `--no-packed-prefill`,
     default off, shared `W_req = 128` text-only `TERMINAL_PREFILL` catalog)
@@ -84,8 +87,10 @@ independently without a shared model framework:
     (`ConcurrentProjectionChain`) manage auxiliary-stream forks and joins with
     explicit pending records exposed to Inductor. `ConcurrentSharedExpert(...,
     defer_launch=True)` records routed kernels before shared kernels; measure
-    both orderings in the complete model graph (DeepSeek V4.1 records shared
-    first at 1–4 rows and routed first at larger capacities, but crossovers are
+    both orderings in the complete model graph (DeepSeek V4.1 completes the
+    router projection on the main stream before forking the shared expert,
+    recording routed kernels ahead of shared kernels at 1–4 and 65–128 rows and
+    shared kernels ahead of routed kernels at 5–64 rows; crossovers are
     geometry-dependent).
   - `mhc.py` (`PreparedMHC`) supports fused post/pre hyperconnection mixing;
     `vocabulary.py` (`PreparedVocabularyProjection`) shards contiguous
@@ -105,7 +110,21 @@ independently without a shared model framework:
   [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md))
   and shared `MIXED` prompt/decode batching. `steering.py` implements
   per-request subspace steering sidecars driven by
-  `core_parameters.steering_scale` in `[0, 1]`.
+  `core_parameters.steering_scale` in `[0, 1]`. Schema v2 admits rank 1..3
+  orthonormal write bases with scalar or per-direction vector `strength` and an
+  optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
+  Projection-input reads through `pre_o_proj` are designed, not implemented.
+  `grammar_delivery.py` (`attach_recipe_grammar_delivery`,
+  `resolve_grammar_delivery`, `grammar_delivery_enabled`) sizes
+  `max_packed_rows` across recipe speculative shape catalogs and attaches
+  asynchronous in-graph grammar delivery onto `DeviceRequestState`; single-rank
+  recipes that already allocate a `ReadinessTimings` table (such as `qwen38`
+  PLE/Tether PLE and `deepseek41` Engram) reserve a disjoint `readiness_interval`
+  for grammar readiness. Pass `shard=shard` uniformly across recipe bootstraps
+  so multi-rank exports (`shard.world_size > 1`) omit
+  `Execution.grammar_delivery` (and any extra readiness interval) and stay on
+  synchronous grammar delivery, matching Helios's single-rank
+  `grammar_delivery` topology contract.
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed

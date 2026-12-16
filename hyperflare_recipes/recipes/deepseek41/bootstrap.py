@@ -52,6 +52,7 @@ from ignition.preparation.collectives import CollectivePreparation, create_roce_
 from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
+from ignition.preparation.compile_pool import worker_device_bytes_override
 from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
 from ignition.preparation.host_memory import (
     device_memory_info,
@@ -88,6 +89,10 @@ from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import PreparedDraft
 from .engram import LookaheadInputs, Tables
+from hyperflare_recipes.components.grammar_delivery import (
+    attach_recipe_grammar_delivery,
+    grammar_delivery_enabled,
+)
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
@@ -507,6 +512,27 @@ def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> i
     if batch < 1 or packed_tokens <= batch or max_drafts < 1:
         raise ValueError("packed proposal depth requires batch >= 1, packed_tokens > batch, and max_drafts >= 1")
     return min(max_drafts, packed_tokens - 1)
+
+
+@dataclass(frozen=True)
+class _DecodePolicy:
+    """Decode prologue fusion policy passed to SpeculativePreparation.
+
+    ``fuse_decode_prologue=True`` also sets the default for
+    ``early_engram_publish`` in ``PreparedPackedSpeculativeRound``.
+    """
+
+    fuse_decode_prologue: bool = True
+
+
+@dataclass(frozen=True)
+class _SpeculationPolicy:
+    """Speculation policy container read by parallel draft and packed speculation."""
+
+    decode: _DecodePolicy = _DecodePolicy()
+
+
+_SPECULATION_POLICY = _SpeculationPolicy()
 
 
 def _prepare_speculation_catalog(config, speculation, *, add, buffers,
@@ -1650,6 +1676,94 @@ def _capture_w4a8_resident_repack(
     )
 
 
+_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES = 256 << 20
+
+
+def _is_tight_integrated_preparation(device, *, is_exl3: bool, world_size: int) -> bool:
+    """True on unified-memory GPUs whose resident DeepSeek V4.1 shards need tight preparation budgets."""
+    return bool(
+        torch.cuda.get_device_properties(device).is_integrated
+        and (is_exl3 or world_size == 3)
+    )
+
+
+def _tuning_growth_scope(device, *, is_exl3: bool, world_size: int):
+    if _is_tight_integrated_preparation(device, is_exl3=is_exl3, world_size=world_size):
+        return tuning_growth_bytes_override(0)
+    return contextlib.nullcontext()
+
+
+def _compile_worker_scope(device, *, is_exl3: bool, world_size: int):
+    if _is_tight_integrated_preparation(device, is_exl3=is_exl3, world_size=world_size):
+        return worker_device_bytes_override(_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES)
+    return contextlib.nullcontext()
+
+
+def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
+    """Verify external FP8 Engram tables are indexed and readable before loading 40 EXL3 backbone layers."""
+    from ignition.preparation.checkpoint_source import source_size
+
+    cfg_file = metadata_path / "config.json"
+    if not cfg_file.is_file():
+        return
+    raw = json.loads(cfg_file.read_text())
+    text = raw.get("text_config")
+    if not isinstance(text, dict):
+        return
+    engram_layers = text.get("engram_layer_ids") or ()
+    engram_counts = text.get("engram_num_embeddings") or ()
+    if len(engram_counts) != len(engram_layers):
+        raise ValueError(
+            "DeepSeek V4.1 EXL3 config has mismatched engram_layer_ids "
+            f"({len(engram_layers)}) and engram_num_embeddings ({len(engram_counts)})"
+        )
+    if not engram_layers:
+        return
+    tensors = getattr(manifest, "tensors", None)
+    snapshot = getattr(manifest, "snapshot", None)
+    if not isinstance(tensors, Mapping):
+        return
+    missing: list[str] = []
+    for layer, raw_rows in zip(engram_layers, engram_counts, strict=True):
+        expected_rows = int(raw_rows)
+        for suffix, columns, expected_dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
+            name = f"layers.{layer}.engram.embed.{suffix}"
+            entry = tensors.get(name)
+            if entry is None:
+                missing.append(name)
+                continue
+            if (
+                tuple(entry.shape) != (expected_rows, columns)
+                or entry.dtype != expected_dtype
+            ):
+                raise ValueError(
+                    f"{name}: invalid Engram table geometry or dtype "
+                    f"(expected {expected_dtype} {(expected_rows, columns)}, "
+                    f"got {entry.dtype} {tuple(entry.shape)})"
+                )
+            if snapshot is not None:
+                shard_path = Path(snapshot) / entry.shard
+                try:
+                    shard_bytes = int(source_size(shard_path))
+                except (OSError, KeyError):
+                    missing.append(f"{name} (shard {entry.shard})")
+                    continue
+                offset = getattr(entry, "offset", None)
+                needed = expected_rows * columns
+                if offset is not None and int(offset) + needed > shard_bytes:
+                    raise ValueError(
+                        f"{name}: Engram table payload exceeds shard {entry.shard} size "
+                        f"({int(offset) + needed} > {shard_bytes})"
+                    )
+    if missing:
+        raise ValueError(
+            "DeepSeek V4.1 EXL3 checkpoint is missing required Engram table tensor(s): "
+            f"{", ".join(missing)}; merge and index the external FP8 Engram shards "
+            "(for example model-00047-of-00048.safetensors and model-00048-of-00048.safetensors "
+            "from the matching DeepSeek-V4.1-Flash base checkpoint) into the snapshot before exporting"
+        )
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -1700,6 +1814,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             raise ValueError(
                 "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
             )
+        _preflight_exl3_engram_tables(metadata_path, manifest)
     tmx_source = (
         None
         if is_exl3
@@ -1822,9 +1937,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
     frame = torch.zeros(1, dtype=torch.int32, device=device)
+    grammar_readiness = grammar_delivery_enabled(shard=shard)
     tables = Tables.prepare(manifest, weights.config, tokens=max(config.prefill_chunk_size, config.decode_tokens),
         device=device, sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate, progress=progress,
-        shard=shard, lcm_shards=lcm_shards)
+        shard=shard, lcm_shards=lcm_shards, extra_readiness_intervals=int(grammar_readiness))
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
@@ -1852,6 +1968,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         admission = AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(
+            requests, config, completion,
+            timings=tables.timings if grammar_readiness else None,
+            readiness_interval=len(tables.geometry.layer_ids) if grammar_readiness else None,
+            shard=shard,
+        )
         verification_samples = (
             slots * max(config.speculative_widths)
             if config.packed_verification else config.decode_tokens
@@ -1977,7 +2099,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     None if config.is_dfly2 else PreparedMarkov,
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
-                logit_offset=1 if config.is_dfly2 else 0)
+                logit_offset=1 if config.is_dfly2 else 0,
+                logprob_single_exchange=True,
+                policy=_SPECULATION_POLICY)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
@@ -2060,6 +2184,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
                             input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
                             validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
+                            fuse_decode_prologue=(mode == "decode"),
                             )
                         ctx_factory = (
                             (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
@@ -2164,13 +2289,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        growth_scope = (
-            tuning_growth_bytes_override(0)
-            if (
-                weights.config.is_exl3
-                and torch.cuda.get_device_properties(device).is_integrated
-            )
-            else contextlib.nullcontext()
+        growth_scope = _tuning_growth_scope(
+            device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
         )
         with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(), growth_scope:
             tuning = session.tune(show_progress=progress is not None and rank == 0,
@@ -2185,11 +2305,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
         arena.release_preparation()
         release_unused()
-        graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
-            pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
-            progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
-            materialize=materialize, warmup_storage=core_storage,
-            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+        compile_scope = _compile_worker_scope(
+            device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
+        )
+        with compile_scope:
+            graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
+                pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
+                progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
+                materialize=materialize, warmup_storage=core_storage,
+                compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
         repack_tuning_graphs = None
         repack_tuned_bindings = None
         repack_scratch = None
@@ -2218,7 +2342,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             tuned_bindings=repack_tuned_bindings,
             repack_flag=repack_needed,
         )
-    except Exception:
+    except BaseException:
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         tiered.close()
         raise
     finally:
@@ -2305,6 +2431,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges()),
         export_events=tables.events(),
+        grammar_delivery=grammar_delivery,
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,

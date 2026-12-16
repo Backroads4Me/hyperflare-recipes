@@ -3,6 +3,7 @@
 
 """Serialized expert candidates share bounded scratch and exact routing inputs."""
 
+import os
 from types import SimpleNamespace
 import weakref
 
@@ -400,3 +401,286 @@ def test_a4_prefill_terms_reaches_execution_invocation_only_and_validates(monkey
                 session=session, name=name, workspace=err_arena, **call_kw,
             )
         assert len(materialize_calls) == before_calls
+
+
+@pytest.mark.parametrize("has_csf", [False, True])
+def test_prequant_mxfp8_tuning_binds_prequant_buffers_and_separates_invocation(monkeypatch, has_csf):
+    source = torch.zeros((5, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((5, 6), dtype=torch.int32)
+    weights = torch.zeros((5, 6), dtype=torch.float32)
+    output = torch.zeros_like(source)
+    planes = {name: torch.zeros(16, dtype=torch.uint8) for name in
+              ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale",
+               "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale")}
+    experts = SimpleNamespace(
+        num_experts=32,
+        has_csf_blocks=has_csf,
+        plan=SimpleNamespace(
+            source=SimpleNamespace(format="fp4_e8m0_k32"),
+            activation=SimpleNamespace(mode="a8", outer_scale="expert"),
+        ),
+        **planes,
+        representation=None,
+        nvfp4_csf=None,
+        _impl=SimpleNamespace(**planes, representation=None, nvfp4_csf=None),
+    )
+    arena = ScratchArena("cpu")
+    arena.reserve(256)
+    resources, requests, seen = {}, [], {}
+    session = SimpleNamespace(prepare=lambda declarations: requests.extend(declarations))
+    specs = (ScratchBufferSpec(name="workspace", shape=(32,), dtype=torch.uint8, device=torch.device("cpu")),)
+
+    monkeypatch.setattr(moe.fused_moe, "materialize_scale_templates", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        moe.fused_moe,
+        "plan_scale_expansion",
+        lambda *args, **kwargs: seen.setdefault("scale_invocation", kwargs["invocation"]) and SimpleNamespace(
+            request=lambda **kw: SimpleNamespace(**kw)
+        ),
+    )
+    monkeypatch.setattr(
+        moe.fused_moe,
+        "plan_execution",
+        lambda **kwargs: seen.setdefault("exec_invocation", kwargs["invocation"]) and SimpleNamespace(
+            scratch_specs=lambda: specs, request=lambda **kw: SimpleNamespace(**kw)
+        ),
+    )
+    monkeypatch.setattr(moe.fused_moe, "bind", lambda plan, **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(moe, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        moe_fixtures,
+        "benchmark_resource",
+        lambda session, key, factory: resources.setdefault(key, factory()),
+    )
+    if has_csf:
+        import b12x.preparation as b12x_prep
+
+        monkeypatch.setattr(b12x_prep, "capture_benchmark_call", lambda call: call)
+
+    operator = moe.PreparedRoutedExperts(
+        source, experts, ids, weights, output,
+        session=session, name="decode.layer3.experts", workspace=arena,
+        prequant_mxfp8=True,
+    )
+    arena.freeze()
+    assert operator.prequant_mxfp8_tuning is True
+    assert seen["exec_invocation"]["prequant_mxfp8"] is True
+    if has_csf:
+        assert "prequant_mxfp8" not in seen["scale_invocation"]
+        scale_state = SimpleNamespace(bind=lambda **kw: SimpleNamespace(run=lambda: None, **kw))
+        scale_call = requests[0].benchmark_call(scale_state)
+        assert scale_call.owners[-1].prequant_a_values is not None
+
+    bound_kwargs = []
+    exec_request = requests[-1]
+    candidate = SimpleNamespace(
+        scratch=SimpleNamespace(scratch_specs=lambda: specs),
+        bind=lambda **kw: bound_kwargs.append(kw) or SimpleNamespace(**kw),
+        run=lambda binding: binding.output.copy_(binding.a),
+    )
+    bench_call = exec_request.benchmark_call(candidate)
+    fixture = resources[("moe_inputs", "decode.layer3.experts")]
+    assert len(resources) == 1
+    assert fixture.prequant_a_values is not None
+    assert fixture.prequant_a_scales is not None
+    assert bound_kwargs[-1]["prequant_a_values"] is fixture.prequant_a_values
+    assert bound_kwargs[-1]["prequant_a_scales"] is fixture.prequant_a_scales
+
+    fixture.prequant_a_values.fill_(0)
+    fixture.prequant_a_scales.fill_(0)
+    bench_call.produce()
+    expected_v, expected_s = moe_fixtures.quantize_mxfp8_fixture(fixture.fixture)
+    assert torch.equal(fixture.prequant_a_values, expected_v)
+    assert torch.equal(fixture.prequant_a_scales, expected_s)
+    assert fixture.nbytes >= (
+        fixture.prequant_a_values_fixture.nbytes
+        + fixture.prequant_a_scales_fixture.nbytes
+        + fixture.prequant_a_values.nbytes
+        + fixture.prequant_a_scales.nbytes
+    )
+
+    prep_bound = []
+    prep_candidate = SimpleNamespace(
+        scratch=SimpleNamespace(scratch_specs=lambda: specs),
+        bind=lambda **kw: prep_bound.append(kw) or SimpleNamespace(**kw),
+        run=lambda binding: None,
+    )
+    exec_request.prepare_call(prep_candidate)
+    assert prep_bound[-1]["prequant_a_values"].shape == (5, 64)
+    assert prep_bound[-1]["prequant_a_values"].dtype == torch.uint8
+    assert prep_bound[-1]["prequant_a_scales"].shape == (5, 2)
+    assert prep_bound[-1]["prequant_a_scales"].dtype == torch.uint8
+    assert bool(prep_bound[-1]["prequant_a_scales"].eq(127).all())
+
+
+@pytest.mark.parametrize(
+    ("source_format", "mode"),
+    [("modelopt_nvfp4", "a4"), ("fp4_e8m0_k32", "a16")],
+)
+def test_prequant_mxfp8_tuning_ignores_non_w4a8_contracts(monkeypatch, source_format, mode):
+    source = torch.zeros((4, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 6), dtype=torch.int32)
+    weights = torch.zeros((4, 6), dtype=torch.float32)
+    output = torch.zeros_like(source)
+    planes = {name: torch.zeros(16, dtype=torch.uint8) for name in
+              ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale",
+               "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale")}
+    experts = SimpleNamespace(
+        num_experts=32,
+        has_csf_blocks=False,
+        plan=SimpleNamespace(
+            source=SimpleNamespace(format=source_format),
+            activation=SimpleNamespace(mode=mode, outer_scale="expert"),
+        ),
+        **planes,
+        representation=None,
+        nvfp4_csf=None,
+        _impl=SimpleNamespace(**planes, representation=None, nvfp4_csf=None),
+    )
+    arena = ScratchArena("cpu")
+    seen = {}
+    session = SimpleNamespace(prepare=lambda declarations: None)
+    specs = (ScratchBufferSpec(name="workspace", shape=(16,), dtype=torch.uint8, device=torch.device("cpu")),)
+    monkeypatch.setattr(moe.fused_moe, "materialize_scale_templates", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        moe.fused_moe,
+        "plan_execution",
+        lambda **kwargs: seen.setdefault("exec_invocation", kwargs["invocation"]) and SimpleNamespace(
+            scratch_specs=lambda: specs, request=lambda **kw: SimpleNamespace(**kw)
+        ),
+    )
+    monkeypatch.setattr(moe, "register_finalizer", lambda *args, **kwargs: None)
+    operator = moe.PreparedRoutedExperts(
+        source, experts, ids, weights, output,
+        session=session, name="decode.layer3.experts", workspace=arena,
+        prequant_mxfp8=True,
+    )
+    assert operator.prequant_mxfp8_tuning is False
+    assert "prequant_mxfp8" not in seen["exec_invocation"]
+
+    with pytest.raises(ValueError, match="prequant_mxfp8 cannot be combined"):
+        moe.PreparedRoutedExperts(
+            source, experts, ids, weights, output,
+            session=session, name="decode.layer3.bad", workspace=arena,
+            a_scales=torch.full((4, 2), 127, dtype=torch.uint8),
+            prequant_mxfp8=True,
+        )
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not moe.fused_moe.is_supported(),
+    reason="requires an explicitly assigned CUDA device and fused_moe support",
+)
+@torch.no_grad()
+def test_prequant_mxfp8_fixture_matches_b12x_and_tunes_without_quant_penalty_cuda():
+    from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    sample = torch.randn((8, 5120), generator=gen, dtype=torch.bfloat16).to(device)
+    sample[1].zero_()
+    sample[2, :32].zero_()
+    sample[3, :32] = torch.tensor(600.0, dtype=torch.bfloat16, device=device)
+    sample[4, :32] = torch.tensor(-1e-6, dtype=torch.bfloat16, device=device)
+    values_fix, scales_fix = moe_fixtures.quantize_mxfp8_fixture(sample)
+    values_cute = torch.empty((8, 5120), dtype=torch.uint8, device=device)
+    scales_cute = torch.empty((8, 5120 // 32), dtype=torch.uint8, device=device)
+    scales_mma = torch.empty(128 * (5120 // 32), dtype=torch.uint8, device=device)
+    quantize_mxfp8_rows_cute(sample, values_cute, scales_cute, scales_mma, expected_m=8)
+    torch.cuda.synchronize()
+    assert torch.equal(values_fix, values_cute)
+    assert torch.equal(scales_fix, scales_cute)
+
+    hidden, inter, num_experts, tokens, top_k = 5120, 576, 32, 8, 6
+    w_gen = torch.Generator(device="cpu").manual_seed(999)
+    w13 = torch.randint(0, 256, (num_experts, 2 * inter, hidden // 2), generator=w_gen, dtype=torch.uint8).to(device)
+    w2 = torch.randint(0, 256, (num_experts, hidden, inter // 2), generator=w_gen, dtype=torch.uint8).to(device)
+    s13 = torch.randint(118, 122, (num_experts, 2 * inter, hidden // 32), generator=w_gen, dtype=torch.uint8).to(device)
+    s2 = torch.randint(118, 122, (num_experts, hidden, inter // 32), generator=w_gen, dtype=torch.uint8).to(device)
+    wplan = moe.fused_moe.plan_weights(
+        source=moe.fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+        activation=moe.fused_moe.ActivationSpec(
+            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16, swiglu_limit=10.0,
+        ),
+        geometry=moe.fused_moe.MoEGeometry(
+            num_experts=num_experts, hidden_size=hidden, intermediate_size=inter,
+        ),
+    )
+    experts = moe.fused_moe.prepare_weights(
+        plan=wplan,
+        weights=moe.fused_moe.PackedWeights(
+            w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
+            w13_global_scales=torch.ones(num_experts, dtype=torch.float32, device=device),
+            w2_global_scales=torch.ones(num_experts, dtype=torch.float32, device=device),
+        ),
+    )
+    arena = ScratchArena(device, overlap=True)
+    src = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+    rt = moe.RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k)
+    out = torch.zeros_like(src)
+    with RecordedPreparationSession(
+        device=device, checkpoint="prequant-w4a8-tuning-test",
+        workload_schema="w4a8-prequant-m8", numerical_policy="checkpoint", compile_workers=4,
+    ) as session:
+        session.register_scratch(arena)
+        op = moe.PreparedRoutedExperts(
+            src, experts, rt.ids, rt.weights, out,
+            session=session, name="decode.experts", workspace=arena, prequant_mxfp8=True,
+        )
+        assert op.prequant_mxfp8_tuning is True
+        op.functional(session=session)
+        session.tune(show_progress=False)
+        arena.release_preparation()
+        state = op.plan._prepared.state
+        cfg = state.config
+        print(
+            f"tuned prequant_mxfp8=True: backend={cfg.backend} tile_n={cfg.micro_fc1_tile_n} "
+            f"stg={cfg.micro_fc1_pipeline_stages} fq={cfg.compact_fuse_input_quantization} "
+            f"accepts_prequant_mxfp8={op.accepts_prequant_mxfp8}"
+        )
+        # Verify fq=False compact micro skips the standalone quantizer when prequant buffers are bound.
+        if getattr(state, "compact_launches", None) is not None and not cfg.compact_fuse_input_quantization:
+            assert op.accepts_prequant_mxfp8 is True
+            quant_calls = []
+            orig_quant = state.compact_launches.quantize
+            try:
+                object.__setattr__(
+                    state.compact_launches,
+                    "quantize",
+                    lambda *a, **kw: quant_calls.append(1) or orig_quant(*a, **kw),
+                )
+            except Exception:
+                quant_calls = None
+            if quant_calls is not None:
+                try:
+                    bench_resources = {}
+                    bench_session = SimpleNamespace(
+                        benchmark_resource=lambda key, factory: bench_resources.setdefault(key, factory()),
+                    )
+                    scratch = torch.empty(
+                        state.scratch.scratch_specs()[0].nbytes, dtype=torch.uint8, device=device,
+                    )
+                    prequant_call = moe_fixtures.benchmark_call(
+                        state, source=src, experts=experts, top_k=top_k, session=bench_session,
+                        name="verify.prequant", workspace=scratch,
+                        allocate_router=moe.RouterScratch.allocate, router_plan=None,
+                        precision=op.precision, output_template=out, prequant_mxfp8=True,
+                    )
+                    prequant_call.produce()
+                    prequant_call.run()
+                    torch.cuda.synchronize()
+                    assert quant_calls == []
+                    ref_call = moe_fixtures.benchmark_call(
+                        state, source=src, experts=experts, top_k=top_k, session=bench_session,
+                        name="verify.standalone", workspace=scratch,
+                        allocate_router=moe.RouterScratch.allocate, router_plan=None,
+                        precision=op.precision, output_template=out, prequant_mxfp8=False,
+                    )
+                    ref_call.produce()
+                    ref_call.run()
+                    torch.cuda.synchronize()
+                    assert quant_calls == [1]
+                    assert torch.equal(prequant_call.output, ref_call.output)
+                finally:
+                    object.__setattr__(state.compact_launches, "quantize", orig_quant)

@@ -3,15 +3,18 @@
 ## `gemma4`
 
 - **Checkpoints and topology:** TP1, TP2, or TP4, 262,144-token context,
-  128-token pages, text-only (no vision), default concurrency 4 (max 64),
-  4,096-token prefill chunks, `--prompt-logprobs`, and
+  128-token pages, default concurrency 4 (max 64), 4,096-token prefill chunks,
+  `--prompt-logprobs`, and
   `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)`:
-  - BF16 (`google/`): `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b` (14.9 GiB),
-    `gemma-4-12b` (22.3 GiB), `gemma-4-26b-a4b` (48.1 GiB), `gemma-4-31b`
-    (58.3 GiB).
-  - NVFP4: `gemma-4-e4b-nvfp4` (`unsloth/`, 7.6 GiB), `gemma-4-12b-nvfp4`
-    (`unsloth/`, 8.7 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB),
-    `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB).
+  - Vision enabled by default (`--image-concurrency` up to `max_concurrency`,
+    or `--language-model-only` to drop the vision tower and reclaim KV capacity):
+    `gemma-4-26b-a4b` (48.1 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB),
+    `gemma-4-31b` (58.3 GiB), `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB).
+  - Text-only by default (16-layer clipped-linear `E2B`/`E4B` and unified `12B`
+    vision towers are not yet parameterized; `--image-concurrency` is rejected):
+    `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b` (14.9 GiB), `gemma-4-e4b-nvfp4`
+    (`unsloth/`, 7.6 GiB), `gemma-4-12b` (22.3 GiB), `gemma-4-12b-nvfp4`
+    (`unsloth/`, 8.7 GiB).
 - **Speculation:** Rectangular verification defaulting to 5 drafts (max 7) with
   `google/gemma-4-*-it-assistant` (pinned in
   `hyperflare_recipes/recipes/gemma4/config.py`, or local `assistant/`
@@ -22,10 +25,16 @@
   rather than publisher-bundled templates (see
   [sampling and frontend assets](../model-development.md#sampling-and-frontend-assets)).
 - **Flags and sliding KV storage:** Non-shared sliding-window layers store
-  history in fixed-size per-continuation circular FP8 E4M3 rings (`405 MiB`/row
-  on 31B TP1), keeping paged KV storage global-only. `--packed-prefill` and
-  `--mixed-prefill` are rejected with circular sliding-window KV;
-  `--native-dense-activations` remains available.
+  history in fixed-size per-continuation circular rings (`405 MiB`/row in FP8
+  E4M3 or `810 MiB`/row in BF16 on 31B TP1), keeping paged KV storage
+  global-only (`5 MiB`/page in FP8 E4M3 or `10 MiB`/page in BF16 on 31B TP1).
+  `--kv-cache-dtype {fp8,bf16}` selects FP8 E4M3 (default) or native 16-bit
+  BF16 KV storage, avoiding FP8 KV quantization error at 2× KV byte cost and
+  reducing fixed-memory paged-KV token and snapshot-slot capacity by ~51%
+  (on 31B NVFP4 TP1 at ~62.8 GiB cache: `6,108` pages / `781,824` tokens /
+  `75` snapshot slots in BF16 vs `12,544` / `1,605,632` / `154` in FP8).
+  `--packed-prefill` and `--mixed-prefill` are rejected with circular
+  sliding-window KV; `--native-dense-activations` remains available.
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.

@@ -110,7 +110,7 @@ def test_native_vision_handoff_append_epoch_validation_and_completion(compiled):
     try:
         features.arena.fill_(7)
         requests_before = {
-            name: value.clone() for name, value in vars(requests).items()
+            name: value.clone() for name, value in vars(requests).items() if isinstance(value, torch.Tensor)
         }
         features.feature_slot.fill_(1)
         inputs.vision_slot.fill_(2)
