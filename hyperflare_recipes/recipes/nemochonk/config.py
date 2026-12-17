@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from hyperflare_recipes.components.pixtral_vision_sm103 import PixtralVisionConfig
+
 PAGE_TOKENS = 64
 FP8_MQA_ROW_BYTES = 528
 INDEX_RECORD_BYTES = 132
@@ -17,6 +19,19 @@ CLAMPED_RELU2_LIMIT = 16.0
 VOCAB_SIZE = 262144
 NUM_RESIDUAL_STREAMS = 3
 WIDE_RESIDUAL_MAX_FORGET = 0.1
+
+# Vision encoder serving defaults (14x14 patches, 2x2 merge, 1540 px max edge -> 12,100 patches).
+VISION_PATCH_SIZE = 14
+VISION_SPATIAL_MERGE_SIZE = 2
+VISION_PATCH_FEATURES = 3 * VISION_PATCH_SIZE * VISION_PATCH_SIZE  # 588
+VISION_PATCHES_PER_FEATURE = VISION_SPATIAL_MERGE_SIZE * VISION_SPATIAL_MERGE_SIZE  # 4
+VISION_MAX_IMAGE_SIZE = 1540
+VISION_MAX_GRID = VISION_MAX_IMAGE_SIZE // VISION_PATCH_SIZE  # 110
+VISION_PATCH_CAPACITIES = (256, 1024, 4096, 12100)
+VISION_FEATURES_PER_REQUEST = 12100  # Up to 4 max-res 1540x1540 images (or more smaller images)
+VISION_MAX_IMAGES = 16
+VISION_IMAGE_MEAN = (0.48145466, 0.4578275, 0.40821073)
+VISION_IMAGE_STD = (0.26862954, 0.26130258, 0.27577711)
 
 BlockKind = Literal["M", "-", "ME", "*E"]
 
@@ -102,6 +117,8 @@ class ModelConfig:
     mtp_fp8_kv_cache: bool
     # Parsed occupied blocks
     layers: tuple[LayerSpec, ...]
+    # Optional Pixtral vision encoder + patch merger + adapter geometry
+    vision: PixtralVisionConfig | None = None
 
     @property
     def conv_dim(self) -> int:
@@ -175,6 +192,12 @@ class ModelConfig:
         if bias_space not in ("logit", "score"):
             raise ValueError(f"Unsupported router_bias_space: {bias_space!r}")
 
+        vision_cfg = (
+            PixtralVisionConfig.from_params(raw)
+            if isinstance(raw.get("vision_encoder"), dict)
+            else None
+        )
+
         return cls(
             dim=int(raw["dim"]),
             hidden_dim=int(raw["hidden_dim"]),
@@ -217,4 +240,5 @@ class ModelConfig:
             mtp_dsa_topk=int(mtp_dsa["topk"]),
             mtp_fp8_kv_cache=bool(mtp_dsa["fp8_kv_cache"]),
             layers=tuple(specs),
+            vision=vision_cfg,
         )

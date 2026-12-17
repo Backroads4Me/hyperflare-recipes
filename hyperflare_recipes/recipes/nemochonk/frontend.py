@@ -10,7 +10,15 @@ from typing import Any
 
 from tokenizers import Tokenizer
 
-from .config import VOCAB_SIZE
+from .config import (
+    VISION_IMAGE_MEAN,
+    VISION_IMAGE_STD,
+    VISION_MAX_IMAGE_SIZE,
+    VISION_PATCH_SIZE,
+    VISION_SPATIAL_MERGE_SIZE,
+    VOCAB_SIZE,
+    ModelConfig,
+)
 from .tokenizer import NUM_SPECIAL_TOKENS, load_tekken, validate_tekken_metadata
 
 CHAT_TEMPLATE_PATH = (
@@ -20,12 +28,19 @@ EOS_TOKEN_ID = 2
 _STANDARD_SPECIAL_TOKENS = frozenset({"<unk>", "<s>", "</s>", "<pad>"})
 
 
-def prepare_frontend(snapshot: str | Path) -> dict[str, Any]:
+def prepare_frontend(
+    snapshot: str | Path,
+    *,
+    vision: bool = False,
+    model_config: ModelConfig | None = None,
+) -> dict[str, Any]:
     """Validate ``tekken.json`` and return Helios ``FrontendSettings`` metadata.
 
     NemoChonk checkpoints distribute tokenizer definitions in ``tekken.json``
     rather than ``tokenizer_config.json``, so frontend tokenizer settings are
-    derived directly from validated Tekken v15 control tokens.
+    derived directly from validated Tekken v15 control tokens. When ``vision``
+    is enabled, validates ``tekken.json["image"]`` against ``params.json`` and
+    emits Helios's native ``pixtral`` image processor settings.
     """
     data = load_tekken(snapshot)
     _, _, _, ordered_special = validate_tekken_metadata(
@@ -39,7 +54,7 @@ def prepare_frontend(snapshot: str | Path) -> dict[str, Any]:
         if token_str not in _STANDARD_SPECIAL_TOKENS
         and not token_str.startswith("<SPECIAL_")
     ]
-    return {
+    settings: dict[str, Any] = {
         "tokenizer": {
             "bos_token": "<s>",
             "eos_token": "</s>",
@@ -49,6 +64,33 @@ def prepare_frontend(snapshot: str | Path) -> dict[str, Any]:
         },
         "eos_token_ids": [EOS_TOKEN_ID],
     }
+    if vision:
+        cfg = model_config if model_config is not None else ModelConfig.load(snapshot)
+        vcfg = cfg.vision
+        if vcfg is None:
+            raise ValueError("NemoChonk vision frontend requested but params.json lacks vision_encoder")
+        image_meta = data.get("image")
+        if isinstance(image_meta, dict):
+            if int(image_meta.get("image_patch_size", vcfg.patch_size)) != vcfg.patch_size:
+                raise ValueError("tekken.json image_patch_size disagrees with params.json vision_encoder")
+            if int(image_meta.get("max_image_size", vcfg.max_image_size)) != vcfg.max_image_size:
+                raise ValueError("tekken.json max_image_size disagrees with params.json vision_encoder")
+            if int(image_meta.get("spatial_merge_size", vcfg.spatial_merge_size)) != vcfg.spatial_merge_size:
+                raise ValueError("tekken.json spatial_merge_size disagrees with params.json vision_encoder")
+        settings["image"] = {
+            "pixtral": {
+                "patch_size": vcfg.patch_size,
+                "spatial_merge_size": vcfg.spatial_merge_size,
+                "max_image_size": vcfg.max_image_size,
+                "image_mean": list(VISION_IMAGE_MEAN),
+                "image_std": list(VISION_IMAGE_STD),
+                "image_token_id": vcfg.image_token_id,
+                "image_break_token_id": vcfg.image_break_token_id,
+                "image_end_token_id": vcfg.image_end_token_id,
+                "image_token": "[IMG]",
+            }
+        }
+    return settings
 
 
 def runtime_assets(

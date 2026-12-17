@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import (
@@ -20,6 +22,7 @@ from ignition.parameters import (
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
+    VisionParameters,
     param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
@@ -36,6 +39,13 @@ from hyperflare_recipes.parameters import (
 #   MTP row 59,853,568 B / page 580,864 B.
 _NANO_GRAPH_BYTES = 4096 << 20
 _FLASH_GRAPH_BYTES = 6144 << 20
+# Vision tower + upload/scratch VRAM and per-slot feature arena costs:
+# - Nano keeps 3.34 GB BF16 Pixtral weights on GPU (+~180 MB scratch/uploads); slot = 12100*3072*2 B.
+# - Flash stages 3.39 GB Pixtral weights from Grace host RAM (~300 MB GPU staging/scratch); slot = 12100*5632*2 B.
+_NANO_VISION_BYTES = 3_520_000_000
+_NANO_VISION_SLOT_BYTES = 12100 * 3072 * 2
+_FLASH_VISION_BYTES = 300_000_000
+_FLASH_VISION_SLOT_BYTES = 12100 * 5632 * 2
 
 
 @dataclass(frozen=True)
@@ -56,6 +66,16 @@ class NemoChonkParameters(RecipeParameters):
         default_label="auto (ram for Flash, device for Nano)",
         help="place tok_embeddings on GPU device memory or Grace mapped-host RAM (saves 2.75 GiB on Flash)",
         status_label=lambda v: f"embeddings {v}" if v != "auto" else None,
+    )
+    vision_storage: str = param(
+        "auto",
+        flag="--vision-storage",
+        choices=("auto", "device", "ram"),
+        group="memory options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="auto (ram for Flash, device for Nano)",
+        help="place Pixtral vision weights on GPU device memory or Grace mapped-host RAM (saves 3.16 GiB on Flash)",
+        status_label=lambda v: f"vision {v}" if v != "auto" else None,
     )
 
 
@@ -100,11 +120,100 @@ def usage(prepared):
     )
 
 
+_NANO_CHECKPOINT = Checkpoint(
+    alias="nemochonk-nano-95b",
+    repository="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    revision="main",
+    architecture="MistralLarge5ForCausalLM",
+    served_model_name="NemoChonk-Nano-95B-A7B-Preview",
+    stored_bytes=63_290_582_542,
+    # Text + MTP with MXFP8 quantized dense projections and uncompressed scales: ~54.7 GiB.
+    # With 6.00x lossless 1-bit CSF scales (2.919 GB -> 0.487 GB): measured 52.26 GiB on GB300;
+    # resident Pixtral vision tower (+3.34 GB) is accounted via RankCosts.vision_bytes.
+    device_bytes=58_546_000_000,
+    draft_bytes=1_878_470_656,
+    scale_compressed_device_bytes={"csf": 56_114_000_000},
+    ranks={
+        1: RankCosts(
+            28_902_144,
+            411_904,
+            _NANO_GRAPH_BYTES,
+            vision_bytes=_NANO_VISION_BYTES,
+            vision_slot_bytes=_NANO_VISION_SLOT_BYTES,
+        )
+    },
+    plain_ranks={
+        1: RankCosts(
+            28_754_176,
+            337_920,
+            _NANO_GRAPH_BYTES,
+            vision_bytes=_NANO_VISION_BYTES,
+            vision_slot_bytes=_NANO_VISION_SLOT_BYTES,
+        )
+    },
+)
+
+_FLASH_CHECKPOINT = Checkpoint(
+    alias="nemochonk-flash-422b",
+    repository="mistralai/NemoChonk-Flash-422B-A24B-Preview",
+    revision="main",
+    architecture="MistralLarge5ForCausalLM",
+    served_model_name="NemoChonk-Flash-422B-A24B-Preview",
+    stored_bytes=258_266_030_870,
+    # Text + MTP raw BF16+MXFP4 = 254.86 GB; with 5.29x lossless CSF (-10.57 GB),
+    # Grace mapped-host tok_embeddings (-2.95 GB), and Grace mapped-host vision weights
+    # (3.39 GB in host RAM, ~0.30 GB GPU staging/scratch via RankCosts.vision_bytes),
+    # device weights stay ~241.34 GB (224.8 GiB).
+    device_bytes=254_863_154_774,
+    draft_bytes=6_521_661_952,
+    scale_compressed_device_bytes={"csf": 241_340_000_000},
+    ranks={
+        1: RankCosts(
+            59_853_568,
+            580_864,
+            _FLASH_GRAPH_BYTES,
+            vision_bytes=_FLASH_VISION_BYTES,
+            vision_slot_bytes=_FLASH_VISION_SLOT_BYTES,
+        )
+    },
+    plain_ranks={
+        1: RankCosts(
+            59_705_600,
+            506_880,
+            _FLASH_GRAPH_BYTES,
+            vision_bytes=_FLASH_VISION_BYTES,
+            vision_slot_bytes=_FLASH_VISION_SLOT_BYTES,
+        )
+    },
+)
+
+
+def _match_nemochonk_metadata(metadata: Path) -> Checkpoint | None:
+    """Identify NemoChonk Nano or Flash checkpoints from Mistral ``params.json`` structure."""
+    params_path = metadata / "params.json"
+    if not params_path.is_file():
+        return None
+    try:
+        raw = json.loads(params_path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if not all(key in raw for key in ("hybrid_layer_pattern", "dsa", "gdp", "moe", "mtp", "residual")):
+        return None
+    residual = raw.get("residual")
+    if not isinstance(residual, dict) or not isinstance(residual.get("wide_residual"), dict):
+        return None
+    dim = raw.get("dim")
+    return _FLASH_CHECKPOINT if isinstance(dim, int) and dim >= 4096 else _NANO_CHECKPOINT
+
+
 RECIPE = Recipe(
     name="nemochonk",
     served_model_name="NemoChonk-Nano-95B-A7B-Preview",
     prepare=prepare,
     usage=usage,
+    match_metadata=_match_nemochonk_metadata,
     # Verified against both Nano and Flash model cards (README.md: "Recommended sampling:
     # temperature=1.0, top_p=1.0 and min_p=0.005").
     sampling_defaults=SamplingDefaults(
@@ -116,39 +225,7 @@ RECIPE = Recipe(
         presence_penalty=0.0,
         frequency_penalty=0.0,
     ),
-    checkpoints=(
-        Checkpoint(
-            alias="nemochonk-nano-95b",
-            repository="mistralai/NemoChonk-Nano-95B-A7B-Preview",
-            revision="main",
-            architecture="MistralLarge5ForCausalLM",
-            served_model_name="NemoChonk-Nano-95B-A7B-Preview",
-            stored_bytes=63_290_582_542,
-            # Text + MTP with MXFP8 quantized dense projections and uncompressed scales: ~54.7 GiB.
-            # With 6.00x lossless 1-bit CSF scales (2.919 GB -> 0.487 GB): measured 52.26 GiB on GB300.
-            device_bytes=58_546_000_000,
-            draft_bytes=1_878_470_656,
-            scale_compressed_device_bytes={"csf": 56_114_000_000},
-            ranks={1: RankCosts(28_902_144, 411_904, _NANO_GRAPH_BYTES)},
-            plain_ranks={1: RankCosts(28_754_176, 337_920, _NANO_GRAPH_BYTES)},
-        ),
-        Checkpoint(
-            alias="nemochonk-flash-422b",
-            repository="mistralai/NemoChonk-Flash-422B-A24B-Preview",
-            revision="main",
-            architecture="MistralLarge5ForCausalLM",
-            served_model_name="NemoChonk-Flash-422B-A24B-Preview",
-            stored_bytes=258_266_030_870,
-            # Text + MTP raw BF16+MXFP4 = 254.86 GB (237.36 GiB); with 5.29x lossless CSF
-            # (-10.57 GB) + Grace mapped-host tok_embeddings (-2.95 GB) = 241.34 GB (224.76 GiB),
-            # leaving ~25 GiB free on a 249.83 GiB GB300 for state pool, graphs, and 1M KV cache.
-            device_bytes=254_863_154_774,
-            draft_bytes=6_521_661_952,
-            scale_compressed_device_bytes={"csf": 241_340_000_000},
-            ranks={1: RankCosts(59_853_568, 580_864, _FLASH_GRAPH_BYTES)},
-            plain_ranks={1: RankCosts(59_705_600, 506_880, _FLASH_GRAPH_BYTES)},
-        ),
-    ),
+    checkpoints=(_NANO_CHECKPOINT, _FLASH_CHECKPOINT),
     context=1048576,
     page_tokens=64,
     verification_rows=None,
@@ -164,8 +241,29 @@ RECIPE = Recipe(
             graph_budget=32,
         ),
         prompt_logprobs=PromptLogprobsParameters(),
+        vision=VisionParameters(),
     ),
     benchmark_world_sizes=(1,),
-    ranks=MappingProxyType({1: RankCosts(28_902_144, 411_904, _NANO_GRAPH_BYTES)}),
-    plain_ranks=MappingProxyType({1: RankCosts(28_754_176, 337_920, _NANO_GRAPH_BYTES)}),
+    ranks=MappingProxyType(
+        {
+            1: RankCosts(
+                28_902_144,
+                411_904,
+                _NANO_GRAPH_BYTES,
+                vision_bytes=_NANO_VISION_BYTES,
+                vision_slot_bytes=_NANO_VISION_SLOT_BYTES,
+            )
+        }
+    ),
+    plain_ranks=MappingProxyType(
+        {
+            1: RankCosts(
+                28_754_176,
+                337_920,
+                _NANO_GRAPH_BYTES,
+                vision_bytes=_NANO_VISION_BYTES,
+                vision_slot_bytes=_NANO_VISION_SLOT_BYTES,
+            )
+        }
+    ),
 )

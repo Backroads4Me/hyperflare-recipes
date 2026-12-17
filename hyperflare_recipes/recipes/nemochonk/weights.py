@@ -21,6 +21,11 @@ from typing import Literal
 import torch
 from safetensors import safe_open
 
+from hyperflare_recipes.components.pixtral_vision_sm103 import (
+    PixtralLayerWeights,
+    PixtralVisionConfig,
+    PixtralVisionWeights,
+)
 from hyperflare_recipes.components.sm103_mxfp4_csf import (
     Sm103Mxfp4CsfPlane,
     allocate_shared_mma_scale_scratch,
@@ -138,6 +143,7 @@ class ModelWeights:
     output_weight: torch.Tensor  # BF16 [vocab, dim]
     mtp: MtpWeights | None
     scale_compression: ScaleCompression
+    vision: PixtralVisionWeights | None = None
     # Shared CuTe MMA scale scratch when using external CSF expansion (None with inline CSF).
     shared_w1_scale_phys: torch.Tensor | None = None
     shared_w1_scale_view: torch.Tensor | None = None
@@ -352,12 +358,89 @@ def _load_moe(
     return moe, raw_b, comp_b
 
 
+def _load_vision_weights(
+    reader: _ConsolidatedReader,
+    vcfg: PixtralVisionConfig,
+    *,
+    vision_storage: EmbeddingStorage,
+    core_storage=None,
+) -> PixtralVisionWeights:
+    """Load NemoChonk's 276 unquantized BF16 Pixtral vision tensors on GPU or Grace mapped host RAM."""
+    staged = vision_storage == "ram"
+
+    def place(name: str, tensor_cpu: torch.Tensor) -> torch.Tensor:
+        tensor_cpu = tensor_cpu.contiguous()
+        if tensor_cpu.dtype != torch.bfloat16:
+            raise ValueError(f"vision weight {name!r} expected BF16, got {tensor_cpu.dtype}")
+        if staged:
+            if core_storage is not None:
+                region = core_storage.host_allocate(
+                    f"vision.{name}", tuple(tensor_cpu.shape), tensor_cpu.dtype
+                )
+                region.host_view.copy_(tensor_cpu)
+                return region.device_view
+            return tensor_cpu.pin_memory()
+        return persistent_copy(tensor_cpu.to(reader.device, non_blocking=False))
+
+    def get_t(key: str) -> torch.Tensor:
+        return reader.get(key, cpu=True)
+
+    layers: list[PixtralLayerWeights] = []
+    for i in range(vcfg.num_hidden_layers):
+        p = f"vision_encoder.transformer.layers.{i}"
+        wqkv = torch.cat(
+            (
+                get_t(f"{p}.attention.wq.weight"),
+                get_t(f"{p}.attention.wk.weight"),
+                get_t(f"{p}.attention.wv.weight"),
+            ),
+            dim=0,
+        )
+        w13 = torch.cat(
+            (
+                get_t(f"{p}.feed_forward.w1.weight"),
+                get_t(f"{p}.feed_forward.w3.weight"),
+            ),
+            dim=0,
+        )
+        layers.append(
+            PixtralLayerWeights(
+                attention_norm=place(f"l{i}.attention_norm", get_t(f"{p}.attention_norm.weight")),
+                wqkv=place(f"l{i}.wqkv", wqkv),
+                wo=place(f"l{i}.wo", get_t(f"{p}.attention.wo.weight")),
+                ffn_norm=place(f"l{i}.ffn_norm", get_t(f"{p}.ffn_norm.weight")),
+                w13=place(f"l{i}.w13", w13),
+                w2=place(f"l{i}.w2", get_t(f"{p}.feed_forward.w2.weight")),
+            )
+        )
+
+    patch_conv_raw = get_t("vision_encoder.patch_conv.weight")
+    expected_conv = (vcfg.hidden_size, vcfg.num_channels, vcfg.patch_size, vcfg.patch_size)
+    if tuple(patch_conv_raw.shape) != expected_conv:
+        raise ValueError(
+            f"vision_encoder.patch_conv.weight shape {tuple(patch_conv_raw.shape)} != {expected_conv}"
+        )
+    return PixtralVisionWeights(
+        config=vcfg,
+        patch_conv=place("patch_conv", patch_conv_raw.reshape(vcfg.hidden_size, vcfg.patch_features)),
+        ln_pre=place("ln_pre", get_t("vision_encoder.ln_pre.weight")),
+        layers=tuple(layers),
+        pre_mm_projector_norm=place("pre_mm_projector_norm", get_t("pre_mm_projector_norm.weight")),
+        patch_merger=place("patch_merger", get_t("patch_merger.merging_layer.weight")),
+        adapter_w_in=place("adapter_w_in", get_t("vision_language_adapter.w_in.weight")),
+        adapter_w_out=place("adapter_w_out", get_t("vision_language_adapter.w_out.weight")),
+        staged=staged,
+    )
+
+
 def load_weights(
     snapshot: str | Path,
     device: torch.device,
     *,
     scale_compression: ScaleCompression = "csf",
     embedding_storage: EmbeddingStorage = "device",
+    vision: bool = False,
+    vision_storage: EmbeddingStorage = "device",
     mtp: bool = True,
     allocate_csf_scratch: bool = True,
     core_storage=None,
@@ -487,6 +570,15 @@ def load_weights(
                 device,
             )
 
+        vision_weights: PixtralVisionWeights | None = None
+        if vision and config.vision is not None:
+            vision_weights = _load_vision_weights(
+                reader,
+                config.vision,
+                vision_storage=vision_storage,
+                core_storage=core_storage,
+            )
+
         return ModelWeights(
             config=config,
             tok_embeddings=tok_embeddings,
@@ -496,6 +588,7 @@ def load_weights(
             output_weight=output_weight,
             mtp=mtp_weights,
             scale_compression=scale_compression,
+            vision=vision_weights,
             shared_w1_scale_phys=w1_phys,
             shared_w1_scale_view=w1_view,
             shared_w2_scale_phys=w2_phys,

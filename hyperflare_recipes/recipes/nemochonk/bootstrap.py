@@ -41,6 +41,7 @@ from ignition.components.capacity import (
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
@@ -60,7 +61,16 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from .config import ModelConfig, PAGE_TOKENS, VOCAB_SIZE
+from .config import (
+    PAGE_TOKENS,
+    VISION_FEATURES_PER_REQUEST,
+    VISION_MAX_IMAGES,
+    VISION_PATCH_CAPACITIES,
+    VISION_PATCH_FEATURES,
+    VISION_PATCHES_PER_FEATURE,
+    VOCAB_SIZE,
+    ModelConfig,
+)
 from .contract import prepare as prepare_contract
 from .decoder import DecoderScratch, PreparedNemoChonkDecoder
 from .frontend import prepare_frontend, runtime_assets
@@ -75,6 +85,7 @@ from .speculative import (
     allocate_step_metadata,
 )
 from .tokenizer import convert as convert_tekken_to_hf_tokenizer
+from .vision import PreparedNemoChonkVisionGeneration, VisionInputs
 from .weights import EmbeddingStorage, ModelWeights, ScaleCompression, load_weights
 
 _MAX_CONTEXT = 1048576
@@ -142,6 +153,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def embedding_storage(self) -> str:
         return self.parameters.embedding_storage
+
+    @property
+    def vision_storage(self) -> str:
+        return self.parameters.vision_storage
 
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
@@ -228,6 +243,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("NemoChonk expert_scale_compression must be None or 'csf'")
         if self.embedding_storage not in ("auto", "device", "ram"):
             raise ValueError("NemoChonk embedding_storage must be 'auto', 'device', or 'ram'")
+        if self.vision_storage not in ("auto", "device", "ram"):
+            raise ValueError("NemoChonk vision_storage must be 'auto', 'device', or 'ram'")
         for flag in ("stream_overlap", "compile_decoder", "use_inline_csf", "use_fused_finalize"):
             if type(getattr(self, flag)) is not bool:
                 raise TypeError(f"{flag} must be a boolean")
@@ -381,7 +398,7 @@ def _slice_mtp_scratch(full: MtpScratch, rows: int) -> MtpScratch:
 
 
 def declare_nemochonk_weights(weights: ModelWeights):
-    """Build the semantic ``WeightDeclaration`` covering NemoChonk trunk and optional MTP weights."""
+    """Build the semantic ``WeightDeclaration`` covering NemoChonk trunk, optional MTP, and vision weights."""
     components = {
         "tok_embeddings": "embedding",
         "readout_logit": "norm",
@@ -390,6 +407,8 @@ def declare_nemochonk_weights(weights: ModelWeights):
     }
     if weights.mtp is not None:
         components["mtp"] = "mtp"
+    if weights.vision is not None:
+        components["vision"] = "vision"
     return declare_weights(weights, components=components, layers=("blocks",))
 
 
@@ -412,7 +431,10 @@ def build_cache_regions(buffers: dict[str, torch.Tensor], pool: ContinuationPool
 
 
 def build_graph_signatures(
-    config: PreparationConfig, *, has_terminal_op: bool | None = None
+    config: PreparationConfig,
+    *,
+    has_terminal_op: bool | None = None,
+    vision: bool = False,
 ) -> dict[str, GraphSignature]:
     """Construct the deterministic ``GraphSignature`` catalog for ``config`` without CUDA."""
     if has_terminal_op is None:
@@ -440,6 +462,16 @@ def build_graph_signatures(
         terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_op)
     )
     signatures: dict[str, GraphSignature] = {}
+    if vision:
+        vision_fields = (*VisionInputs.__dataclass_fields__, "vision_feature_slot")
+        for cap in reversed(VISION_PATCH_CAPACITIES):
+            signatures[f"vision{cap}"] = GraphSignature(
+                "vision",
+                1,
+                cap,
+                vision_fields,
+                speculation_enabled=None,
+            )
     for enabled in graph_modes:
         suffix = "-no-mtp" if config.mtp and not enabled else ""
         mode_inputs = tuple(
@@ -459,6 +491,8 @@ def build_graph_signatures(
                         fields = tuple(
                             f for f in fields if f not in ("token_ids", "query_lengths")
                         )
+                    elif vision:
+                        fields = (*fields, "vision_token_indices", "vision_feature_slot")
                     if graph_kind == "scored_prefill":
                         fields = (*fields, "prompt_target_tokens")
                     signatures[name] = GraphSignature(
@@ -518,11 +552,38 @@ def _seed_decoder_side_streams(
     *,
     has_mxfp8: bool = False,
 ) -> None:
-    """Seed cuBLAS workspaces on every decoder side stream and FlashInfer MXFP8 cached scalars."""
+    """Seed cuBLAS side-stream workspaces and FlashInfer module-level GEMM caches outside transient storage."""
+    from flashinfer.gemm import gemm_base, mm_bf16
+
+    # Warm b12x varlen attention's cached 4-byte sink placeholder outside CoreStorage.transient().
+    try:
+        from b12x.attention._shared.contiguous.api import _attention_sink_placeholder
+
+        _attention_sink_placeholder(device.index or 0)
+    except ImportError:
+        pass
+
+    # Warm FlashInfer's BF16 GEMM backends (default workspace + cached alpha scalars) outside
+    # CoreStorage.transient() so autotuning races never pin allocations inside transient storage.
+    a_bf16 = torch.zeros((16, 128), dtype=torch.bfloat16, device=device)
+    b_bf16 = torch.zeros((128, 128), dtype=torch.bfloat16, device=device)
+    for out_dtype in (torch.bfloat16, torch.float32):
+        out_t = torch.empty((16, 128), dtype=out_dtype, device=device)
+        for backend in ("cublaslt", "cudnn", "cutlass", "cute-dsl"):
+            if backend == "cute-dsl" and out_dtype == torch.float32:
+                continue
+            kwargs = {"pdl": True} if backend == "cute-dsl" else {}
+            try:
+                mm_bf16(a_bf16, b_bf16.T, out=out_t, out_dtype=out_dtype, backend=backend, **kwargs)
+            except Exception:
+                pass
+        del out_t
+    torch.cuda.synchronize(device)
+    del a_bf16, b_bf16
+
     if has_mxfp8:
         # Warm FlashInfer's CuTe-DSL MXFP8 runners outside CoreStorage.transient() so their
         # module-level cached 4-byte alpha scalars live in persistent storage rather than transient.
-        from flashinfer.gemm import gemm_base
         from .decoder import _cd_mxfp8_runner, _ll_mxfp8_runner
 
         dev_idx = device.index or 0
@@ -569,6 +630,8 @@ def _preparation_identity(
     scale_compression: ScaleCompression,
     embedding_storage: EmbeddingStorage,
     mtp: bool,
+    vision: bool = False,
+    vision_storage: EmbeddingStorage = "device",
 ) -> str:
     payload = {
         "params": json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
@@ -577,7 +640,9 @@ def _preparation_identity(
         "scale_compression": scale_compression,
         "embedding_storage": embedding_storage,
         "mtp": mtp,
-        "contract": "nemochonk.graph-inputs.v1",
+        "vision": vision,
+        "vision_storage": vision_storage if vision else None,
+        "contract": "nemochonk.graph-inputs.v2" if vision else "nemochonk.graph-inputs.v1",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -634,6 +699,12 @@ def prepare_rank(
         "csf" if config.expert_scale_compression == "csf" else "none"
     )
     embedding_storage = resolve_embedding_storage(config.embedding_storage, model_config)
+    vision_enabled = (not config.language_model_only) and (model_config.vision is not None)
+    vision_storage = (
+        resolve_embedding_storage(config.vision_storage, model_config)
+        if vision_enabled
+        else "device"
+    )
     allocate_csf_scratch = scale_compression == "csf" and not config.use_inline_csf
 
     with phase(progress, "Load weights"), transient_storage_context(core_storage):
@@ -642,6 +713,8 @@ def prepare_rank(
             device,
             scale_compression=scale_compression,
             embedding_storage=embedding_storage,
+            vision=vision_enabled,
+            vision_storage=vision_storage,
             mtp=config.mtp,
             allocate_csf_scratch=allocate_csf_scratch,
             core_storage=core_storage,
@@ -711,6 +784,8 @@ def prepare_rank(
             scale_compression=scale_compression,
             embedding_storage=embedding_storage,
             mtp=config.mtp,
+            vision=vision_enabled,
+            vision_storage=vision_storage,
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -748,6 +823,42 @@ def prepare_rank(
             submission_sequence=sequence,
             **completion.buffers(),
         )
+
+        vision_inputs: VisionInputs | None = None
+        vision_prefill: PrefillVisionInputs | None = None
+        vision_state: VisionState | None = None
+        vision_scratch_full = None
+        vision_staging = None
+        vision_rope_tables = None
+        vision_owners: list[object] = []
+        if weights.vision is not None:
+            from hyperflare_recipes.components.pixtral_vision_sm103 import (
+                PixtralVisionScratch,
+                _PixtralStagingBuffers,
+                build_pixtral_rope2d_tables,
+            )
+
+            vision_inputs = VisionInputs.allocate(device)
+            vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+            vision_state = VisionState(
+                inputs,
+                vision_prefill,
+                requests,
+                image_token=weights.vision.config.image_token_id,
+                features=VISION_FEATURES_PER_REQUEST,
+                hidden=model_config.dim,
+                image_slots=config.image_concurrency,
+            )
+            buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
+            vision_scratch_full = PixtralVisionScratch.allocate(
+                max(VISION_PATCH_CAPACITIES), weights.vision.config, device
+            )
+            vision_staging = (
+                _PixtralStagingBuffers.allocate(weights.vision.config, device)
+                if weights.vision.staged
+                else None
+            )
+            vision_rope_tables = build_pixtral_rope2d_tables(weights.vision.config, device)
 
         from flashinfer.gemm import gemm_base
         from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes as gvr2_workspace_bytes
@@ -822,6 +933,12 @@ def prepare_rank(
             all_scratches.extend(shared_moe_scratch.zeroable_tensors())
         if prefill_mtp_scratch_full is not None:
             all_scratches.append(prefill_mtp_scratch_full)
+        if vision_scratch_full is not None:
+            all_scratches.append(vision_scratch_full)
+        if vision_staging is not None:
+            all_scratches.append(vision_staging)
+        if vision_state is not None:
+            all_scratches.extend((vision_state.arena, vision_state.generation, vision_state.count))
 
         speculation: SpeculativePreparation | None = None
         if config.mtp:
@@ -855,9 +972,12 @@ def prepare_rank(
     terminal_caps = set(
         terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_op)
     )
-    expected_signatures = build_graph_signatures(config, has_terminal_op=has_terminal_op)
+    expected_signatures = build_graph_signatures(
+        config, has_terminal_op=has_terminal_op, vision=weights.vision is not None
+    )
     graph_count = (
-        len(graph_modes)
+        (len(VISION_PATCH_CAPACITIES) if weights.vision is not None else 0)
+        + len(graph_modes)
         * (
             prefill_graph_count(config.prefill_capacities, scoring, terminal=terminal_caps)
             + 4 * len(config.batch_capacities)
@@ -882,6 +1002,37 @@ def prepare_rank(
             stage.update(advance=1)
 
         from hyperflare_recipes.components.paged_resume import PreparedResume
+
+        if weights.vision is not None:
+            assert (
+                vision_inputs is not None
+                and vision_state is not None
+                and vision_scratch_full is not None
+                and vision_rope_tables is not None
+            )
+            from hyperflare_recipes.components.pixtral_vision_sm103 import (
+                PixtralVisionMetadata,
+                PreparedPixtralVisionEncoder,
+            )
+
+            for cap in reversed(VISION_PATCH_CAPACITIES):
+                vis_name = f"vision{cap}"
+                vis_meta = PixtralVisionMetadata.allocate(cap, device)
+                encoder = PreparedPixtralVisionEncoder(
+                    weights.vision,
+                    vision_scratch_full.rows(cap),
+                    vis_meta,
+                    session=session,
+                    workspace=arena,
+                    name=vis_name,
+                    staging=vision_staging,
+                    rope_tables=vision_rope_tables,
+                )
+                vis_forward = PreparedNemoChonkVisionGeneration(
+                    encoder, vision_inputs, vision_state, completion, frame, sequence
+                )
+                add(vis_name, vis_forward, "vision")
+                vision_owners.extend((encoder, vis_forward, vis_meta))
 
         for enabled in graph_modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
@@ -952,6 +1103,11 @@ def prepare_rank(
                             shard=shard,
                             pool=pool,
                             page_tokens=PAGE_TOKENS,
+                            validate_prefill=(
+                                vision_state.validate_prefill
+                                if is_prefill and vision_state is not None
+                                else None
+                            ),
                         )
 
                         absorb = None
@@ -984,6 +1140,7 @@ def prepare_rank(
                             sample=sample,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
                             absorb=absorb,
+                            vision_state=vision_state if is_prefill else None,
                         )
                         add(name, forward, graph_kind)
 
@@ -998,8 +1155,6 @@ def prepare_rank(
                 add(name, operation, "speculative")
             decoders.extend(speculation._decoders)
             all_scratches.extend(speculation.all_scratches)
-
-        from hyperflare_recipes.components.paged_resume import PreparedResume
 
         for enabled in graph_modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
@@ -1051,18 +1206,18 @@ def prepare_rank(
     torch.cuda.empty_cache()
     if shared_gdp_ws_box[0] is not None:
         all_scratches.append(shared_gdp_ws_box[0])
+    # Seed FlashInfer module-level workspaces/scalars and decoder side-stream cuBLAS handles
+    # outside CoreStorage.transient() before autotuning races and graph capture warmups.
+    _seed_decoder_side_streams(decoders, device, core_storage, has_mxfp8=model_config.has_mxfp8_dense)
     with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage):
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        arena.release_preparation()
     torch.cuda.empty_cache()
-    arena.release_preparation()
 
     stream = torch.cuda.Stream(device=device)
     graph_pool = (
         torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
     )
-    # Seed cuBLAS workspaces on every decoder side stream inside the persistent graph pool
-    # before capture warmups so transient warmup storage never backs a cached cuBLAS handle.
-    _seed_decoder_side_streams(decoders, device, core_storage, has_mxfp8=model_config.has_mxfp8_dense)
 
     def materialize() -> None:
         if core_storage is not None:
@@ -1103,6 +1258,23 @@ def prepare_rank(
 
     cache_regions = build_cache_regions(buffers, pool)
     tokenizer = convert_tekken_to_hf_tokenizer(snapshot)
+    vision_capacity = (
+        {
+            "feature_slots": int(vision_state.arena.shape[0]),
+            "features_per_request": VISION_FEATURES_PER_REQUEST,
+            "max_images": VISION_MAX_IMAGES,
+            "patches_per_feature": VISION_PATCHES_PER_FEATURE,
+            "patch_capacities": list(VISION_PATCH_CAPACITIES),
+            "patch_features": VISION_PATCH_FEATURES,
+        }
+        if weights.vision is not None and vision_state is not None
+        else None
+    )
+    vision_input_names = (
+        (*VisionInputs.__dataclass_fields__, "vision_feature_slot")
+        if weights.vision is not None
+        else ()
+    )
     server_config: dict[str, object] = {
         "identity": identity,
         "model_id": snapshot.name,
@@ -1112,7 +1284,9 @@ def prepare_rank(
         "state_rows": state_rows,
         "snapshots": snapshots,
         "page_tokens": PAGE_TOKENS,
-        "frontend": prepare_frontend(snapshot),
+        "frontend": prepare_frontend(
+            snapshot, vision=weights.vision is not None, model_config=model_config
+        ),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
         "assets": runtime_assets(tokenizer),
         "model_contract": prepare_contract(
@@ -1123,6 +1297,11 @@ def prepare_rank(
             draft_lag=1 if config.mtp else None,
             rows=None if config.mtp else 1,
             regions=cache_regions,
+            vision=vision_capacity,
+            vision_input_names=vision_input_names,
+            image_token_id=(
+                weights.vision.config.image_token_id if weights.vision is not None else 10
+            ),
         ),
     }
     if config.mtp:
@@ -1140,6 +1319,10 @@ def prepare_rank(
     weights_bytes = _tensor_bytes(weights)
     mapped_host_bytes = (
         weights.tok_embeddings.nbytes if embedding_storage == "ram" else 0
+    ) + (
+        _tensor_bytes(weights.vision)
+        if weights.vision is not None and vision_storage == "ram"
+        else 0
     )
     kv_bytes = pages * bytes_per_page
     decoder_scratch_bytes = _tensor_bytes(*all_scratches)
@@ -1212,6 +1395,13 @@ def prepare_rank(
         graph_pool,
         session,
         speculation,
+        vision_inputs,
+        vision_prefill,
+        vision_state,
+        vision_scratch_full,
+        vision_staging,
+        vision_rope_tables,
+        vision_owners,
     )
     model_kwargs: dict[str, object] = {}
     if grammar_delivery is not None:

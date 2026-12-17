@@ -616,3 +616,117 @@ def test_step_metadata_and_gdp_span_helpers_on_cpu():
     assert step_dec.gdp_init_indices.tolist() == [7, -1]
     assert step_dec.gdp_out_indices.tolist() == [7, -1]
     assert step_dec.gdp_step_indices is None
+
+
+def test_multimodal_pixtral_contract_and_protobuf_round_trip() -> None:
+    """Multimodal NemoChonk vision signatures, contract, and Pixtral settings round-trip through Helios."""
+    from hyperflare_recipes.recipes.nemochonk.config import (
+        VISION_FEATURES_PER_REQUEST,
+        VISION_IMAGE_MEAN,
+        VISION_IMAGE_STD,
+        VISION_MAX_IMAGES,
+        VISION_MAX_IMAGE_SIZE,
+        VISION_PATCH_CAPACITIES,
+        VISION_PATCH_FEATURES,
+        VISION_PATCH_SIZE,
+        VISION_PATCHES_PER_FEATURE,
+        VISION_SPATIAL_MERGE_SIZE,
+    )
+    from hyperflare_recipes.recipes.nemochonk.vision import VisionInputs
+    from ignition.preparation.core_proto import serving
+    from ignition.preparation.runtime_core_pb2 import ModelIndex
+
+    model_cfg = _synthetic_model_config(variant="nano")
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=4,
+        prefill_chunk=512,
+        speculation=RECIPE.parameters.speculation,
+    )
+    config = PreparationConfig(parameters=params, context=4096)
+    signatures = build_graph_signatures(config, has_terminal_op=True, vision=True)
+
+    vision_graphs = [name for name, sig in signatures.items() if sig.kind == "vision"]
+    assert set(vision_graphs) == {f"vision{cap}" for cap in VISION_PATCH_CAPACITIES}
+    for name, sig in signatures.items():
+        if sig.kind in ("prefill", "terminal_prefill", "scored_prefill"):
+            assert "vision_token_indices" in sig.inputs
+            assert "vision_feature_slot" in sig.inputs
+
+    pool = ContinuationPool.for_model(model_cfg, slots=16, pages=8, device=torch.device("meta"), mtp=True)
+    buffers: dict[str, torch.Tensor] = {
+        "state_pool": pool.backing,
+        "request_pending_token": torch.empty((config.request_capacity,), dtype=torch.int64, device="meta"),
+        "draft_page_tables": torch.empty(
+            (config.request_capacity, config.context // PAGE_TOKENS), dtype=torch.int32, device="meta"
+        ),
+    }
+    regions = build_cache_regions(buffers, pool)
+    vision_capacity = {
+        "feature_slots": 4,
+        "features_per_request": VISION_FEATURES_PER_REQUEST,
+        "max_images": VISION_MAX_IMAGES,
+        "patches_per_feature": VISION_PATCHES_PER_FEATURE,
+        "patch_capacities": list(VISION_PATCH_CAPACITIES),
+        "patch_features": VISION_PATCH_FEATURES,
+    }
+    vision_input_names = (*VisionInputs.__dataclass_fields__, "vision_feature_slot")
+    contract = prepare_contract(
+        signatures,
+        buffers,
+        pool,
+        page_tokens=PAGE_TOKENS,
+        draft_lag=1,
+        rows=None,
+        regions=regions,
+        vision=vision_capacity,
+        vision_input_names=vision_input_names,
+        image_token_id=10,
+    )
+    frontend = {
+        "tokenizer": {
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "unk_token": "<unk>",
+            "pad_token": "<pad>",
+            "additional_special_tokens": {
+                "values": ["[INST]", "[/INST]", "[IMG]", "[IMG_BREAK]", "[IMG_END]", "[THINK]", "[/THINK]"]
+            },
+        },
+        "eos_token_ids": [2],
+        "image": {
+            "pixtral": {
+                "patch_size": VISION_PATCH_SIZE,
+                "spatial_merge_size": VISION_SPATIAL_MERGE_SIZE,
+                "max_image_size": VISION_MAX_IMAGE_SIZE,
+                "image_mean": list(VISION_IMAGE_MEAN),
+                "image_std": list(VISION_IMAGE_STD),
+                "image_token_id": 10,
+                "image_break_token_id": 12,
+                "image_end_token_id": 13,
+                "image_token": "[IMG]",
+            }
+        },
+    }
+    index = ModelIndex()
+    serving(
+        index,
+        {
+            "assets": {"tokenizer": {}, "chat_template": {}},
+            "frontend": frontend,
+            "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
+            "model_contract": contract,
+        },
+    )
+    assert index.frontend.image.pixtral.patch_size == 14
+    assert index.frontend.image.pixtral.spatial_merge_size == 2
+    assert index.frontend.image.pixtral.image_token_id == 10
+    assert index.frontend.image.pixtral.image_break_token_id == 12
+    assert index.frontend.image.pixtral.image_end_token_id == 13
+    mc = index.contract.model_contract
+    assert list(mc.vision.patch_capacities) == list(VISION_PATCH_CAPACITIES)
+    assert mc.vision.patch_features == 588
+    assert mc.frontend.image_preparation == contract_proto.PIXTRAL_IMAGE_PREPARATION
+    assert mc.frontend.image_layout == contract_proto.PIXTRAL_IMAGE_LAYOUT
+    assert mc.frontend.image_tokens.feature_token == 10
+
