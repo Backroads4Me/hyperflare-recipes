@@ -1,0 +1,502 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Streaming checkpoint loader and fused SM103 weight containers for NemoChonk Nano and Flash.
+
+Reads Mistral's ``consolidated.safetensors.index.json`` layer-by-layer so raw
+MXFP4 expert scales are compressed immediately via 1-bit CuTe-tile CSF
+(``Sm103Mxfp4CsfPlane``) without holding dense scale buffers across layers.
+Preserves exact checkpoint precision: MXFP8 (``weight`` + ``qscale_weight``) on
+Nano's quantized projections, pure BF16 on Flash's non-expert projections, and
+packed MXFP4 on all 512-expert routed MoE layers.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import torch
+from safetensors import safe_open
+
+from hyperflare_recipes.components.sm103_mxfp4_csf import (
+    Sm103Mxfp4CsfPlane,
+    allocate_shared_mma_scale_scratch,
+    encode_mxfp4_csf_plane,
+)
+from hyperflare_recipes.components.sm103_mxfp4_moe import pack_mxfp4_scales_to_mma
+from hyperflare_recipes.components.wide_residual import swizzled_mxfp8_scale_shape
+from ignition.preparation.core_storage import persistent_copy
+
+from .config import LayerSpec, ModelConfig
+
+ScaleCompression = Literal["csf", "none"]
+EmbeddingStorage = Literal["device", "ram"]
+
+
+@dataclass(frozen=True)
+class LinearWeight:
+    """Either a BF16 weight ``[N, K]`` or a checkpoint-exact Blackwell MXFP8 weight."""
+
+    weight: torch.Tensor  # bfloat16 [N, K] or float8_e4m3fn [N, K]
+    scale: torch.Tensor | None = None  # 1D swizzled uint8 UE8M0 for MXFP8, else None
+
+    @property
+    def is_mxfp8(self) -> bool:
+        return self.scale is not None
+
+
+@dataclass(frozen=True)
+class WideConnectionWeights:
+    read_logit: torch.Tensor
+    write_logit: torch.Tensor
+    retention_logit: torch.Tensor
+
+
+@dataclass(frozen=True)
+class GdpWeights:
+    norm: torch.Tensor
+    connection: WideConnectionWeights
+    wqkv_gate: LinearWeight  # fused [Q + K + V + Gate, dim] BF16
+    w_decay_beta: LinearWeight  # fused [H + 3*H, dim] BF16
+    conv_weight: torch.Tensor  # stacked [CONV_DIM, 4] BF16
+    a_log: torch.Tensor  # float32 [H]
+    dt_bias: torch.Tensor  # float32 [H]
+    o_norm: torch.Tensor  # bf16 [H * 64]
+    wo: LinearWeight  # [dim, H * 64] BF16
+
+
+@dataclass(frozen=True)
+class SparseMqaWeights:
+    norm: torch.Tensor
+    connection: WideConnectionWeights | None  # None for single-stream MTP
+    wqkv: LinearWeight  # fused [Q + K + V, dim] (MXFP8 on Nano, BF16 on Flash)
+    wo: LinearWeight  # [dim, Q] (MXFP8 on Nano, BF16 on Flash)
+    indexer_q_input_norm_w: torch.Tensor
+    indexer_q_input_norm_b: torch.Tensor
+    indexer_wq_b: LinearWeight  # [idx_heads * 128, dim] (MXFP8 on Nano, BF16 on Flash)
+    indexer_wk_weights: LinearWeight  # fused [128 + idx_heads, dim] BF16
+    indexer_k_norm_w: torch.Tensor
+    indexer_k_norm_b: torch.Tensor
+
+
+@dataclass(frozen=True)
+class DenseFfnWeights:
+    norm: torch.Tensor
+    connection: WideConnectionWeights
+    w1: LinearWeight  # [hidden_dim, dim]
+    w2: LinearWeight  # [dim, hidden_dim]
+
+
+@dataclass(frozen=True)
+class LatentMoEWeights:
+    ffn_norm: torch.Tensor
+    ffn_connection: WideConnectionWeights | None  # None for single-stream MTP
+    shortcut_read_logit: torch.Tensor | None  # None for MTP (single-stream)
+    shortcut_pre_norm: torch.Tensor | None  # None when shortcut_moe=False (Flash MTP)
+    down_gate: LinearWeight  # fused [latent + num_experts, dim] BF16
+    router_biases: torch.Tensor  # float32 [num_experts]
+    w1_weight: torch.Tensor  # uint8 [E, inter, latent // 2]
+    w2_weight: torch.Tensor  # uint8 [E, latent, inter // 2]
+    w1_csf: Sm103Mxfp4CsfPlane | None
+    w2_csf: Sm103Mxfp4CsfPlane | None
+    w1_scale_mma: torch.Tensor | None  # 6D CuTe view when uncompressed
+    w2_scale_mma: torch.Tensor | None
+    routed_expert_norm: torch.Tensor  # bf16 [latent]
+    routed_expert_up_proj: LinearWeight  # [dim, latent] BF16
+    shared_w1: LinearWeight  # [inter, dim]
+    shared_w2: LinearWeight  # [dim, inter]
+
+
+@dataclass(frozen=True)
+class BlockWeights:
+    spec: LayerSpec
+    gdp: GdpWeights | None = None
+    attention: SparseMqaWeights | None = None
+    dense_ffn: DenseFfnWeights | None = None
+    moe: LatentMoEWeights | None = None
+
+
+@dataclass(frozen=True)
+class MtpWeights:
+    norm_e: torch.Tensor
+    norm_h: torch.Tensor
+    linear: LinearWeight  # [dim, 2 * dim] (MXFP8 on Nano, BF16 on Flash)
+    attention: SparseMqaWeights
+    moe: LatentMoEWeights
+    norm: torch.Tensor
+
+
+@dataclass(frozen=True)
+class ModelWeights:
+    config: ModelConfig
+    tok_embeddings: torch.Tensor  # device or Grace mapped-host BF16 [vocab, dim]
+    blocks: tuple[BlockWeights, ...]
+    readout_logit: torch.Tensor
+    final_norm: torch.Tensor
+    output_weight: torch.Tensor  # BF16 [vocab, dim]
+    mtp: MtpWeights | None
+    scale_compression: ScaleCompression
+    # Shared CuTe MMA scale scratch when using external CSF expansion (None with inline CSF).
+    shared_w1_scale_phys: torch.Tensor | None = None
+    shared_w1_scale_view: torch.Tensor | None = None
+    shared_w2_scale_phys: torch.Tensor | None = None
+    shared_w2_scale_view: torch.Tensor | None = None
+    csf_raw_scale_bytes: int = 0
+    csf_compressed_scale_bytes: int = 0
+
+
+def _swizzle_ue8m0_scales(qscale_f32: torch.Tensor) -> torch.Tensor:
+    """Convert checkpoint F32 power-of-two ``[N, K//32]`` scales to 1D Blackwell 128x4 swizzled uint8."""
+    n, cols = qscale_f32.shape
+    ue8m0 = (qscale_f32.view(torch.int32) >> 23).to(torch.uint8)
+    pad_n, pad_c = swizzled_mxfp8_scale_shape(n, cols * 32)
+    padded = torch.zeros((pad_n, pad_c), dtype=torch.uint8, device=qscale_f32.device)
+    padded[:n, :cols] = ue8m0
+    return (
+        padded.view(pad_n // 128, 4, 32, pad_c // 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .reshape(-1)
+    )
+
+
+def _quantize_mxfp8_linear(weight_bf16: torch.Tensor, qscale_f32: torch.Tensor) -> LinearWeight:
+    inv = torch.where(qscale_f32 == 0, torch.zeros_like(qscale_f32), 1.0 / qscale_f32)
+    w_q = (
+        (weight_bf16.float() * inv.repeat_interleave(32, dim=1))
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .contiguous()
+    )
+    sf = _swizzle_ue8m0_scales(qscale_f32)
+    return LinearWeight(weight=persistent_copy(w_q), scale=persistent_copy(sf))
+
+
+class _ConsolidatedReader:
+    """On-demand reader over Mistral's ``consolidated.safetensors.index.json``."""
+
+    def __init__(self, snapshot: Path, device: torch.device) -> None:
+        self.snapshot = snapshot
+        self.device = device
+        idx_path = snapshot / "consolidated.safetensors.index.json"
+        self.weight_map: dict[str, str] = json.loads(idx_path.read_text())["weight_map"]
+        self._handles: dict[str, object] = {}
+
+    def has(self, key: str) -> bool:
+        return key in self.weight_map
+
+    def _open(self, shard: str):
+        if shard not in self._handles:
+            self._handles[shard] = safe_open(
+                str(self.snapshot / shard), framework="pt", device=str(self.device)
+            )
+        return self._handles[shard]
+
+    def get(self, key: str, *, cpu: bool = False) -> torch.Tensor:
+        shard = self.weight_map[key]
+        if cpu:
+            with safe_open(str(self.snapshot / shard), framework="pt", device="cpu") as f:
+                return f.get_tensor(key)
+        return self._open(shard).get_tensor(key)
+
+    def get_persistent(self, key: str) -> torch.Tensor:
+        return persistent_copy(self.get(key).contiguous())
+
+    def get_linear(self, prefix: str) -> LinearWeight:
+        w = self.get(f"{prefix}.weight")
+        qk = f"{prefix}.qscale_weight"
+        if self.has(qk):
+            qs = self.get(qk)
+            return _quantize_mxfp8_linear(w, qs)
+        return LinearWeight(weight=persistent_copy(w.contiguous()), scale=None)
+
+    def get_fused_linear(self, prefixes: tuple[str, ...]) -> LinearWeight:
+        ws = [self.get(f"{p}.weight") for p in prefixes]
+        has_q = [self.has(f"{p}.qscale_weight") for p in prefixes]
+        if any(has_q):
+            if not all(has_q):
+                raise ValueError(f"Cannot fuse mixed quantized/BF16 projections: {prefixes}")
+            qss = [self.get(f"{p}.qscale_weight") for p in prefixes]
+            return _quantize_mxfp8_linear(torch.cat(ws, dim=0), torch.cat(qss, dim=0))
+        return LinearWeight(weight=persistent_copy(torch.cat(ws, dim=0).contiguous()), scale=None)
+
+    def get_connection(self, prefix: str) -> WideConnectionWeights:
+        return WideConnectionWeights(
+            read_logit=self.get_persistent(f"{prefix}.reader.read_logit"),
+            write_logit=self.get_persistent(f"{prefix}.writer.write_logit"),
+            retention_logit=self.get_persistent(f"{prefix}.writer.discount.retention_logit"),
+        )
+
+    def load_experts(
+        self,
+        prefix: str,
+        num_experts: int,
+        scale_compression: ScaleCompression,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Sm103Mxfp4CsfPlane | None,
+        Sm103Mxfp4CsfPlane | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        int,
+        int,
+    ]:
+        # Load packed MXFP4 nibbles into persistent GPU storage.
+        w1 = persistent_copy(
+            torch.stack([self.get(f"{prefix}.experts.{e}.w1.weight") for e in range(num_experts)], dim=0).contiguous()
+        )
+        w2 = persistent_copy(
+            torch.stack([self.get(f"{prefix}.experts.{e}.w2.weight") for e in range(num_experts)], dim=0).contiguous()
+        )
+        s1_raw = torch.stack(
+            [self.get(f"{prefix}.experts.{e}.w1.weight_scale") for e in range(num_experts)], dim=0
+        ).contiguous()
+        s2_raw = torch.stack(
+            [self.get(f"{prefix}.experts.{e}.w2.weight_scale") for e in range(num_experts)], dim=0
+        ).contiguous()
+
+        raw_bytes = s1_raw.numel() + s2_raw.numel()
+        if scale_compression == "csf":
+            c1 = encode_mxfp4_csf_plane(s1_raw)
+            del s1_raw
+            c2 = encode_mxfp4_csf_plane(s2_raw)
+            del s2_raw
+            c1 = Sm103Mxfp4CsfPlane(
+                bases=persistent_copy(c1.bases),
+                codes=persistent_copy(c1.codes),
+                tile_exc_offsets=persistent_copy(c1.tile_exc_offsets),
+                exc_u16=persistent_copy(c1.exc_u16),
+                tile_far_offsets=persistent_copy(c1.tile_far_offsets),
+                exc_far=persistent_copy(c1.exc_far),
+                num_experts=c1.num_experts,
+                rows=c1.rows,
+                scale_cols=c1.scale_cols,
+            )
+            c2 = Sm103Mxfp4CsfPlane(
+                bases=persistent_copy(c2.bases),
+                codes=persistent_copy(c2.codes),
+                tile_exc_offsets=persistent_copy(c2.tile_exc_offsets),
+                exc_u16=persistent_copy(c2.exc_u16),
+                tile_far_offsets=persistent_copy(c2.tile_far_offsets),
+                exc_far=persistent_copy(c2.exc_far),
+                num_experts=c2.num_experts,
+                rows=c2.rows,
+                scale_cols=c2.scale_cols,
+            )
+            comp_bytes = c1.compressed_nbytes + c2.compressed_nbytes
+            return w1, w2, c1, c2, None, None, raw_bytes, comp_bytes
+
+        sf1 = pack_mxfp4_scales_to_mma(s1_raw)
+        del s1_raw
+        sf2 = pack_mxfp4_scales_to_mma(s2_raw)
+        del s2_raw
+        return w1, w2, None, None, sf1, sf2, raw_bytes, raw_bytes
+
+    def close(self) -> None:
+        self._handles.clear()
+
+
+def _load_sparse_mqa(reader: _ConsolidatedReader, prefix: str, *, is_mtp: bool) -> SparseMqaWeights:
+    attn = f"{prefix}.attention"
+    return SparseMqaWeights(
+        norm=reader.get_persistent(f"{prefix}.attention_norm.weight"),
+        connection=None if is_mtp else reader.get_connection(f"{prefix}.attention_connection"),
+        wqkv=reader.get_fused_linear((f"{attn}.wq", f"{attn}.wk", f"{attn}.wv")),
+        wo=reader.get_linear(f"{attn}.wo"),
+        indexer_q_input_norm_w=reader.get_persistent(f"{attn}.indexer.q_input_norm.weight"),
+        indexer_q_input_norm_b=reader.get_persistent(f"{attn}.indexer.q_input_norm.bias"),
+        indexer_wq_b=reader.get_linear(f"{attn}.indexer.wq_b"),
+        indexer_wk_weights=reader.get_fused_linear((f"{attn}.indexer.wk", f"{attn}.indexer.weights_proj")),
+        indexer_k_norm_w=reader.get_persistent(f"{attn}.indexer.k_norm.weight"),
+        indexer_k_norm_b=reader.get_persistent(f"{attn}.indexer.k_norm.bias"),
+    )
+
+
+def _load_moe(
+    reader: _ConsolidatedReader,
+    prefix: str,
+    config: ModelConfig,
+    scale_compression: ScaleCompression,
+    *,
+    is_mtp: bool,
+    has_shortcut: bool,
+) -> tuple[LatentMoEWeights, int, int]:
+    w1, w2, c1, c2, sf1, sf2, raw_b, comp_b = reader.load_experts(
+        prefix, config.num_experts, scale_compression
+    )
+    moe = LatentMoEWeights(
+        ffn_norm=reader.get_persistent(f"{prefix}.ffn_norm.weight"),
+        ffn_connection=None if is_mtp else reader.get_connection(f"{prefix}.ffn_connection"),
+        shortcut_read_logit=(
+            None if is_mtp else reader.get_persistent(f"{prefix}.shortcut_moe_reader.read_logit")
+        ),
+        shortcut_pre_norm=(
+            reader.get_persistent(f"{prefix}.shortcut_moe_pre_norm.weight") if has_shortcut else None
+        ),
+        down_gate=reader.get_fused_linear((f"{prefix}.routed_expert_down_proj", f"{prefix}.gate")),
+        router_biases=reader.get_persistent(f"{prefix}.router_biases"),
+        w1_weight=w1,
+        w2_weight=w2,
+        w1_csf=c1,
+        w2_csf=c2,
+        w1_scale_mma=sf1,
+        w2_scale_mma=sf2,
+        routed_expert_norm=reader.get_persistent(f"{prefix}.routed_expert_norm.weight"),
+        routed_expert_up_proj=reader.get_linear(f"{prefix}.routed_expert_up_proj"),
+        shared_w1=reader.get_linear(f"{prefix}.shared_experts.w1"),
+        shared_w2=reader.get_linear(f"{prefix}.shared_experts.w2"),
+    )
+    return moe, raw_b, comp_b
+
+
+def load_weights(
+    snapshot: str | Path,
+    device: torch.device,
+    *,
+    scale_compression: ScaleCompression = "csf",
+    embedding_storage: EmbeddingStorage = "device",
+    mtp: bool = True,
+    allocate_csf_scratch: bool = True,
+    core_storage=None,
+) -> ModelWeights:
+    """Load NemoChonk Nano or Flash weights onto ``device`` (with optional host-RAM embeddings)."""
+    snap = Path(snapshot)
+    config = ModelConfig.load(snap)
+    reader = _ConsolidatedReader(snap, device)
+    try:
+        # Load tok_embeddings either on GPU or in Grace mapped-host RAM (saves 2.75 GiB on Flash).
+        if embedding_storage == "ram":
+            emb_cpu = reader.get("tok_embeddings.weight", cpu=True).contiguous()
+            if core_storage is not None:
+                region = core_storage.host_allocate(
+                    "tok_embeddings", tuple(emb_cpu.shape), emb_cpu.dtype
+                )
+                region.host_view.copy_(emb_cpu)
+                tok_embeddings = region.device_view
+            else:
+                tok_embeddings = emb_cpu.pin_memory()
+            del emb_cpu
+        else:
+            tok_embeddings = reader.get_persistent("tok_embeddings.weight")
+
+        blocks: list[BlockWeights] = []
+        raw_scale_total = 0
+        comp_scale_total = 0
+
+        for spec in config.layers:
+            p = f"layers.{spec.checkpoint_index}"
+            if spec.is_dense_ffn:
+                blocks.append(
+                    BlockWeights(
+                        spec=spec,
+                        dense_ffn=DenseFfnWeights(
+                            norm=reader.get_persistent(f"{p}.ffn_norm.weight"),
+                            connection=reader.get_connection(f"{p}.ffn_connection"),
+                            w1=reader.get_linear(f"{p}.ffn.ffn.w1"),
+                            w2=reader.get_linear(f"{p}.ffn.ffn.w2"),
+                        ),
+                    )
+                )
+                continue
+
+            gdp_w: GdpWeights | None = None
+            attn_w: SparseMqaWeights | None = None
+            if spec.is_gdp:
+                attn = f"{p}.attention"
+                conv_w = torch.cat(
+                    [
+                        reader.get(f"{attn}.q_conv1d.weight"),
+                        reader.get(f"{attn}.k_conv1d.weight"),
+                        reader.get(f"{attn}.v_conv1d.weight"),
+                    ],
+                    dim=0,
+                ).contiguous()
+                gdp_w = GdpWeights(
+                    norm=reader.get_persistent(f"{p}.attention_norm.weight"),
+                    connection=reader.get_connection(f"{p}.attention_connection"),
+                    wqkv_gate=reader.get_fused_linear(
+                        (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate")
+                    ),
+                    w_decay_beta=reader.get_fused_linear((f"{attn}.w_decay", f"{attn}.w_beta")),
+                    conv_weight=persistent_copy(conv_w),
+                    a_log=persistent_copy(reader.get(f"{attn}.decay.A_log").float().contiguous()),
+                    dt_bias=persistent_copy(reader.get(f"{attn}.decay.dt_bias").float().contiguous()),
+                    o_norm=reader.get_persistent(f"{attn}.o_norm.weight"),
+                    wo=reader.get_linear(f"{attn}.wo"),
+                )
+            else:
+                attn_w = _load_sparse_mqa(reader, p, is_mtp=False)
+
+            moe_w: LatentMoEWeights | None = None
+            if spec.has_moe:
+                moe_w, rb, cb = _load_moe(
+                    reader, p, config, scale_compression, is_mtp=False, has_shortcut=True
+                )
+                raw_scale_total += rb
+                comp_scale_total += cb
+
+            blocks.append(BlockWeights(spec=spec, gdp=gdp_w, attention=attn_w, moe=moe_w))
+
+        readout_logit = reader.get_persistent("wide_residual_readout.read_logit")
+        final_norm = reader.get_persistent("norm.weight")
+        output_weight = reader.get_persistent("output.weight")
+
+        mtp_weights: MtpWeights | None = None
+        if mtp and config.mtp_n_layers > 0:
+            mtp_attn = _load_sparse_mqa(reader, "mtp_layers.0", is_mtp=True)
+            mtp_moe, rb, cb = _load_moe(
+                reader,
+                "mtp_layers.0",
+                config,
+                scale_compression,
+                is_mtp=True,
+                has_shortcut=config.mtp_shortcut_moe,
+            )
+            raw_scale_total += rb
+            comp_scale_total += cb
+            mtp_weights = MtpWeights(
+                norm_e=reader.get_persistent("mtp_norm_e.weight"),
+                norm_h=reader.get_persistent("mtp_norm_h.weight"),
+                linear=reader.get_linear("mtp_linear"),
+                attention=mtp_attn,
+                moe=mtp_moe,
+                norm=reader.get_persistent("mtp_norm.weight"),
+            )
+
+        w1_phys = w1_view = w2_phys = w2_view = None
+        if scale_compression == "csf" and allocate_csf_scratch:
+            w1_phys, w1_view = allocate_shared_mma_scale_scratch(
+                config.num_experts,
+                config.expert_hidden_dim,
+                config.expert_latent_dim // 32,
+                device,
+            )
+            w2_phys, w2_view = allocate_shared_mma_scale_scratch(
+                config.num_experts,
+                config.expert_latent_dim,
+                config.expert_hidden_dim // 32,
+                device,
+            )
+
+        return ModelWeights(
+            config=config,
+            tok_embeddings=tok_embeddings,
+            blocks=tuple(blocks),
+            readout_logit=readout_logit,
+            final_norm=final_norm,
+            output_weight=output_weight,
+            mtp=mtp_weights,
+            scale_compression=scale_compression,
+            shared_w1_scale_phys=w1_phys,
+            shared_w1_scale_view=w1_view,
+            shared_w2_scale_phys=w2_phys,
+            shared_w2_scale_view=w2_view,
+            csf_raw_scale_bytes=raw_scale_total,
+            csf_compressed_scale_bytes=comp_scale_total,
+        )
+    finally:
+        reader.close()

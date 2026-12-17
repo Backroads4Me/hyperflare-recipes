@@ -1,0 +1,917 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""SM103 CUDA-graph-capturable NemoChonk decoder stack with shortcut-MoE side-stream overlap.
+
+Implements all four NemoChonk block kinds (``M``, ``-``, ``ME``, ``*E``) for both
+Nano (MXFP8 quantized dense projections, unbounded GDP decay, score-space router
+bias) and Flash (pure BF16 dense projections, ``-20.0`` bounded GDP log-decay,
+logit-space router bias) over a single shared caller-owned ``DecoderScratch``.
+
+Hardware optimizations built into graph capture:
+- Cross-block wide-residual fusion: each block's final stream write fuses with
+  the next block's single/dual stream reads (and on the final block with
+  ``wide_residual_readout`` + ``final_norm``).
+- Projection packing: GDP ``[wq; wk; wv; wo_gate]`` and ``[w_decay; w_beta]``,
+  Sparse MQA ``[wq; wk; wv]``, indexer ``[wk; weights_proj]``, and latent MoE
+  ``[routed_expert_down_proj; gate]``.
+- Shortcut-MoE side-stream overlap: on ``ME`` and ``*E`` blocks, the routed
+  latent MoE path executes on an auxiliary CUDA stream concurrently with the
+  mixer and post-mixer shared expert on the main stream, joined by CUDA events
+  before the fused ``update + extra_update`` wide-residual write.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+from flashinfer import mxfp8_quantize
+from flashinfer.gemm import mm_mxfp8
+from triton.language.extra.cuda import libdevice
+
+from hyperflare_recipes.components.gdp_sm103 import (
+    PreparedGatedRmsNorm,
+    PreparedGdpDecodePrep,
+    PreparedGdpPrefillPrep,
+    Sm103GdpDecodeMtp,
+    Sm103GdpPrefill,
+)
+from hyperflare_recipes.components.sm103_mxfp4_csf import PreparedSm103Mxfp4CsfExpand
+from hyperflare_recipes.components.sm103_mxfp4_moe import (
+    PreparedLatentMoEPrologue,
+    Sm103Mxfp4ClampedRelu2Experts,
+)
+from hyperflare_recipes.components.sparse_mqa_sm103 import (
+    PreparedFp8MqaKvWrite,
+    PreparedFp8SparseMqa,
+    Sm103NemochonkIndexer,
+)
+from hyperflare_recipes.components.wide_residual import (
+    PreparedClampedReLU2,
+    PreparedWideResidualStep,
+    swizzled_mxfp8_scale_shape,
+)
+from ignition.preparation.triton import launch_triton, warmup_triton
+
+from .config import ModelConfig, PAGE_TOKENS
+from .pool import ContinuationPool
+from .weights import BlockWeights, LatentMoEWeights, LinearWeight, ModelWeights
+
+
+@triton.jit
+def _rms_norm_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    x_stride,
+    out_stride,
+    eps,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < WIDTH
+    x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0)
+    var = libdevice.div_rn(tl.sum(x * x, axis=0), tl.full([], WIDTH, tl.float32))
+    out = (x * libdevice.rsqrt(var + eps) * w.to(tl.float32)).to(w.dtype)
+    tl.store(out_ptr + row * out_stride + cols, out, mask=mask)
+
+
+@triton.jit
+def _layer_norm_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    x_stride,
+    out_stride,
+    eps,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < WIDTH
+    x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    mean = libdevice.div_rn(tl.sum(x, axis=0), tl.full([], WIDTH, tl.float32))
+    centered = tl.where(mask, x - mean, 0.0)
+    var = libdevice.div_rn(tl.sum(centered * centered, axis=0), tl.full([], WIDTH, tl.float32))
+    out = (centered * libdevice.rsqrt(var + eps) * w + b).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * out_stride + cols, out, mask=mask)
+
+
+class PreparedRmsNorm:
+    """Zero-allocation CUDA-graph RMSNorm."""
+
+    def __init__(self, x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, *, eps: float = 1e-5) -> None:
+        rows, width = x.shape
+        block = triton.next_power_of_2(width)
+        self.grid = (rows, 1, 1)
+        self.num_warps = 4 if block <= 4096 else 8
+        self.options = {"WIDTH": width, "BLOCK": block}
+        self._args = (x, weight, out, x.stride(0), out.stride(0), float(eps))
+        self.compiled = warmup_triton(_rms_norm_kernel, self._args, self.grid, num_warps=self.num_warps, **self.options)
+
+    def __call__(self) -> None:
+        launch_triton(_rms_norm_kernel, self.compiled, self._args, self.grid, num_warps=self.num_warps, **self.options)
+
+
+class PreparedLayerNorm:
+    """Zero-allocation CUDA-graph LayerNorm (for DSA indexer q_input_norm and k_norm)."""
+
+    def __init__(
+        self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, out: torch.Tensor, *, eps: float = 1e-6
+    ) -> None:
+        rows, width = x.shape
+        block = triton.next_power_of_2(width)
+        self.grid = (rows, 1, 1)
+        self.num_warps = 2 if block <= 256 else (4 if block <= 4096 else 8)
+        self.options = {"WIDTH": width, "BLOCK": block}
+        self._args = (x, weight, bias, out, x.stride(0), out.stride(0), float(eps))
+        self.compiled = warmup_triton(
+            _layer_norm_kernel, self._args, self.grid, num_warps=self.num_warps, **self.options
+        )
+
+    def __call__(self) -> None:
+        launch_triton(
+            _layer_norm_kernel, self.compiled, self._args, self.grid, num_warps=self.num_warps, **self.options
+        )
+
+
+def run_linear_into(
+    x: torch.Tensor,
+    lw: LinearWeight,
+    out: torch.Tensor,
+    *,
+    x_fp8: torch.Tensor | None = None,
+    x_sf: torch.Tensor | None = None,
+) -> None:
+    """Execute BF16 or checkpoint-exact MXFP8 linear projection into pre-allocated ``out``."""
+    if lw.is_mxfp8:
+        if x_fp8 is None or x_sf is None:
+            xq, xsf = mxfp8_quantize(x, is_sf_swizzled_layout=True)
+            mm_mxfp8(xq, lw.weight.T, xsf.view(torch.uint8).flatten(), lw.scale, out=out, out_dtype=out.dtype)
+        else:
+            mm_mxfp8(x_fp8, lw.weight.T, x_sf.flatten(), lw.scale, out=out, out_dtype=out.dtype)
+    else:
+        torch.matmul(x, lw.weight.T, out=out)
+
+
+@dataclass
+class DecoderScratch:
+    """Reusable zero-allocation scratch arena shared across all NemoChonk blocks.
+
+    Disjoint ``main`` and ``side`` buffers allow routed shortcut MoE to execute
+    concurrently on an auxiliary stream with zero aliasing against the mixer and
+    shared expert on the main stream.
+    """
+
+    streams_a: torch.Tensor
+    streams_b: torch.Tensor
+    mix_in: torch.Tensor
+    mix_in_q: torch.Tensor | None
+    mix_in_sf: torch.Tensor | None
+    shortcut_in: torch.Tensor
+    ffn_in: torch.Tensor
+    ffn_in_q: torch.Tensor | None
+    ffn_in_sf: torch.Tensor | None
+    mix_out: torch.Tensor
+    shared_mid: torch.Tensor
+    shared_mid_q: torch.Tensor | None
+    shared_mid_sf: torch.Tensor | None
+    shared_out: torch.Tensor
+    dense_mid: torch.Tensor
+    dense_mid_q: torch.Tensor | None
+    dense_mid_sf: torch.Tensor | None
+    # GDP main-stream scratch
+    gdp_qkv_gate: torch.Tensor
+    gdp_decay_beta: torch.Tensor
+    gdp_q: torch.Tensor
+    gdp_k: torch.Tensor
+    gdp_v: torch.Tensor
+    gdp_beta_u: torch.Tensor
+    gdp_raw_out: torch.Tensor
+    gdp_norm_out: torch.Tensor
+    # Sparse MQA + DSA indexer main-stream scratch
+    mqa_qkv: torch.Tensor
+    mqa_attn_out: torch.Tensor
+    mqa_partial: torch.Tensor | None
+    mqa_partial_lse: torch.Tensor | None
+    idx_q_in: torch.Tensor
+    idx_q_proj: torch.Tensor
+    idx_wk_w: torch.Tensor
+    idx_k_norm: torch.Tensor
+    idx_selected: torch.Tensor
+    # Routed MoE side-stream scratch (disjoint from main stream)
+    moe_packed: torch.Tensor
+    moe_q: torch.Tensor
+    moe_sf: torch.Tensor
+    moe_topk_ids: torch.Tensor
+    moe_topk_w: torch.Tensor
+    moe_active_ids: torch.Tensor
+    moe_active_count: torch.Tensor
+    moe_normed: torch.Tensor
+    routed_out: torch.Tensor
+    # Output readout
+    final_hidden: torch.Tensor
+
+    @classmethod
+    def allocate(
+        cls,
+        config: ModelConfig,
+        rows: int,
+        device: torch.device,
+        *,
+        decode_batch: int = 1,
+        decode_steps: int = 1,
+        is_prefill: bool = False,
+    ) -> DecoderScratch:
+        dim = config.dim
+        inter = config.expert_hidden_dim
+        latent = config.expert_latent_dim
+        conv_dim = config.conv_dim
+        gate_dim = config.gdp_n_v_heads * config.gdp_v_head_dim
+        q_dim = config.n_heads * config.head_dim
+        mxfp8 = config.has_mxfp8_dense
+
+        def opt_q(w: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+            if not mxfp8:
+                return None, None
+            return (
+                torch.empty((rows, w), dtype=torch.float8_e4m3fn, device=device),
+                torch.empty(swizzled_mxfp8_scale_shape(rows, w), dtype=torch.uint8, device=device),
+            )
+
+        mix_in_q, mix_in_sf = opt_q(dim)
+        ffn_in_q, ffn_in_sf = opt_q(dim)
+        shared_mid_q, shared_mid_sf = opt_q(inter)
+        dense_mid_q, dense_mid_sf = opt_q(config.hidden_dim)
+
+        if is_prefill:
+            gdp_q = torch.empty((rows, config.gdp_n_qk_heads, 128), dtype=torch.bfloat16, device=device)
+            gdp_k = torch.empty((rows, 3, config.gdp_n_qk_heads, 128), dtype=torch.bfloat16, device=device)
+            gdp_v = torch.empty((rows, 3, config.gdp_n_v_heads, 64), dtype=torch.bfloat16, device=device)
+            gdp_beta_u = torch.empty((rows, 3, config.gdp_n_v_heads), dtype=torch.float32, device=device)
+            gdp_raw_out = torch.empty((rows, config.gdp_n_v_heads, 64), dtype=torch.bfloat16, device=device)
+        else:
+            gdp_q = torch.empty(
+                (decode_batch, decode_steps, config.gdp_n_qk_heads, 128), dtype=torch.bfloat16, device=device
+            )
+            gdp_k = torch.empty(
+                (decode_batch, decode_steps, 3, config.gdp_n_qk_heads, 128), dtype=torch.bfloat16, device=device
+            )
+            gdp_v = torch.empty(
+                (decode_batch, decode_steps, 3, config.gdp_n_v_heads, 64), dtype=torch.bfloat16, device=device
+            )
+            gdp_beta_u = torch.empty(
+                (decode_batch, decode_steps, 3, config.gdp_n_v_heads), dtype=torch.float32, device=device
+            )
+            gdp_raw_out = torch.empty(
+                (decode_batch, decode_steps, config.gdp_n_v_heads, 64), dtype=torch.bfloat16, device=device
+            )
+
+        from hyperflare_recipes.components.sparse_mqa_sm103 import mqa_splits_for
+
+        splits = mqa_splits_for(rows)
+        mqa_partial = (
+            torch.empty((splits * rows, config.n_heads, 256), dtype=torch.float32, device=device)
+            if splits > 1
+            else None
+        )
+        mqa_partial_lse = (
+            torch.empty((splits * rows, config.n_heads), dtype=torch.float32, device=device)
+            if splits > 1
+            else None
+        )
+
+        return cls(
+            streams_a=torch.empty((rows, 3 * dim), dtype=torch.bfloat16, device=device),
+            streams_b=torch.empty((rows, 3 * dim), dtype=torch.bfloat16, device=device),
+            mix_in=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
+            mix_in_q=mix_in_q,
+            mix_in_sf=mix_in_sf,
+            shortcut_in=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
+            ffn_in=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
+            ffn_in_q=ffn_in_q,
+            ffn_in_sf=ffn_in_sf,
+            mix_out=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
+            shared_mid=torch.empty((rows, inter), dtype=torch.bfloat16, device=device),
+            shared_mid_q=shared_mid_q,
+            shared_mid_sf=shared_mid_sf,
+            shared_out=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
+            dense_mid=torch.empty((rows, config.hidden_dim), dtype=torch.bfloat16, device=device),
+            dense_mid_q=dense_mid_q,
+            dense_mid_sf=dense_mid_sf,
+            gdp_qkv_gate=torch.empty((rows, conv_dim + gate_dim), dtype=torch.bfloat16, device=device),
+            gdp_decay_beta=torch.empty((rows, 4 * config.gdp_n_v_heads), dtype=torch.bfloat16, device=device),
+            gdp_q=gdp_q,
+            gdp_k=gdp_k,
+            gdp_v=gdp_v,
+            gdp_beta_u=gdp_beta_u,
+            gdp_raw_out=gdp_raw_out,
+            gdp_norm_out=torch.empty((rows, gate_dim), dtype=torch.bfloat16, device=device),
+            mqa_qkv=torch.empty((rows, q_dim + 512), dtype=torch.bfloat16, device=device),
+            mqa_attn_out=torch.empty((rows, config.n_heads, 256), dtype=torch.bfloat16, device=device),
+            mqa_partial=mqa_partial,
+            mqa_partial_lse=mqa_partial_lse,
+            idx_q_in=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
+            idx_q_proj=torch.empty((rows, config.dsa_n_heads * 128), dtype=torch.bfloat16, device=device),
+            idx_wk_w=torch.empty((rows, 128 + config.dsa_n_heads), dtype=torch.bfloat16, device=device),
+            idx_k_norm=torch.empty((rows, 128), dtype=torch.bfloat16, device=device),
+            idx_selected=torch.empty((rows, config.dsa_topk), dtype=torch.int32, device=device),
+            moe_packed=torch.empty((rows, latent + config.num_experts), dtype=torch.bfloat16, device=device),
+            moe_q=torch.empty((rows, latent), dtype=torch.float8_e4m3fn, device=device),
+            moe_sf=torch.empty((rows, latent // 32), dtype=torch.uint8, device=device),
+            moe_topk_ids=torch.empty((rows, config.num_experts_per_tok), dtype=torch.int32, device=device),
+            moe_topk_w=torch.empty((rows, config.num_experts_per_tok), dtype=torch.float32, device=device),
+            moe_active_ids=torch.empty(config.num_experts, dtype=torch.int32, device=device),
+            moe_active_count=torch.empty(1, dtype=torch.int32, device=device),
+            moe_normed=torch.empty((rows, latent), dtype=torch.bfloat16, device=device),
+            routed_out=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
+            final_hidden=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
+        )
+
+
+@dataclass(frozen=True)
+class StepMetadata:
+    """Caller-owned CUDA metadata buffers bound into a prepared NemoChonk decoder graph."""
+
+    slot_mapping: torch.Tensor  # int32 [rows]
+    block_table: torch.Tensor  # int32 [batch, max_pages]
+    requests: torch.Tensor  # int32 [rows] (negative for padding rows)
+    positions: torch.Tensor  # int32 [rows]
+    seq_lens: torch.Tensor  # int32 [batch]
+    # GDP state indexing
+    gdp_init_indices: torch.Tensor  # int32 [batch]
+    gdp_out_indices: torch.Tensor | None = None  # int32 [batch]
+    gdp_step_indices: torch.Tensor | None = None  # int32 [batch, steps] for MTP rollback
+    gdp_cu_seqlens: torch.Tensor | None = None  # int32 [batch + 1] (prefill only)
+    gdp_has_initial_state: torch.Tensor | None = None  # bool [batch] (prefill only)
+    is_padding: torch.Tensor | None = None  # bool [rows]
+
+
+class _PreparedLatentMoE:
+    """Prepared 512-expert MXFP4-CSF routed MoE (supports inline CuTe-DSL CSF or CUDA expander)."""
+
+    def __init__(
+        self,
+        moe_w: LatentMoEWeights,
+        weights: ModelWeights,
+        scratch: DecoderScratch,
+        is_padding: torch.Tensor | None,
+        *,
+        use_inline_csf: bool = True,
+        use_fused_finalize: bool = True,
+    ) -> None:
+        cfg = weights.config
+        rows = scratch.shortcut_in.shape[0]
+        self.moe_w = moe_w
+        self.scratch = scratch
+        self.prologue = PreparedLatentMoEPrologue(
+            scratch.moe_packed,
+            moe_w.router_biases,
+            scratch.moe_q,
+            scratch.moe_sf,
+            scratch.moe_topk_ids,
+            scratch.moe_topk_w,
+            latent_dim=cfg.expert_latent_dim,
+            num_experts=cfg.num_experts,
+            top_k=cfg.num_experts_per_tok,
+            routed_scale=cfg.routed_scale,
+            bias_space=cfg.router_bias_space,
+            norm_weight=None,
+            is_padding=is_padding,
+        )
+        self.post_norm = PreparedRmsNorm(
+            scratch.moe_normed, moe_w.routed_expert_norm, scratch.moe_normed, eps=cfg.norm_eps
+        )
+        self.inline_experts = None
+        self.csf_expand = None
+        self.dense_experts = None
+
+        if weights.scale_compression == "csf":
+            assert moe_w.w1_csf is not None and moe_w.w2_csf is not None
+            if use_inline_csf:
+                try:
+                    from hyperflare_recipes.components.sm103_mxfp4_csf_moe_kernel import (
+                        Sm103InlineCsfMxfp4Experts,
+                    )
+
+                    # Measured GB300 (152 SMs) optimal FC2 split-K & async-memset schedule:
+                    # split_k=2 fills 120/152 SMs on Nano M=1 and balances Flash M=4 waves;
+                    # sync memset at M=1 keeps the FC1->FC2 PDL chain uninterrupted.
+                    fc2_split_k = (
+                        2
+                        if use_fused_finalize
+                        and (
+                            (cfg.expert_latent_dim <= 768 and rows == 1)
+                            or (cfg.expert_latent_dim >= 1536 and rows == 4)
+                        )
+                        else 1
+                    )
+                    self.inline_experts = Sm103InlineCsfMxfp4Experts(
+                        moe_w.w1_weight,
+                        moe_w.w1_csf,
+                        moe_w.w2_weight,
+                        moe_w.w2_csf,
+                        num_experts=cfg.num_experts,
+                        top_k=cfg.num_experts_per_tok,
+                        max_num_tokens=rows,
+                        clamp_scale=cfg.clamp_scale,
+                        use_fused_finalize=use_fused_finalize,
+                        enable_pdl=True,
+                        fc2_split_k=fc2_split_k,
+                        use_async_memset=rows > 1,
+                    )
+                except ImportError:
+                    self.inline_experts = None
+
+            if self.inline_experts is None:
+                assert weights.shared_w1_scale_phys is not None and weights.shared_w1_scale_view is not None
+                assert weights.shared_w2_scale_phys is not None and weights.shared_w2_scale_view is not None
+                self.csf_expand = PreparedSm103Mxfp4CsfExpand(
+                    scratch.moe_topk_ids,
+                    moe_w.w1_csf,
+                    moe_w.w2_csf,
+                    weights.shared_w1_scale_phys,
+                    weights.shared_w2_scale_phys,
+                    active_ids_scratch=scratch.moe_active_ids,
+                    active_count_scratch=scratch.moe_active_count,
+                    num_ctas=608,
+                )
+                self.dense_experts = Sm103Mxfp4ClampedRelu2Experts(
+                    moe_w.w1_weight,
+                    weights.shared_w1_scale_view,
+                    moe_w.w2_weight,
+                    weights.shared_w2_scale_view,
+                    num_experts=cfg.num_experts,
+                    top_k=cfg.num_experts_per_tok,
+                    max_num_tokens=rows,
+                    clamp_scale=cfg.clamp_scale,
+                    use_fused_finalize=use_fused_finalize,
+                )
+        else:
+            assert moe_w.w1_scale_mma is not None and moe_w.w2_scale_mma is not None
+            self.dense_experts = Sm103Mxfp4ClampedRelu2Experts(
+                moe_w.w1_weight,
+                moe_w.w1_scale_mma,
+                moe_w.w2_weight,
+                moe_w.w2_scale_mma,
+                num_experts=cfg.num_experts,
+                top_k=cfg.num_experts_per_tok,
+                max_num_tokens=rows,
+                clamp_scale=cfg.clamp_scale,
+                use_fused_finalize=use_fused_finalize,
+            )
+
+    def __call__(self, shortcut_input: torch.Tensor) -> None:
+        s = self.scratch
+        run_linear_into(shortcut_input, self.moe_w.down_gate, s.moe_packed)
+        self.prologue()
+        if self.inline_experts is not None:
+            routed_lat = self.inline_experts.run_mxfp8(s.moe_q, s.moe_sf, s.moe_topk_ids, s.moe_topk_w)
+        else:
+            if self.csf_expand is not None:
+                self.csf_expand()
+            assert self.dense_experts is not None
+            routed_lat = self.dense_experts.run_mxfp8(s.moe_q, s.moe_sf, s.moe_topk_ids, s.moe_topk_w)
+        s.moe_normed.copy_(routed_lat)
+        self.post_norm()
+        run_linear_into(s.moe_normed, self.moe_w.routed_expert_up_proj, s.routed_out)
+
+
+class PreparedNemoChonkDecoder:
+    """Prepared CUDA-graph-capturable NemoChonk trunk decoder (prefill, decode, or MTP verify)."""
+
+    def __init__(
+        self,
+        weights: ModelWeights,
+        pool: ContinuationPool,
+        scratch: DecoderScratch,
+        metadata: StepMetadata,
+        *,
+        is_prefill: bool,
+        batch_size: int = 1,
+        steps_per_req: int = 1,
+        max_seq_len: int = 8192,
+        stream_overlap: bool = True,
+        use_inline_csf: bool = True,
+        use_fused_finalize: bool = True,
+    ) -> None:
+        self.weights = weights
+        self.config = weights.config
+        self.pool = pool
+        self.scratch = scratch
+        self.metadata = metadata
+        self.is_prefill = is_prefill
+        self.batch_size = batch_size
+        self.steps_per_req = steps_per_req
+        self.stream_overlap = stream_overlap
+        self.side_stream = torch.cuda.Stream(device=scratch.streams_a.device) if stream_overlap else None
+        self.fork_event = torch.cuda.Event() if stream_overlap else None
+        self.join_event = torch.cuda.Event() if stream_overlap else None
+
+        cfg = weights.config
+        rows = scratch.streams_a.shape[0]
+        dim = cfg.dim
+        conv_dim = cfg.conv_dim
+        gate_dim = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim
+        q_dim = cfg.n_heads * cfg.head_dim
+
+        # Ping-pong streams_a / streams_b across wide-residual writes so no step aliases in-place.
+        cur_s = scratch.streams_a
+        nxt_s = scratch.streams_b
+
+        def flip() -> tuple[torch.Tensor, torch.Tensor]:
+            nonlocal cur_s, nxt_s
+            cur_s, nxt_s = nxt_s, cur_s
+            return cur_s, nxt_s
+
+        def _block_entry_reads(blk: BlockWeights):
+            if blk.spec.is_dense_ffn:
+                assert blk.dense_ffn is not None
+                return dict(
+                    read_logit1=blk.dense_ffn.connection.read_logit,
+                    weight1=blk.dense_ffn.norm,
+                    out1=scratch.ffn_in,
+                    q1=scratch.ffn_in_q if blk.dense_ffn.w1.is_mxfp8 else None,
+                    scale1=scratch.ffn_in_sf if blk.dense_ffn.w1.is_mxfp8 else None,
+                )
+            conn = blk.gdp.connection if blk.gdp is not None else blk.attention.connection
+            norm = blk.gdp.norm if blk.gdp is not None else blk.attention.norm
+            quant1 = blk.attention is not None and blk.attention.wqkv.is_mxfp8
+            reads = dict(
+                read_logit1=conn.read_logit,
+                weight1=norm,
+                out1=scratch.mix_in,
+                q1=scratch.mix_in_q if quant1 else None,
+                scale1=scratch.mix_in_sf if quant1 else None,
+            )
+            if blk.moe is not None:
+                reads.update(
+                    read_logit2=blk.moe.shortcut_read_logit,
+                    weight2=blk.moe.shortcut_pre_norm,
+                    out2=scratch.shortcut_in,
+                )
+            return reads
+
+        # Initial wide-residual read for block 0 (no write yet).
+        self.entry_read = PreparedWideResidualStep(
+            cur_s,
+            num_streams=cfg.num_residual_streams,
+            hidden_size=dim,
+            max_forget=cfg.wide_residual_max_forget,
+            eps1=cfg.norm_eps,
+            eps2=cfg.norm_eps,
+            **_block_entry_reads(weights.blocks[0]),
+        )
+
+        # Build per-block prepared operators in order.
+        self._block_ops: list[dict] = []
+        n_blocks = len(weights.blocks)
+        for bi, blk in enumerate(weights.blocks):
+            is_last = bi == n_blocks - 1
+            next_reads = (
+                dict(
+                    read_logit1=weights.readout_logit,
+                    weight1=weights.final_norm,
+                    out1=scratch.final_hidden,
+                )
+                if is_last
+                else _block_entry_reads(weights.blocks[bi + 1])
+            )
+
+            if blk.spec.is_dense_ffn:
+                assert blk.dense_ffn is not None
+                act = PreparedClampedReLU2(
+                    scratch.dense_mid,
+                    clamp_scale=cfg.clamp_scale,
+                    out=None if blk.dense_ffn.w2.is_mxfp8 else scratch.dense_mid,
+                    q_out=scratch.dense_mid_q if blk.dense_ffn.w2.is_mxfp8 else None,
+                    scale_out=scratch.dense_mid_sf if blk.dense_ffn.w2.is_mxfp8 else None,
+                )
+                post_step = PreparedWideResidualStep(
+                    cur_s,
+                    num_streams=cfg.num_residual_streams,
+                    hidden_size=dim,
+                    max_forget=cfg.wide_residual_max_forget,
+                    new_streams=nxt_s,
+                    update=scratch.mix_out,
+                    write_logit=blk.dense_ffn.connection.write_logit,
+                    retention_logit=blk.dense_ffn.connection.retention_logit,
+                    eps1=cfg.norm_eps,
+                    eps2=cfg.norm_eps,
+                    **next_reads,
+                )
+                flip()
+                self._block_ops.append(
+                    {"kind": "-", "weights": blk.dense_ffn, "act": act, "post_step": post_step}
+                )
+                continue
+
+            # Mixer preparation (GDP or Sparse MQA)
+            if blk.gdp is not None:
+                gdp_w = blk.gdp
+                gstate = pool.gdp_state(blk.spec.checkpoint_index)
+                qkv_slice = scratch.gdp_qkv_gate[:, :conv_dim]
+                gate_slice = scratch.gdp_qkv_gate[:, conv_dim:]
+                decay_slice = scratch.gdp_decay_beta[:, : cfg.gdp_n_v_heads]
+                beta_raw = scratch.gdp_decay_beta[:, cfg.gdp_n_v_heads :]
+                if is_prefill:
+                    assert metadata.gdp_cu_seqlens is not None
+                    gdp_prep = PreparedGdpPrefillPrep(
+                        qkv_slice,
+                        gdp_w.conv_weight,
+                        gstate.convolution,
+                        metadata.gdp_cu_seqlens,
+                        metadata.gdp_init_indices,
+                        scratch.gdp_q,
+                        scratch.gdp_k,
+                        scratch.gdp_v,
+                        has_initial_state=metadata.gdp_has_initial_state,
+                    )
+                    gdp_core = Sm103GdpPrefill(
+                        scratch.gdp_q,
+                        scratch.gdp_k,
+                        scratch.gdp_v,
+                        decay_slice,
+                        scratch.gdp_beta_u,
+                        gdp_w.a_log,
+                        gdp_w.dt_bias,
+                        gstate.recurrent,
+                        metadata.gdp_init_indices,
+                        metadata.gdp_cu_seqlens,
+                        scratch.gdp_raw_out,
+                        lower_bound=cfg.gdp_decay_lower_bound,
+                    )
+                else:
+                    gdp_prep = PreparedGdpDecodePrep(
+                        qkv_slice.view(batch_size, steps_per_req, conv_dim),
+                        gdp_w.conv_weight,
+                        gstate.convolution,
+                        metadata.gdp_init_indices,
+                        scratch.gdp_q,
+                        scratch.gdp_k,
+                        scratch.gdp_v,
+                        out_indices=metadata.gdp_out_indices,
+                        conv_step_indices=metadata.gdp_step_indices,
+                    )
+                    gdp_core = Sm103GdpDecodeMtp(
+                        scratch.gdp_q,
+                        scratch.gdp_k,
+                        scratch.gdp_v,
+                        gstate.recurrent,
+                        metadata.gdp_init_indices,
+                        gdp_w.a_log,
+                        decay_slice.view(batch_size, steps_per_req, cfg.gdp_n_v_heads),
+                        gdp_w.dt_bias,
+                        scratch.gdp_beta_u,
+                        scratch.gdp_raw_out,
+                        output_state_indices=metadata.gdp_out_indices,
+                        ssm_state_indices=metadata.gdp_step_indices,
+                        lower_bound=cfg.gdp_decay_lower_bound,
+                    )
+                gated_norm = PreparedGatedRmsNorm(
+                    scratch.gdp_raw_out.view(rows, gate_dim),
+                    gate_slice,
+                    gdp_w.o_norm,
+                    scratch.gdp_norm_out,
+                    group_size=cfg.gdp_v_head_dim,
+                    eps=cfg.norm_eps,
+                    norm_before_gate=False,
+                )
+                mixer_op = {
+                    "type": "gdp",
+                    "weights": gdp_w,
+                    "prep": gdp_prep,
+                    "core": gdp_core,
+                    "beta_raw": beta_raw,
+                    "gated_norm": gated_norm,
+                }
+                mixer_conn = gdp_w.connection
+            else:
+                assert blk.attention is not None
+                attn_w = blk.attention
+                kv_cache, idx_cache = pool.sparse_mqa_cache(blk.spec.checkpoint_index)
+                q_view = scratch.mqa_qkv[:, :q_dim].view(rows, cfg.n_heads, 256)
+                k_view = scratch.mqa_qkv[:, q_dim : q_dim + 256]
+                v_view = scratch.mqa_qkv[:, q_dim + 256 :]
+                kv_write = PreparedFp8MqaKvWrite(k_view, v_view, kv_cache, metadata.slot_mapping)
+                q_in_ln = PreparedLayerNorm(
+                    scratch.mix_in,
+                    attn_w.indexer_q_input_norm_w,
+                    attn_w.indexer_q_input_norm_b,
+                    scratch.idx_q_in,
+                    eps=cfg.dsa_norm_eps,
+                )
+                k_ln = PreparedLayerNorm(
+                    scratch.idx_wk_w[:, :128],
+                    attn_w.indexer_k_norm_w,
+                    attn_w.indexer_k_norm_b,
+                    scratch.idx_k_norm,
+                    eps=cfg.dsa_norm_eps,
+                )
+                indexer = Sm103NemochonkIndexer(
+                    scratch.idx_q_proj.view(rows, cfg.dsa_n_heads, 128),
+                    scratch.idx_wk_w[:, 128:],
+                    scratch.idx_k_norm,
+                    idx_cache,
+                    metadata.slot_mapping,
+                    metadata.block_table,
+                    metadata.seq_lens,
+                    scratch.idx_selected,
+                    next_n=steps_per_req if not is_prefill else rows,
+                    max_seq_len=max_seq_len,
+                    page_size=PAGE_TOKENS,
+                    weights_scale=(128.0 ** -0.5) * (cfg.dsa_n_heads ** -0.5),
+                )
+                sparse_mqa = PreparedFp8SparseMqa(
+                    q_view,
+                    kv_cache,
+                    scratch.idx_selected,
+                    metadata.block_table,
+                    metadata.requests,
+                    metadata.positions,
+                    scratch.mqa_attn_out,
+                    partial=scratch.mqa_partial,
+                    partial_lse=scratch.mqa_partial_lse,
+                )
+                mixer_op = {
+                    "type": "mqa",
+                    "weights": attn_w,
+                    "kv_write": kv_write,
+                    "q_in_ln": q_in_ln,
+                    "k_ln": k_ln,
+                    "indexer": indexer,
+                    "sparse_mqa": sparse_mqa,
+                }
+                mixer_conn = attn_w.connection
+
+            if blk.moe is None:
+                # Standalone GDP block: fuse mixer write with next block's read(s).
+                post_step = PreparedWideResidualStep(
+                    cur_s,
+                    num_streams=cfg.num_residual_streams,
+                    hidden_size=dim,
+                    max_forget=cfg.wide_residual_max_forget,
+                    new_streams=nxt_s,
+                    update=scratch.mix_out,
+                    write_logit=mixer_conn.write_logit,
+                    retention_logit=mixer_conn.retention_logit,
+                    eps1=cfg.norm_eps,
+                    eps2=cfg.norm_eps,
+                    **next_reads,
+                )
+                flip()
+                self._block_ops.append({"kind": "M", "mixer": mixer_op, "post_step": post_step})
+            else:
+                moe_w = blk.moe
+                assert moe_w.ffn_connection is not None
+                # Mid-block step: write mixer update + read post-mixer shared expert input (with optional MXFP8 quant).
+                mid_step = PreparedWideResidualStep(
+                    cur_s,
+                    num_streams=cfg.num_residual_streams,
+                    hidden_size=dim,
+                    max_forget=cfg.wide_residual_max_forget,
+                    new_streams=nxt_s,
+                    update=scratch.mix_out,
+                    write_logit=mixer_conn.write_logit,
+                    retention_logit=mixer_conn.retention_logit,
+                    read_logit1=moe_w.ffn_connection.read_logit,
+                    weight1=moe_w.ffn_norm,
+                    out1=scratch.ffn_in,
+                    q1=scratch.ffn_in_q if moe_w.shared_w1.is_mxfp8 else None,
+                    scale1=scratch.ffn_in_sf if moe_w.shared_w1.is_mxfp8 else None,
+                    eps1=cfg.norm_eps,
+                )
+                flip()
+                shared_act = PreparedClampedReLU2(
+                    scratch.shared_mid,
+                    clamp_scale=cfg.clamp_scale,
+                    out=None if moe_w.shared_w2.is_mxfp8 else scratch.shared_mid,
+                    q_out=scratch.shared_mid_q if moe_w.shared_w2.is_mxfp8 else None,
+                    scale_out=scratch.shared_mid_sf if moe_w.shared_w2.is_mxfp8 else None,
+                )
+                routed_moe = _PreparedLatentMoE(
+                    moe_w,
+                    weights,
+                    scratch,
+                    metadata.is_padding,
+                    use_inline_csf=use_inline_csf,
+                    use_fused_finalize=use_fused_finalize,
+                )
+                post_step = PreparedWideResidualStep(
+                    cur_s,
+                    num_streams=cfg.num_residual_streams,
+                    hidden_size=dim,
+                    max_forget=cfg.wide_residual_max_forget,
+                    new_streams=nxt_s,
+                    update=scratch.shared_out,
+                    extra_update=scratch.routed_out,
+                    write_logit=moe_w.ffn_connection.write_logit,
+                    retention_logit=moe_w.ffn_connection.retention_logit,
+                    eps1=cfg.norm_eps,
+                    eps2=cfg.norm_eps,
+                    **next_reads,
+                )
+                flip()
+                self._block_ops.append(
+                    {
+                        "kind": blk.spec.kind,
+                        "mixer": mixer_op,
+                        "mid_step": mid_step,
+                        "moe_w": moe_w,
+                        "shared_act": shared_act,
+                        "routed_moe": routed_moe,
+                        "post_step": post_step,
+                    }
+                )
+
+    def _run_mixer(self, op: dict) -> None:
+        s = self.scratch
+        cfg = self.config
+        rows = s.mix_in.shape[0]
+        if op["type"] == "gdp":
+            w = op["weights"]
+            run_linear_into(s.mix_in, w.wqkv_gate, s.gdp_qkv_gate)
+            run_linear_into(s.mix_in, w.w_decay_beta, s.gdp_decay_beta)
+            # Transpose beta logits from [rows, H, 3] -> [..., 3, H] FP32 into scratch.gdp_beta_u.
+            beta_t = op["beta_raw"].view(rows, cfg.gdp_n_v_heads, 3).transpose(1, 2).float()
+            s.gdp_beta_u.view(rows, 3, cfg.gdp_n_v_heads).copy_(beta_t)
+            op["prep"]()
+            op["core"]()
+            op["gated_norm"]()
+            run_linear_into(s.gdp_norm_out, w.wo, s.mix_out)
+        else:
+            w = op["weights"]
+            run_linear_into(s.mix_in, w.wqkv, s.mqa_qkv, x_fp8=s.mix_in_q, x_sf=s.mix_in_sf)
+            op["kv_write"]()
+            op["q_in_ln"]()
+            run_linear_into(s.idx_q_in, w.indexer_wq_b, s.idx_q_proj)
+            run_linear_into(s.mix_in, w.indexer_wk_weights, s.idx_wk_w)
+            op["k_ln"]()
+            op["indexer"]()
+            op["sparse_mqa"]()
+            run_linear_into(s.mqa_attn_out.view(rows, cfg.n_heads * 256), w.wo, s.mix_out)
+
+    def forward_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
+        """Execute full 44/56-block NemoChonk trunk on ``embeddings [rows, dim]`` -> ``final_hidden``."""
+        s = self.scratch
+        dim = self.config.dim
+        # Initialize 3 wide-residual streams by replicating token embeddings across all 3 streams.
+        s.streams_a[:, 0:dim].copy_(embeddings)
+        s.streams_a[:, dim : 2 * dim].copy_(embeddings)
+        s.streams_a[:, 2 * dim : 3 * dim].copy_(embeddings)
+        self.entry_read()
+
+        main_stream = torch.cuda.current_stream()
+        for op in self._block_ops:
+            kind = op["kind"]
+            if kind == "-":
+                w = op["weights"]
+                run_linear_into(s.ffn_in, w.w1, s.dense_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf)
+                op["act"]()
+                run_linear_into(s.dense_mid, w.w2, s.mix_out, x_fp8=s.dense_mid_q, x_sf=s.dense_mid_sf)
+                op["post_step"]()
+            elif kind == "M":
+                self._run_mixer(op["mixer"])
+                op["post_step"]()
+            else:
+                moe_w: LatentMoEWeights = op["moe_w"]
+                if self.side_stream is not None:
+                    assert self.fork_event is not None and self.join_event is not None
+                    self.fork_event.record(main_stream)
+                    self.side_stream.wait_event(self.fork_event)
+                    with torch.cuda.stream(self.side_stream):
+                        op["routed_moe"](s.shortcut_in)
+                    self.join_event.record(self.side_stream)
+
+                    self._run_mixer(op["mixer"])
+                    op["mid_step"]()
+                    run_linear_into(s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf)
+                    op["shared_act"]()
+                    run_linear_into(
+                        s.shared_mid, moe_w.shared_w2, s.shared_out, x_fp8=s.shared_mid_q, x_sf=s.shared_mid_sf
+                    )
+                    main_stream.wait_event(self.join_event)
+                else:
+                    self._run_mixer(op["mixer"])
+                    op["mid_step"]()
+                    op["routed_moe"](s.shortcut_in)
+                    run_linear_into(s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf)
+                    op["shared_act"]()
+                    run_linear_into(
+                        s.shared_mid, moe_w.shared_w2, s.shared_out, x_fp8=s.shared_mid_q, x_sf=s.shared_mid_sf
+                    )
+                op["post_step"]()
+
+        return s.final_hidden
