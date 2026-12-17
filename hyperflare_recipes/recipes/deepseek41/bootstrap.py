@@ -104,7 +104,7 @@ from .recipe import DeepSeek41Parameters, RECIPE
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
-from .decoder import PreparedDecoder, Scratch, DraftScratch
+from .decoder import PreparedDecoder, Scratch, DraftScratch, _is_dma_runtime
 from .decoder_prefill import encoder_capacities
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
@@ -2893,7 +2893,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         prefill_scratch_options = dict(
             engram_chunk_rows=prefill_engram_chunk_rows,
             share_engram_residual=share_engram_residual,
-            engram_full_projection=load_engram_full,
+            engram_full_projection=(
+                load_engram_full and _is_dma_runtime(prefill_collective)
+            ),
         )
         split_count = 0 if policy is None else int(policy.memory.scratch_pool_split)
         if split_count > 1:

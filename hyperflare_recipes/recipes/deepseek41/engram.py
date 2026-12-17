@@ -2863,7 +2863,7 @@ class PreparedEngram:
         )
         ag_runtime = dma_ag_runtime if (self.use_all_gather and is_dma) else runtime
         self.ag_is_dcp = False
-        if self.use_all_gather and is_dma and examples is not None and gathered.shape != (tokens, 6144):
+        if self.use_all_gather and examples is not None and gathered.shape != (tokens, 6144):
             gathered = declaration_tensor(examples, "engram.gathered", (tokens, 6144), torch.bfloat16, device)
         needs_gathered = (not self.direct_local) or self.use_all_gather
         checks = [(mask, (tokens,), torch.bool), (local, (chunk, local_cols), torch.bfloat16), (projected, (chunk, 25600), torch.bfloat16)]
