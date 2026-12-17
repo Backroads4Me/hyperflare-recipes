@@ -956,3 +956,35 @@ def test_compressed_tensors_still_rejects_quantized_lm_head():
     }
     with pytest.raises(CheckpointError, match="lm_head"):
         checkpoint._validate_config_and_quantization(cfg)
+
+
+@pytest.mark.parametrize(
+    ("recipe", "rank_bytes"),
+    [
+        (QWEN4_35B_RECIPE, (286_064_644, 143_032_324, 71_516_164)),
+        (RECIPE, (357_580_804, 178_790_404, 89_395_204)),
+    ],
+)
+@pytest.mark.parametrize("native_mxfp8", [True, False])
+def test_dflash2_nvfp4_draft_head_budgets_separate_storage(recipe, rank_bytes, native_mxfp8):
+    checkpoint = Qwen38Checkpoint(**vars(recipe.checkpoints[0]), mxfp8_lm_head=native_mxfp8)
+    shared = replace(
+        recipe.parameters,
+        speculation=replace(recipe.parameters.speculation, method="dflash2", draft_tokens=7),
+    )
+    separate = replace(
+        shared,
+        draft_quantization=replace(shared.draft_quantization, draft_head_quantization="nvfp4"),
+    )
+    for world_size, expected in zip((1, 2, 4), rank_bytes, strict=True):
+        context = ParameterContext(
+            recipe=recipe,
+            checkpoint=checkpoint,
+            root=separate,
+            defaults=recipe.parameters,
+            gpus=(),
+            world_size=world_size,
+        )
+        separate.validate(context)
+        baseline = recipe.weights_bytes(checkpoint, world_size, shared)
+        assert recipe.weights_bytes(checkpoint, world_size, separate) == baseline + expected

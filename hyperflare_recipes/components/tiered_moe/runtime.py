@@ -107,6 +107,8 @@ def direct_pool_nvfp4_slab_compatible(
         return False
     if getattr(layout, "template_rep_spec", None) is not None:
         return False
+    if csf_resident and int(getattr(layout, "csf_destination", 0)) != 0:
+        return False
     impl_plan = getattr(layout, "template_impl_plan", None)
     quant_modes = getattr(impl_plan, "quant_modes", ())
     activation = str(getattr(impl_plan, "activation", "silu"))

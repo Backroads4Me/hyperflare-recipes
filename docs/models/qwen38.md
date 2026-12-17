@@ -16,8 +16,11 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   (`quant_algo: "MXFP8"` with `group_size: 32` or `weight_block_size: [1, 32]`);
   native MXFP8 vocabulary heads are
   loaded directly and shared across target decoding, prompt logprobs, prefix
-  resume, MTP (without synthesizing an NVFP4 draft head), and DFlash2
-  (DFlash2 draft head conversion requires BF16 checkpoint `lm_head`).
+  resume, MTP (without synthesizing an NVFP4 draft head), and DFlash2 by
+  default. With `--draft-head-quantization nvfp4`, preparation derives a
+  separate NVFP4 proposal head from BF16 or native MXFP8 `lm_head` weights
+  (keeping the target head for verification); `--draft-head-quantization mxfp8`
+  requires a BF16 checkpoint `lm_head`.
   Qwen PLE n-gram tables (26.8 GiB for Flash Next) store once in the core and
   deliver indirectly into GPU row buffers before layer 1; Helios reads from disk
   by default (sharing reader and row cache across local GPUs) or from host RAM
@@ -70,8 +73,13 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     slabs (using zero-copy direct-pool kernels on W4A4 paths when rank-local
     intermediate width is divisible by 128 and staged per-layer CSF scale
     expansion otherwise).
-  - `--enable-offload` (`--offload-only`, `--offload-predictor`): exports a
-    unified fixed-residency + 3-tier MoE offload core on SM120/SM121.
+  - `--enable-offload` (`--offload-only`, `--offload-predictor`,
+    `--offload-max-concurrency`): exports a unified fixed-residency + 3-tier
+    MoE offload core on SM120/SM121. Unified exports strip resident
+    `--max-concurrency`, `--speculative-token-capacity`, and
+    `--speculative-graph-budget` for offload (`-pool`) children, clamping them
+    to the offload default (`4`) unless `--offload-max-concurrency N|TP:N,...`
+    sets a scalar or per-TP concurrency.
   - `--shard-hyperconnections`: partitions the 320-wide hyperconnection
     bottleneck across TP2/TP4 (rounds partial gate logits to BF16 before
     reduction, changing rounding vs replicated default; incompatible with

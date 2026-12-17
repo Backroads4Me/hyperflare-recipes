@@ -247,6 +247,9 @@ def test_qwen4_dflash2_preparation(tmp_path):
     native = Qwen38Checkpoint(**vars(RECIPE.checkpoints[0]), mxfp8_lm_head=True)
     ctx = ParameterContext(recipe=RECIPE, checkpoint=native, root=params, defaults=base, gpus=(), world_size=1)
     params.validate(ctx)
-    separate = replace(params, draft_quantization=replace(params.draft_quantization, draft_head_quantization="nvfp4"))
+    separate_nvfp4 = replace(params, draft_quantization=replace(params.draft_quantization, draft_head_quantization="nvfp4"))
+    separate_nvfp4.validate(replace(ctx, root=separate_nvfp4))
+    assert RECIPE.weights_bytes(native, 1, separate_nvfp4) == RECIPE.weights_bytes(native, 1, params) + 286_064_644
+    separate_mxfp8 = replace(params, draft_quantization=replace(params.draft_quantization, draft_head_quantization="mxfp8"))
     with pytest.raises(UsageError, match="already MXFP8"):
-        separate.validate(replace(ctx, root=separate))
+        separate_mxfp8.validate(replace(ctx, root=separate_mxfp8))

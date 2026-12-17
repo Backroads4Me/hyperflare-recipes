@@ -4277,12 +4277,61 @@ def test_unified_offload_isolates_resident_max_concurrency_and_supports_offload_
         res_e, off_e = root_sched.unified_export_entries(tp_ctx, kernel_cache=tmp_path / "k")
         assert res_e.parameters.max_concurrency == 64
         assert off_e.parameters.max_concurrency == expected_off_mc
+        assert off_e.parameters.tiered_moe_offload.offload_max_concurrency is None
         assert off_e.extra_args[-2:] == ("--max-concurrency", str(expected_off_mc))
         # Validating resolved child parameters with derived explicit_flags succeeds cleanly.
         child_explicit = (tp_ctx.explicit_flags - frozenset(off_e.strip_flags)) | flags_from_extra_args(off_e.extra_args)
         off_e.parameters.tiered_moe_offload.validate(
             replace(tp_ctx, root=off_e.parameters, explicit_flags=child_explicit)
         )
+
+    # Parent CLI values below offload defaults do not leak into stripped offload child plans.
+    low_parent = replace(
+        root,
+        max_concurrency=2,
+        speculation=replace(base_spec, token_capacity=6),
+        tiered_moe_offload=replace(root.tiered_moe_offload, offload_max_concurrency="2:8"),
+    )
+    tp1_low_ctx = replace(ctx_tp2, root=low_parent, world_size=1, explicit_flags=explicit_res | {"--offload-max-concurrency"})
+    res_low, off_low = low_parent.unified_export_entries(tp1_low_ctx, kernel_cache=tmp_path / "k")
+    assert res_low.parameters.max_concurrency == 2
+    assert off_low.parameters.max_concurrency == 4
+    assert off_low.parameters.speculation.token_capacity == 8
+    assert "--max-concurrency" not in off_low.extra_args
+
+    tp2_low_ctx = replace(ctx_tp2, root=low_parent, world_size=2, explicit_flags=explicit_res | {"--offload-max-concurrency"})
+    _, off_tp2 = low_parent.unified_export_entries(tp2_low_ctx, kernel_cache=tmp_path / "k")
+    assert off_tp2.parameters.max_concurrency == 8
+    assert off_tp2.extra_args[-2:] == ("--max-concurrency", "8")
+
+    # End-to-end CLI resolution rejects conflicting --max-concurrency + --offload-max-concurrency on --offload-only,
+    # accepts non-conflicting --offload-only --offload-max-concurrency, and rejects per-TP schedules on non-export.
+    from ignition.cli import parse_args, preparation
+    from hyperflare_recipes.recipes import recipes as all_recipes, resolve as resolve_model
+
+    model = resolve_model("qwen3.8-flash")
+    conflict_args = parse_args(
+        ["export", "qwen3.8-flash", "--enable-offload", "--offload-only",
+         "--max-concurrency", "16", "--offload-max-concurrency", "8"],
+        recipes=all_recipes(),
+    )
+    with pytest.raises(UsageError, match="cannot accompany explicit --max-concurrency"):
+        preparation.resolve_parameters(model, conflict_args, None)
+
+    direct_offload_args = parse_args(
+        ["export", "qwen3.8-flash", "--enable-offload", "--offload-only", "--offload-max-concurrency", "8"],
+        recipes=all_recipes(),
+    )
+    direct_resolved = preparation.resolve_parameters(model, direct_offload_args, None)
+    assert direct_resolved.max_concurrency == 8
+    assert direct_resolved.tiered_moe_offload.offload_max_concurrency == "8"
+
+    bench_sched_args = parse_args(
+        ["bench", "qwen3.8-flash", "--enable-offload", "--offload-max-concurrency", "1:4"],
+        recipes=all_recipes(),
+    )
+    with pytest.raises(UsageError, match="ignition export with --tp only"):
+        preparation.resolve_parameters(model, bench_sched_args, None)
 
     # Validation rejections.
     disabled = replace(root.tiered_moe_offload, enabled=False, offload_max_concurrency="4")
@@ -4294,4 +4343,79 @@ def test_unified_offload_isolates_resident_max_concurrency_and_supports_offload_
     conflict = replace(root.tiered_moe_offload, offload_only=True, offload_max_concurrency="8")
     with pytest.raises(UsageError, match="cannot accompany explicit --max-concurrency"):
         conflict.validate(ctx_tp2)
+
+
+def test_resident_csf_destination_metadata_and_direct_pool_guard(monkeypatch):
+    """Resident CSF destination=1 disables direct-pool NVFP4, emits manifest metadata, and rejects invalid destinations."""
+    from dataclasses import replace
+    from hyperflare_recipes.components.tiered_moe.ops import (
+        _op_expand_csf_scales,
+        precompile_staged_csf_scales,
+    )
+    from hyperflare_recipes.components.tiered_moe.packer import ExpertSlabLayout
+    from hyperflare_recipes.components.tiered_moe.runtime import (
+        TieredMoeAttachment,
+        direct_pool_nvfp4_slab_compatible,
+    )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    base_layout = ExpertSlabLayout(
+        w1_shape=(1024, 1024),
+        w2_shape=(2048, 256),
+        w1s_shape=(1024, 128),
+        w2s_shape=(2048, 32),
+        w1_dtype=torch.uint8,
+        w2_dtype=torch.uint8,
+        w1s_dtype=torch.float8_e4m3fn,
+        w2s_dtype=torch.float8_e4m3fn,
+        b_w1=1024 * 1024,
+        b_w2=2048 * 256,
+        b_w1s=0,
+        b_w2s=0,
+        slab_bytes=((1024 * 1024 + 2048 * 256 + 4095) // 4096) * 4096,
+        template_impl_type=object,
+        template_impl_plan=SimpleNamespace(quant_modes=("nvfp4",), activation="silu", w13_layout="w13"),
+        template_outer_plan=SimpleNamespace(),
+        csf_resident_scales=True,
+        csf_destination=0,
+    )
+    assert direct_pool_nvfp4_slab_compatible(
+        base_layout, hidden=2048, inter=512, device=torch.device("cuda:0"), csf_resident=True
+    ) is True
+    assert direct_pool_nvfp4_slab_compatible(
+        replace(base_layout, csf_destination=1),
+        hidden=2048, inter=512, device=torch.device("cuda:0"), csf_resident=True,
+    ) is False
+
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+
+    offload_params = TieredMoeOffloadParameters(enabled=True, predictor_mode="none")
+    att_d0 = TieredMoeAttachment(
+        offload_params,
+        packer=SimpleNamespace(layout=base_layout, uses_canonical_atoms=False, trellis_layout=None),
+    )
+    fields_d0 = att_d0.identity_fields()
+    assert fields_d0["tiered_moe_csf_resident"] == "1"
+    assert "tiered_moe_csf_destination" not in fields_d0
+
+    att_d1 = TieredMoeAttachment(
+        offload_params,
+        packer=SimpleNamespace(layout=replace(base_layout, csf_destination=1), uses_canonical_atoms=False, trellis_layout=None),
+    )
+    fields_d1 = att_d1.identity_fields()
+    assert fields_d1["tiered_moe_csf_resident"] == "1"
+    assert fields_d1["tiered_moe_csf_destination"] == "1"
+
+    empty_u8 = torch.empty((1,), dtype=torch.uint8)
+    empty_i32 = torch.empty((1,), dtype=torch.int32)
+    with pytest.raises(ValueError, match="unsupported resident CSF destination"):
+        _op_expand_csf_scales(
+            empty_u8, empty_u8, empty_i32, empty_i32, empty_i32, empty_i32,
+            empty_u8, empty_u8, empty_u8, empty_u8,
+            1, 256, 128, 256, 1, "/tmp", 2,
+        )
+    with pytest.raises(ValueError, match="unsupported resident CSF destination"):
+        precompile_staged_csf_scales(
+            empty_u8, empty_u8, hidden=256, inter=128, num_experts=1, csf_destination=2,
+        )
 

@@ -833,6 +833,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             extra = draft_head.values.nbytes + draft_head.scale_mma.nbytes + draft_head.global_scale.nbytes
             weights = replace(weights, allocated_bytes=weights.allocated_bytes + extra)
         elif has_parallel_draft and config.draft_head_quantization is not None:
+            from b12x.gemm.blockscaled import MXFP8LinearWeight
             from hyperflare_recipes.components.vocabulary import (
                 mxfp8_draft_head,
                 nvfp4_draft_head,
@@ -840,14 +841,20 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             )
 
             head = weights.target_lm_head
+            is_bf16 = isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16
             if config.draft_head_quantization == "nvfp4":
-                draft_head = (
-                    nvfp4_draft_head(head)
-                    if isinstance(head, torch.Tensor)
-                    else nvfp4_draft_projection(head)
-                )
+                if is_bf16:
+                    draft_head = nvfp4_draft_head(head)
+                elif isinstance(head, MXFP8LinearWeight):
+                    draft_head = nvfp4_draft_projection(head)
+                else:
+                    raise ValueError(
+                        "NVFP4 draft head conversion requires BF16 or MXFP8 checkpoint vocabulary weights"
+                    )
+                extra = draft_head.values.nbytes + draft_head.scale_mma.nbytes + draft_head.global_scale.nbytes
+                weights = replace(weights, allocated_bytes=weights.allocated_bytes + extra)
             else:
-                if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
+                if not is_bf16:
                     raise ValueError("MXFP8 draft head conversion requires BF16 checkpoint vocabulary weights")
                 draft_head = mxfp8_draft_head(head)
             del head
