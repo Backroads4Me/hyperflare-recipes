@@ -658,7 +658,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
         scope=ParameterScope.NONE,
         default_label="4 (clamped offload default)",
         help="maximum simultaneously active requests for tiered MoE offload (-pool) deployments "
-             "(single integer N or per-TP schedule TP:N,... when combined with --tp; default: 4)",
+             "(single integer N or per-TP schedule TP:N,... for unified --tp export; default: 4)",
     )
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
@@ -771,7 +771,10 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     min_value=1,
                     max_value=getattr(root, "max_concurrency_limit", None),
                 )
-                if not (isinstance(parsed_offload_mc, dict) and context.command is not None and context.command != "export"):
+                if not (
+                    isinstance(parsed_offload_mc, dict)
+                    and (self.offload_only or (context.command is not None and context.command != "export"))
+                ):
                     tp_sizes = tuple(getattr(context, "tp_sizes", ()))
                     default_offload_mc = min(max_concurrency, self.default_max_concurrency)
                     resolved_mc, resolved_explicit = resolve_tp_int_value(
@@ -888,6 +891,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 if context.command is not None and context.command != "export":
                     raise UsageError(
                         "--offload-max-concurrency per-TP mapping is supported by ignition export with --tp only"
+                    )
+                if self.offload_only:
+                    raise UsageError(
+                        "--offload-max-concurrency per-TP mapping is for unified export; "
+                        "use --max-concurrency TP:N,... with --offload-only"
                     )
                 validate_tp_int_schedule(
                     parsed_offload_mc,

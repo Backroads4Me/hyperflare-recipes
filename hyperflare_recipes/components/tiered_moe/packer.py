@@ -2207,6 +2207,7 @@ class TieredExpertExtentPacker:
         w2s: torch.Tensor | None,
         *,
         csf_resident: bool,
+        csf_destination: int = 0,
     ) -> tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.dtype]:
         """Derive expanded block-scale shapes and dtypes for ExpertSlabLayout."""
         if csf_resident:
@@ -2217,18 +2218,22 @@ class TieredExpertExtentPacker:
             else:
                 activation = str(getattr(getattr(impl, "plan", None), "activation", "silu"))
                 w1_rows = require_nvfp4_w1_rows(activation, self.config.intermediate_size)
-                w1s_shape = (
-                    ((w1_rows + 127) // 128) * 128,
-                    ((self.config.hidden_size // 16 + 3) // 4) * 4,
-                )
-            w2s_shape = (
-                tuple(src_w2s.shape[1:])
-                if src_w2s is not None
-                else (
+                if csf_destination == 1:
+                    w1s_shape = (self.config.hidden_size // 16, w1_rows)
+                else:
+                    w1s_shape = (
+                        ((w1_rows + 127) // 128) * 128,
+                        ((self.config.hidden_size // 16 + 3) // 4) * 4,
+                    )
+            if src_w2s is not None:
+                w2s_shape = tuple(src_w2s.shape[1:])
+            elif csf_destination == 1:
+                w2s_shape = (self.config.intermediate_size // 16, self.config.hidden_size)
+            else:
+                w2s_shape = (
                     ((self.config.hidden_size + 127) // 128) * 128,
                     ((self.config.intermediate_size // 16 + 3) // 4) * 4,
                 )
-            )
             w1s_dtype = src_w1s.dtype if src_w1s is not None else torch.float8_e4m3fn
             w2s_dtype = src_w2s.dtype if src_w2s is not None else torch.float8_e4m3fn
             return w1s_shape, w2s_shape, w1s_dtype, w2s_dtype
@@ -2418,7 +2423,7 @@ class TieredExpertExtentPacker:
                 )
             else:
                 w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
-                    impl, w1s, w2s, csf_resident=csf_resident
+                    impl, w1s, w2s, csf_resident=csf_resident, csf_destination=layer_csf_destination
                 )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
@@ -3298,7 +3303,7 @@ class TieredExpertExtentPacker:
                 )
             else:
                 w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
-                    impl, w1s, w2s, csf_resident=csf_resident
+                    impl, w1s, w2s, csf_resident=csf_resident, csf_destination=layer_csf_destination
                 )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,

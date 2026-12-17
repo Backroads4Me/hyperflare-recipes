@@ -4333,6 +4333,27 @@ def test_unified_offload_isolates_resident_max_concurrency_and_supports_offload_
     with pytest.raises(UsageError, match="ignition export with --tp only"):
         preparation.resolve_parameters(model, bench_sched_args, None)
 
+    offload_only_sched_args = parse_args(
+        ["export", "qwen3.8-flash", "--tp", "1,2", "--enable-offload", "--offload-only",
+         "--offload-max-concurrency", "1:4,2:8"],
+        recipes=all_recipes(),
+    )
+    with pytest.raises(UsageError, match="use --max-concurrency TP:N,... with --offload-only"):
+        preparation.resolve_parameters(
+            model, offload_only_sched_args, None, tp_sizes=(1, 2), world_size=1, command="export",
+        )
+
+    offload_only_mc_sched_args = parse_args(
+        ["export", "qwen3.8-flash", "--tp", "1,2", "--enable-offload", "--offload-only",
+         "--max-concurrency", "1:4,2:8"],
+        recipes=all_recipes(),
+    )
+    for tp, expected_mc in ((1, 4), (2, 8)):
+        resolved_tp = preparation.resolve_parameters(
+            model, offload_only_mc_sched_args, None, tp_sizes=(1, 2), world_size=tp, command="export",
+        )
+        assert resolved_tp.max_concurrency == expected_mc
+
     # Validation rejections.
     disabled = replace(root.tiered_moe_offload, enabled=False, offload_max_concurrency="4")
     with pytest.raises(UsageError, match="requires --enable-offload"):
@@ -4418,4 +4439,19 @@ def test_resident_csf_destination_metadata_and_direct_pool_guard(monkeypatch):
         precompile_staged_csf_scales(
             empty_u8, empty_u8, hidden=256, inter=128, num_experts=1, csf_destination=2,
         )
+
+    from hyperflare_recipes.components.tiered_moe.packer import TieredExpertExtentPacker, TieredMoeConfig
+
+    cfg_unaligned = TieredMoeConfig(
+        num_layers=1, num_experts=4, hidden_size=2560, intermediate_size=160, top_k=2,
+        extents_dir=Path("/tmp/csf-fallback-meta-unused"), predictor_mode="none",
+    )
+    packer = TieredExpertExtentPacker(cfg_unaligned)
+    stub_impl = SimpleNamespace(plan=SimpleNamespace(activation="silu"))
+    assert packer._scale_layout_metadata(stub_impl, None, None, csf_resident=True, csf_destination=0) == (
+        (384, 160), (2560, 12), torch.float8_e4m3fn, torch.float8_e4m3fn,
+    )
+    assert packer._scale_layout_metadata(stub_impl, None, None, csf_resident=True, csf_destination=1) == (
+        (160, 320), (10, 2560), torch.float8_e4m3fn, torch.float8_e4m3fn,
+    )
 
