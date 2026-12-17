@@ -108,6 +108,7 @@ class QwenMoeWeights:
     experts: fused_moe.PreparedExperts | object
     shared: SharedExpertWeights
     experts_a4_prefill: bool = False
+    experts_a4_prefill_terms: int | None = None
     shared_replicated: SharedExpertWeights | None = None
     router_and_gate: torch.Tensor | None = None
 
@@ -180,6 +181,8 @@ class QwenMoeWeights:
         )
         device = torch.device(loader.device)
         is_sm120 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
+        prefill_mode = getattr(loader, "moe_prefill_activation", None)
+        a4_prefill_terms = 2 if (experts_a4_prefill and prefill_mode == "a4-2term") else None
         shared_replicated = (
             SharedExpertWeights.load_replicated(loader, layer, gate=shared.gate)
             if (
@@ -189,6 +192,7 @@ class QwenMoeWeights:
                 and layer >= 1
                 and loader.shard.world_size > 1
                 and experts_a4_prefill
+                and a4_prefill_terms is None
             )
             else None
         )
@@ -197,6 +201,7 @@ class QwenMoeWeights:
             experts,
             shared,
             experts_a4_prefill=experts_a4_prefill,
+            experts_a4_prefill_terms=a4_prefill_terms,
             shared_replicated=shared_replicated,
             router_and_gate=router_and_gate,
         )
@@ -287,7 +292,10 @@ class PreparedSharedExpert(PreparedMLP):
 
     def __init__(self, source, weights: SharedExpertWeights, *, session: PreparationSession, name: str,
                  scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None,
-                 gate_source: torch.Tensor | None = None, encoded=None, include_gate: bool = True):
+                 gate_source: torch.Tensor | None = None, encoded=None, include_gate: bool = True,
+                 dense_activation_mode: str = "auto"):
+        if dense_activation_mode not in ("auto", "a16", "quantized"):
+            raise ValueError("shared expert dense_activation_mode must be 'auto', 'a16', or 'quantized'")
         if source.ndim != 2 or source.shape[1] not in (2048, 2560) or source.dtype != torch.bfloat16:
             raise ValueError("shared expert input must be BF16 [tokens, hidden_size]")
         hidden_size = source.shape[1]
@@ -311,7 +319,8 @@ class PreparedSharedExpert(PreparedMLP):
         self.scratch = scratch
         super().__init__(source, MLPWeights(weights.gate_up, weights.down), self.gate_up,
             self.intermediate, self.projected, session=session, name=name,
-            workspace=projection_workspace, activation_mode="auto", encoded=encoded)
+            workspace=projection_workspace, activation_mode=dense_activation_mode,
+            encoded=None if dense_activation_mode == "a16" else encoded)
         self.output = scratch.output
         gate_input = source if gate_source is None else gate_source
         if (gate_input.ndim != 2 or gate_input.shape[1] != hidden_size or gate_input.dtype != torch.bfloat16
@@ -362,7 +371,7 @@ class PreparedQwenMoe:
                  num_valid_tokens: torch.Tensor | None = None, reserve_sms: int = 0,
                  shard_source: torch.Tensor | None = None, allow_row_shard_a4: bool = False,
                  local_shared_scratch: SharedExpertScratch | None = None,
-                 shared_encoding=None):
+                 shared_encoding=None, dense_activation_mode: str = "auto"):
         num_experts, hidden_size = weights.experts.num_experts, weights.experts.hidden_size
         if (num_experts, hidden_size) not in ((512, 2560), (256, 2048)):
             raise ValueError("Qwen MoE requires all 512 experts (hidden 2560) or all 256 experts (hidden 2048)")
@@ -434,10 +443,13 @@ class PreparedQwenMoe:
             session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
             scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source,
-            encoded=shared_encoding, include_gate=not self._packed_router_gate)
+            encoded=None if dense_activation_mode == "a16" else shared_encoding,
+            include_gate=not self._packed_router_gate, dense_activation_mode=dense_activation_mode)
+        use_a4_prefill = bool(prefill and weights.experts_a4_prefill)
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
-            router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill,
+            router_plan=self.routing.plan, a4_prefill=use_a4_prefill,
+            a4_prefill_terms=weights.experts_a4_prefill_terms if use_a4_prefill else None,
             reserve_sms=reserve_sms)
         tokens = int(source.shape[0])
         self.supports_row_shard_a4 = bool(
@@ -456,6 +468,7 @@ class PreparedQwenMoe:
                 scratch=local_shared_scratch,
                 projection_workspace=projection_workspace,
                 include_gate=not self._packed_router_gate,
+                dense_activation_mode=dense_activation_mode,
             )
             if self.supports_row_shard_a4
             else None

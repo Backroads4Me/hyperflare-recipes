@@ -253,14 +253,21 @@ class QwenWeightLoader(DirectWeightLoader):
     # Class defaults preserved for lightweight test subclasses that bypass __init__.
     online_mxfp8: bool = False
     language_model_only: bool = False
+    moe_prefill_activation: str | None = None
 
     def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
+                 moe_prefill_activation=None,
                  expert_scale_compression=None, online_mxfp8=False, language_model_only=False, **kwargs):
         super().__init__(*args, **kwargs)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Qwen expert scale compression must be None or 'csf'")
+        if moe_prefill_activation not in (None, "a4", "a4-2term", "a16"):
+            raise ValueError("moe_prefill_activation must be None, 'a4', 'a4-2term', or 'a16'")
+        if moe_prefill_activation is not None and not force_moe_decode_a16:
+            raise ValueError("moe_prefill_activation requires force_moe_decode_a16")
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
+        self.moe_prefill_activation = moe_prefill_activation
         self.expert_scale_compression = expert_scale_compression
         self.online_mxfp8 = bool(online_mxfp8)
         self.language_model_only = bool(language_model_only)
@@ -491,7 +498,7 @@ class QwenWeightLoader(DirectWeightLoader):
         return out
 
     def layer_uses_a4_prefill(self, layer: int) -> bool:
-        if not self.force_moe_decode_a16:
+        if not self.force_moe_decode_a16 or getattr(self, "moe_prefill_activation", None) == "a16":
             return False
         from ignition.preparation.quantization import expert_format
 
@@ -515,6 +522,7 @@ class QwenWeightLoader(DirectWeightLoader):
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
+        use_a4_prefill = bool(self.force_moe_decode_a16 and self.moe_prefill_activation != "a16")
         if self.expert_scale_compression is not None:
             if fmt not in _NVFP4_EXPERT_FORMATS:
                 raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
@@ -533,7 +541,8 @@ class QwenWeightLoader(DirectWeightLoader):
             if (g.moe_intermediate_size // self.shard.world_size) % 64:
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
             mode = "a16"
-            activation_options["a4_prefill"] = True
+            if use_a4_prefill:
+                activation_options["a4_prefill"] = True
         if fmt != "nvfp4_csf":
             compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
             if compressed and mode == "a16":
@@ -544,7 +553,7 @@ class QwenWeightLoader(DirectWeightLoader):
                     "global_scale_name": "weight_global_scale",
                     "global_scale_kind": "reciprocal",
                     "input_scale_name": (
-                        "input_global_scale" if (mode == "a4" or self.force_moe_decode_a16) else None
+                        "input_global_scale" if (mode == "a4" or use_a4_prefill) else None
                     ),
                 }
                 if compressed
@@ -557,7 +566,7 @@ class QwenWeightLoader(DirectWeightLoader):
                 intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32 if fmt == "mxfp4" else 16),
                 scale_vectors=(
                     _expert_scale_vectors(self._sources, layer, ids, compressed=compressed)
-                    if mode == "a4" or self.force_moe_decode_a16
+                    if mode == "a4" or use_a4_prefill
                     else None
                 ),
                 scale_compression=self.expert_scale_compression,
