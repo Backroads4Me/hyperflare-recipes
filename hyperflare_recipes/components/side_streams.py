@@ -136,9 +136,26 @@ class Task:
         _wait_on(dependency, list(outputs), self.handle, target_stream_handle, bool(retire))
         return outputs
 
+    def close(self) -> None:
+        """Deregister this task so its closure no longer pins device tensors in module globals."""
+        _TASKS.pop(self.handle, None)
+        _EVENTS.pop(self.handle, None)
+        self.run = None
+
 
 def register(run, purpose, device, *, low_priority: bool = False, high_priority: bool = False):
     return Task(run, purpose, device, low_priority=low_priority, high_priority=high_priority)
+
+
+def unregister(task_or_handle) -> None:
+    """Deregister a previously registered side-stream ``Task`` or integer handle."""
+    if isinstance(task_or_handle, Task):
+        task_or_handle.close()
+        return
+    task = _TASKS.pop(int(task_or_handle), None)
+    _EVENTS.pop(int(task_or_handle), None)
+    if task is not None:
+        task.run = None
 
 
 def _tensor_byte_span(tensor: torch.Tensor) -> tuple[object, object, object] | None:

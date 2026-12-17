@@ -326,3 +326,45 @@ def test_side_streams_symbolic_zero_dim_byte_span_never_inverts():
         assert not statically_known_true(hi < lo)
         # Overlapping view on the same symbolic buffer is still conservatively flagged as overlapping.
         assert side_streams._spans_may_overlap(lo, hi, lo, hi)
+
+
+def test_side_streams_close_and_unregister_release_task_references():
+    """Task.close() and unregister() remove task/event entries and drop the closure reference."""
+    from hyperflare_recipes.components import side_streams
+
+    def _make_task(handle: int):
+        task = side_streams.Task.__new__(side_streams.Task)
+        task.handle = handle
+        task.run = lambda inputs, outputs: None
+        task.purpose = "close-test"
+        task.low_priority = False
+        task.high_priority = False
+        task.stream_handle = 0
+        side_streams._TASKS[handle] = task
+        side_streams._EVENTS[handle] = object()
+        return task
+
+    h1 = next(side_streams._HANDLES)
+    t1 = _make_task(h1)
+    t1.close()
+    assert h1 not in side_streams._TASKS
+    assert h1 not in side_streams._EVENTS
+    assert t1.run is None
+    # Idempotent repeat close.
+    t1.close()
+
+    h2 = next(side_streams._HANDLES)
+    t2 = _make_task(h2)
+    side_streams.unregister(t2)
+    assert h2 not in side_streams._TASKS
+    assert h2 not in side_streams._EVENTS
+    assert t2.run is None
+
+    h3 = next(side_streams._HANDLES)
+    t3 = _make_task(h3)
+    side_streams.unregister(h3)
+    assert h3 not in side_streams._TASKS
+    assert h3 not in side_streams._EVENTS
+    assert t3.run is None
+    # Unregistering an unknown handle is a no-op.
+    side_streams.unregister(h3)
