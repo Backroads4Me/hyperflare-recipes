@@ -270,7 +270,10 @@ class PreparedGDN:
         ba_shard_tokens: int | None = None,
         ba_shard_cols: int | None = None,
         allow_partial_input_encoded: bool = False,
+        dense_activation_mode: str = "auto",
     ) -> None:
+        if dense_activation_mode not in ("auto", "a16", "quantized"):
+            raise ValueError("GDN dense_activation_mode must be 'auto', 'a16', or 'quantized'")
         _validate_geometry(module)
         self.key_heads, self.value_heads = module.num_k_heads, module.num_v_heads
         self.conv_dim = (2 * self.key_heads + self.value_heads) * 128
@@ -376,6 +379,7 @@ class PreparedGDN:
 
         self.output_encoding = None
         if (prepare_projections and mode == "prefill" and partitions is None
+                and dense_activation_mode != "a16"
                 and not sm103.is_sm103(self.device) and isinstance(projections["out_proj"], MXFP8LinearWeight)):
             self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
                                    else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
@@ -406,6 +410,7 @@ class PreparedGDN:
             )
             can_encode_main = (
                 input_encoded is not None
+                and dense_activation_mode != "a16"
                 and not sm103.is_sm103(self.device)
                 and all(isinstance(projections[key], MXFP8LinearWeight) for key in main_keys)
             )
@@ -451,7 +456,7 @@ class PreparedGDN:
                 self.output_encoding if key == "out_proj"
                 else (input_encoded if key in self._input_encoded_keys else None)
             )
-            return QuantizedProjection(inputs, weight, output, activation_mode="auto",
+            return QuantizedProjection(inputs, weight, output, activation_mode=dense_activation_mode,
                                        allow_bf16_atomic_reduction=False if key == "in_proj_qkvzba" else None,
                                        workspace=projection_workspace, encoded=encoded, **options)
 

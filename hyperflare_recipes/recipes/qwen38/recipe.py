@@ -169,6 +169,27 @@ class Qwen38Parameters(RecipeParameters):
              " requires SM120/121 and separate prefill graphs",
         status_label=lambda v: "MoE decode A16 / prefill A4" if v else None,
     )
+    moe_prefill_activation: str | None = param(
+        None,
+        flag="--moe-prefill-activation",
+        choices=("a4", "a4-2term", "a16"),
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="a4 when --force-moe-decode-a16",
+        help="routed-expert activation precision during prefill when --force-moe-decode-a16 is enabled"
+             " (a4 = single-term NVFP4, a4-2term = two-term residual NVFP4, a16 = BF16 W4A16)",
+        status_label=lambda v: f"MoE prefill {v}" if v else None,
+    )
+    force_dense_a16: bool = param(
+        False,
+        flag="--force-dense-a16",
+        group="advanced options",
+        boolean_optional=True,
+        scope=ParameterScope.DEPLOYMENT,
+        help="keep BF16 activations (W8A16) for dense MXFP8 attention, shared-expert, and target head"
+             " projections across all row counts; requires SM120/121",
+        status_label=lambda v: "dense MXFP8 A16" if v else None,
+    )
     shard_hyperconnections: bool = param(
         False,
         flag="--shard-hyperconnections",
@@ -277,6 +298,13 @@ class Qwen38Parameters(RecipeParameters):
                 raise UsageError(
                     "--force-moe-decode-a16 cannot accompany --mixed-prefill: combined rows share one expert precision"
                 )
+        if self.moe_prefill_activation is not None and not self.force_moe_decode_a16:
+            raise UsageError("--moe-prefill-activation requires --force-moe-decode-a16")
+        if self.force_dense_a16:
+            if self.native_dense_activations.enabled:
+                raise UsageError("--force-dense-a16 cannot accompany --native-dense-activations")
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--force-dense-a16 requires SM120/121 GPUs")
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
         if self.steering_sidecar is not None:

@@ -144,6 +144,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.force_moe_decode_a16
 
     @property
+    def moe_prefill_activation(self) -> str | None:
+        return self.parameters.moe_prefill_activation
+
+    @property
+    def force_dense_a16(self) -> bool:
+        return self.parameters.force_dense_a16
+
+    @property
     def expert_scale_compression(self) -> str | None:
         return self.parameters.expert_scale_compression.encoding
 
@@ -259,6 +267,10 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("force_moe_decode_a16 requires separate prefill and decode graphs")
             if (self.geometry.moe_intermediate_size // len(self.devices or (self.device,))) % 64:
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
+        if self.moe_prefill_activation is not None and not self.force_moe_decode_a16:
+            raise ValueError("--moe-prefill-activation requires --force-moe-decode-a16")
+        if self.force_dense_a16 and self.native_dense_activations:
+            raise ValueError("--force-dense-a16 cannot accompany --native-dense-activations")
         if self.shard_hyperconnections and len(self.devices or (self.device,)) < 2:
             raise ValueError("--shard-hyperconnections requires tensor parallelism")
         if self.steering_sidecar is not None and self.shard_hyperconnections:
@@ -404,6 +416,9 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
+            **({"moe_prefill_activation": config.moe_prefill_activation}
+               if config.moe_prefill_activation is not None else {}),
+            **({"force_dense_a16": True} if config.force_dense_a16 else {}),
             expert_scale_compression=config.expert_scale_compression,
             shard_hyperconnections=config.shard_hyperconnections,
             **({"language_model_only": True} if config.image_concurrency == 0 else {}),
@@ -797,6 +812,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
             shard_hyperconnections=config.shard_hyperconnections,
             force_moe_decode_a16=config.force_moe_decode_a16,
+            moe_prefill_activation=config.moe_prefill_activation,
+            force_dense_a16=config.force_dense_a16,
             expert_scale_compression=config.expert_scale_compression,
             tiered_packer=tiered.packer,
             include_replicated_row_shard=include_replicated_row_shard,
@@ -961,11 +978,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     tether_identity = _tether_identity(config, draft_config) if has_tether else None
     session = preparation_session(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
-        native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
+        native_dense_activations=config.native_dense_activations, force_dense_a16=config.force_dense_a16,
+        moe_prefill_activation=config.moe_prefill_activation,
+        lock_gpu_clocks=config.lock_gpu_clocks,
         device=device, checkpoint=REVISION if g is QWEN38_GEOMETRY else g.name, coordinator=coordinator,
         namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
                    "shard_hyperconnections": config.shard_hyperconnections,
                    "force_moe_decode_a16": config.force_moe_decode_a16,
+                   **({"moe_prefill_activation": config.moe_prefill_activation}
+                      if config.moe_prefill_activation is not None else {}),
+                   **({"force_dense_a16": True} if config.force_dense_a16 else {}),
                    "speculative_method": config.speculative_method,
                    **({"tether": tether_identity} if has_tether else {}),
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
@@ -1276,7 +1298,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                         session=session, name=name, vocabulary_runtime=vocabulary_collective,
                         result_runtime=result_collective,
                         local_logits=None if scratch.local_logits is None else scratch.local_logits[:capacity],
-                        coordinator=coordinator, sampling_workspace=sampling_workspace, workspace=workspaces)
+                        coordinator=coordinator, sampling_workspace=sampling_workspace, workspace=workspaces,
+                        dense_activation_mode=weights.dense_activation_mode)
                     resume.functional(session=session)
                     forward = speculation.resume(resume) if enabled else resume
                     add(name, forward, "resume", capacity, 1, forward_fields, enabled=enabled)
@@ -1383,6 +1406,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             "compiled_decoder": compile_decoder, "rank": rank, "world_size": shard.world_size,
             "shard_hyperconnections": config.shard_hyperconnections,
             "force_moe_decode_a16": config.force_moe_decode_a16,
+            "moe_prefill_activation": config.moe_prefill_activation,
+            "force_dense_a16": config.force_dense_a16,
             "expert_scale_compression": config.expert_scale_compression,
             "target_head_quantization": config.target_head_quantization}
         if scoring is not None:

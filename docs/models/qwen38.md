@@ -53,8 +53,16 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
     `dflash2`).
   - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
-    decode/verification while keeping calibrated A4 prefill; requires SM120/SM121
-    and rank-local intermediate width divisible by 64 (TP1/2).
+    decode/verification while keeping calibrated A4 prefill by default; requires
+    SM120/SM121 and rank-local intermediate width divisible by 64 (TP1/2).
+  - `--moe-prefill-activation {a4,a4-2term,a16}`: selects the routed-expert
+    prefill activation precision when `--force-moe-decode-a16` is enabled
+    (`a4` = single-term NVFP4, `a4-2term` = two-term residual NVFP4,
+    `a16` = BF16 W4A16 across both prefill and decode).
+  - `--force-dense-a16`: keeps BF16 activations (W8A16) for dense MXFP8
+    attention, GDN, shared-expert, and target vocabulary head projections across
+    all row counts, disabling fused MXFP8 activation-encoding shortcuts;
+    requires SM120/SM121 and rejects `--native-dense-activations`.
   - `--expert-scale-compression csf`: losslessly compresses NVFP4 routed-expert
     scales on SM120/SM121 with shared per-rank scratch. Works alongside
     `--enable-offload` on W4A4 NVFP4 paths by keeping compressed CSF scales
