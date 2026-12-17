@@ -357,8 +357,14 @@ def _gated_rms_norm_kernel(
     eps,
     N_GROUPS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
 ):
-    """Per-head Mamba-2 gated RMSNorm: ``RMSNorm(x, group_size=64) * SiLU(gate)``."""
+    """Per-head Mamba-2 gated RMSNorm (``group_size=64``, SiLU gate).
+
+    With ``NORM_BEFORE_GATE=False`` (NemoChonk / Mamba-2 default), computes
+    ``RMSNorm(x * SiLU(gate), weight)``; with ``NORM_BEFORE_GATE=True``, computes
+    ``RMSNorm(x, weight) * SiLU(gate)``.
+    """
     row = tl.program_id(0).to(tl.int64)
     group = tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, GROUP_SIZE)
@@ -366,10 +372,15 @@ def _gated_rms_norm_kernel(
     x = tl.load(x_ptr + row * x_row_stride + ch).to(tl.float32)
     g = tl.load(gate_ptr + row * gate_row_stride + ch).to(tl.float32)
     w = tl.load(weight_ptr + ch).to(tl.float32)
-    var = libdevice.div_rn(tl.sum(x * x, axis=0), tl.full([], GROUP_SIZE, tl.float32))
-    normed = x * libdevice.rsqrt(var + eps) * w
-    gated = normed * (g * tl.sigmoid(g))
-    tl.store(out_ptr + row * out_row_stride + ch, gated.to(out_ptr.dtype.element_ty))
+    silu_g = g * tl.sigmoid(g)
+    if NORM_BEFORE_GATE:
+        var = libdevice.div_rn(tl.sum(x * x, axis=0), tl.full([], GROUP_SIZE, tl.float32))
+        out = x * libdevice.rsqrt(var + eps) * w * silu_g
+    else:
+        gx = x * silu_g
+        var = libdevice.div_rn(tl.sum(gx * gx, axis=0), tl.full([], GROUP_SIZE, tl.float32))
+        out = gx * libdevice.rsqrt(var + eps) * w
+    tl.store(out_ptr + row * out_row_stride + ch, out.to(out_ptr.dtype.element_ty))
 
 
 class PreparedGdpDecodePrep:
@@ -448,6 +459,14 @@ class PreparedGdpDecodePrep:
             v_out.stride(0),
             v_out.stride(1),
         )
+        valid_slots = (
+            conv_step_indices[conv_step_indices >= 0].unique().long()
+            if scatter_per_tok
+            else (init_indices if out_indices is None else out_indices)[
+                (init_indices if out_indices is None else out_indices) >= 0
+            ].unique().long()
+        )
+        saved_conv = conv_state.index_select(0, valid_slots).clone() if (update_state and valid_slots.numel() > 0) else None
         self.compiled = warmup_triton(
             _gdp_decode_conv1d_silu_scatter_kernel,
             self._args,
@@ -455,6 +474,8 @@ class PreparedGdpDecodePrep:
             num_warps=self.num_warps,
             **self.options,
         )
+        if saved_conv is not None:
+            conv_state.index_copy_(0, valid_slots, saved_conv)
 
     def __call__(self) -> None:
         launch_triton(
@@ -570,6 +591,8 @@ class PreparedGdpPrefillPrep:
                 conv_state.stride(0),
                 conv_state.stride(1),
             )
+            valid_slots = state_indices[state_indices >= 0].unique().long()
+            saved_conv = conv_state.index_select(0, valid_slots).clone() if valid_slots.numel() > 0 else None
             self._save_compiled = warmup_triton(
                 _gdp_prefill_save_conv_state_kernel,
                 self._save_args,
@@ -577,6 +600,8 @@ class PreparedGdpPrefillPrep:
                 num_warps=self.num_warps,
                 **self._save_opts,
             )
+            if saved_conv is not None:
+                conv_state.index_copy_(0, valid_slots, saved_conv)
 
     def __call__(self) -> None:
         launch_triton(
@@ -599,7 +624,7 @@ class PreparedGdpPrefillPrep:
 
 
 class PreparedGatedRmsNorm:
-    """Prepared per-head Mamba-2 gated RMSNorm (``group_size=64``, SiLU gate) for GDP output."""
+    """Prepared per-head Mamba-2 gated RMSNorm (``group_size=64``, SiLU gate, ``norm_before_gate=False``)."""
 
     def __init__(
         self,
@@ -610,6 +635,7 @@ class PreparedGatedRmsNorm:
         *,
         group_size: int = 64,
         eps: float = 1e-5,
+        norm_before_gate: bool = False,
     ) -> None:
         if x.ndim != 2 or gate.shape != x.shape or output.shape != x.shape:
             raise ValueError("Expected matching 2D tensors [rows, H_V * V_DIM]")
@@ -619,7 +645,11 @@ class PreparedGatedRmsNorm:
         n_groups = width // group_size
         self.grid = (rows, n_groups, 1)
         self.num_warps = 2
-        self.options = {"N_GROUPS": n_groups, "GROUP_SIZE": group_size}
+        self.options = {
+            "N_GROUPS": n_groups,
+            "GROUP_SIZE": group_size,
+            "NORM_BEFORE_GATE": norm_before_gate,
+        }
         self._args = (
             x,
             gate,
@@ -939,7 +969,14 @@ class Sm103GdpPrefill:
             self.bounded_decay = None
             decay_in = decay
 
+        # Preserve caller state_pool rows touched during cuDNN graph warmup so
+        # preparation has no side-effect mutation on live state slots.
+        valid_slots = state_indices[state_indices >= 0].unique().long()
+        saved_slots = ssm_state.index_select(0, valid_slots).clone() if valid_slots.numel() > 0 else None
+
         # Build and cache the cuDNN Frost graph during preparation.
+        # Evict any prior entry matching this exact execution so `built` captures
+        # the exact graph for this shape even across repeated prompt lengths.
         known = set(cudnn_gdp.fprop_cache)
         fwd = cudnn_gdp.run_gdp_fwd(
             q,
@@ -960,13 +997,27 @@ class Sm103GdpPrefill:
             use_beta_sigmoid_in_kernel=True,
             safe_gate=self.in_kernel_decay,
         )
+        if saved_slots is not None:
+            ssm_state.index_copy_(0, valid_slots, saved_slots)
         output.copy_(fwd[0])
         built = set(cudnn_gdp.fprop_cache) - known
         if len(built) == 1:
             self._graph, self._tensors = cudnn_gdp.fprop_cache[built.pop()]
         else:
-            # Find matching cached graph if already built earlier in this process.
-            self._graph, self._tensors = next(reversed(cudnn_gdp.fprop_cache.values()))
+            # Find the matching cached graph by exact q/k/v shapes when reused.
+            matched = None
+            for graph, tensors in cudnn_gdp.fprop_cache.values():
+                if (
+                    tuple(tensors["q"].get_dim()) == tuple(q.shape)
+                    and tuple(tensors["k"].get_dim()) == tuple(k.shape)
+                    and tuple(tensors["O"].get_dim()) == tuple(output.shape)
+                    and (self.in_kernel_decay == ("a_log" in tensors))
+                ):
+                    matched = (graph, tensors)
+                    break
+            if matched is None:
+                matched = next(reversed(cudnn_gdp.fprop_cache.values()))
+            self._graph, self._tensors = matched
         self._handle = get_handle(q.device)
         ws_bytes = max(int(self._graph.get_workspace_size()), 1)
         self._workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=q.device)
@@ -1125,6 +1176,16 @@ class Sm103GdpDecodeMtp:
                 self.scale,
                 0.0 if lower_bound is None else float(lower_bound),
             )
+            valid_slots = (
+                ssm_state_indices[ssm_state_indices >= 0].unique().long()
+                if scatter
+                else self.output_state_indices[self.output_state_indices >= 0].unique().long()
+            )
+            saved_ssm = (
+                state_pool.index_select(0, valid_slots).clone()
+                if (not disable_state_update and valid_slots.numel() > 0)
+                else None
+            )
             self.compiled = warmup_triton(
                 _gdp_decode_mtp_kernel,
                 self._args,
@@ -1132,6 +1193,8 @@ class Sm103GdpDecodeMtp:
                 num_warps=self.num_warps,
                 **self.options,
             )
+            if saved_ssm is not None:
+                state_pool.index_copy_(0, valid_slots, saved_ssm)
 
     def __call__(self) -> None:
         if self.use_cake:

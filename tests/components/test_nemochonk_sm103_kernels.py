@@ -702,7 +702,8 @@ def test_gdp_decode_prefill_prep_and_gated_norm(heads: int) -> None:
     xg = x_norm.view(4, heads, v_dim).float()
     gg = gate.view(4, heads, v_dim).float()
     wg = gn_w.view(1, heads, v_dim).float()
-    ref_gn = (xg * torch.rsqrt((xg * xg).mean(dim=-1, keepdim=True) + 1e-5) * wg * (gg * torch.sigmoid(gg))).to(torch.bfloat16)
+    gxg = xg * (gg * torch.sigmoid(gg))
+    ref_gn = (gxg * torch.rsqrt((gxg * gxg).mean(dim=-1, keepdim=True) + 1e-5) * wg).to(torch.bfloat16)
     assert torch.allclose(gn_out, ref_gn.view(4, heads * v_dim), atol=1e-2, rtol=1e-2)
 
 
