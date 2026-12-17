@@ -277,6 +277,7 @@ class PreparedTieredRoutedExperts:
             )
         self._csf_w1s: torch.Tensor | None = w1_csf
         self._csf_w2s: torch.Tensor | None = w2_csf
+        self._csf_destination = int(getattr(runtime.layout, "csf_destination", 0)) if self._csf_resident else 0
         self._direct_pool_inter = inter
         self._direct_pool_hidden = hidden
         self._dp_off_w1s = 0 if self._csf_resident else (self._b_w1 + self._b_w2)
@@ -290,6 +291,7 @@ class PreparedTieredRoutedExperts:
         base_direct_pool_ok = (
             not self._is_trellis_p8
             and not a4_prefill
+            and self._csf_destination == 0
             and source.dtype == torch.bfloat16
             and ids.dtype in (torch.int32, torch.int64)
             and direct_pool_nvfp4_slab_compatible(
@@ -577,6 +579,7 @@ class PreparedTieredRoutedExperts:
                     inter=inter,
                     num_experts=runtime.config.num_experts,
                     activation=activation,
+                    csf_destination=self._csf_destination,
                 )
 
     @property
@@ -636,6 +639,7 @@ class PreparedTieredRoutedExperts:
             self._csf_w1_rows,
             self.s_active,
             rt.cache_dir,
+            self._csf_destination,
         )
 
     def __call__(

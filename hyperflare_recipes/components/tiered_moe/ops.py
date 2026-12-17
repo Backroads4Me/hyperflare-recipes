@@ -1265,6 +1265,37 @@ def _fake_add_bf16_if_active(dst, src, active_flag, cache_dir) -> None:
     pass
 
 
+def _validate_csf_destination(csf_destination: int) -> int:
+    if csf_destination not in (0, 1):
+        raise ValueError(f"unsupported resident CSF destination {csf_destination!r}; expected 0 or 1")
+    return int(csf_destination)
+
+
+def _nvfp4_csf_plane(
+    data: torch.Tensor,
+    *,
+    rows: int,
+    columns: int,
+    num_experts: int,
+    csf_destination: int,
+    payload_cls: Any,
+    plane_cls: Any,
+):
+    dest = _validate_csf_destination(csf_destination)
+    payload = payload_cls(
+        data,
+        rows=rows,
+        columns=columns,
+        num_experts=num_experts,
+        quantization="nvfp4",
+        native_codes=True,
+        group_record_bytes=3,
+        destination=dest,
+        sections=1,
+    )
+    return plane_cls(payload, layout=1) if dest == 1 else plane_cls(payload)
+
+
 @torch.library.custom_op(
     "flare::tiered_moe_expand_csf_scales",
     mutates_args=("valid_active_ids", "stg_w1s", "stg_w2s", "exp_w1s", "exp_w2s"),
@@ -1286,6 +1317,7 @@ def _op_expand_csf_scales(
     w1_rows: int,
     s_active: int,
     cache_dir: str,
+    csf_destination: int = 0,
 ) -> None:
     from b12x._lib.quant.csf_blocks import (
         BlockStorageLayout,
@@ -1294,7 +1326,9 @@ def _op_expand_csf_scales(
     )
     from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair, decode_nvfp4_csf_pair
 
-    def _full_plane(view: torch.Tensor, rows: int, cols: int) -> Nvfp4CompactBlockPlane:
+    dest = _validate_csf_destination(csf_destination)
+
+    def _full_plane(view: torch.Tensor, rows: int, cols: int):
         layout = BlockStorageLayout(rows, cols, num_experts, "nvfp4", group_records=True)
         storage = view.untyped_storage()
         avail = storage.nbytes() - view.storage_offset()
@@ -1305,18 +1339,14 @@ def _op_expand_csf_scales(
         full = torch.empty(0, dtype=torch.uint8, device=view.device).set_(
             storage, view.storage_offset(), (max_len,)
         )
-        return Nvfp4CompactBlockPlane(
-            CsfBlockPayload(
-                full,
-                rows=rows,
-                columns=cols,
-                num_experts=num_experts,
-                quantization="nvfp4",
-                native_codes=True,
-                group_record_bytes=3,
-                destination=0,
-                sections=1,
-            )
+        return _nvfp4_csf_plane(
+            full,
+            rows=rows,
+            columns=cols,
+            num_experts=num_experts,
+            csf_destination=dest,
+            payload_cls=CsfBlockPayload,
+            plane_cls=Nvfp4CompactBlockPlane,
         )
 
     mod = _kernel_mod(cache_dir)
@@ -1324,14 +1354,18 @@ def _op_expand_csf_scales(
         active_count, active_expert_ids, gather_src_slots, valid_active_ids, s_active
     )
     w1_cols = hidden_size // 16
-    expected_exp_w1s_numel = (
-        num_experts * (((w1_rows + 127) // 128) * 128) * (((w1_cols + 3) // 4) * 4)
-    )
+    if csf_destination == 1:
+        expected_exp_w1s_numel = num_experts * w1_rows * w1_cols
+    else:
+        expected_exp_w1s_numel = (
+            num_experts * (((w1_rows + 127) // 128) * 128) * (((w1_cols + 3) // 4) * 4)
+        )
     if w1_rows not in (intermediate_size, 2 * intermediate_size) or (
         int(exp_w1s.numel()) != expected_exp_w1s_numel
     ):
+        layout_desc = "MMA-packed W4A16" if csf_destination == 1 else "padded F8_128x4"
         raise ValueError(
-            f"exp_w1s element count {exp_w1s.numel()} does not match padded F8_128x4 "
+            f"exp_w1s element count {exp_w1s.numel()} does not match {layout_desc} "
             f"NVFP4 scales ({expected_exp_w1s_numel}) for "
             f"(num_experts={num_experts}, w1_rows={w1_rows}, inter={intermediate_size}, hidden={hidden_size})"
         )
@@ -1370,6 +1404,7 @@ def _fake_expand_csf_scales(
     w1_rows,
     s_active,
     cache_dir,
+    csf_destination=0,
 ) -> None:
     pass
 
@@ -1454,38 +1489,32 @@ def precompile_staged_csf_scales(
     inter: int,
     num_experts: int,
     activation: str = "silu",
+    csf_destination: int = 0,
 ) -> _RetainedProgramHandle:
     """Precompile and retain the staged CSF pair decompression kernel outside CUDA graph capture."""
     from b12x._lib.compile_plan import retain_compiled_programs
     from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
     from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
 
+    dest = _validate_csf_destination(csf_destination)
     w1_rows = require_nvfp4_w1_rows(activation, inter)
-    p1 = Nvfp4CompactBlockPlane(
-        CsfBlockPayload(
-            w1_csf,
-            rows=w1_rows,
-            columns=hidden // 16,
-            num_experts=num_experts,
-            quantization="nvfp4",
-            native_codes=True,
-            group_record_bytes=3,
-            destination=0,
-            sections=1,
-        )
+    p1 = _nvfp4_csf_plane(
+        w1_csf,
+        rows=w1_rows,
+        columns=hidden // 16,
+        num_experts=num_experts,
+        csf_destination=dest,
+        payload_cls=CsfBlockPayload,
+        plane_cls=Nvfp4CompactBlockPlane,
     )
-    p2 = Nvfp4CompactBlockPlane(
-        CsfBlockPayload(
-            w2_csf,
-            rows=hidden,
-            columns=inter // 16,
-            num_experts=num_experts,
-            quantization="nvfp4",
-            native_codes=True,
-            group_record_bytes=3,
-            destination=0,
-            sections=1,
-        )
+    p2 = _nvfp4_csf_plane(
+        w2_csf,
+        rows=hidden,
+        columns=inter // 16,
+        num_experts=num_experts,
+        csf_destination=dest,
+        payload_cls=CsfBlockPayload,
+        plane_cls=Nvfp4CompactBlockPlane,
     )
     with retain_compiled_programs() as retained:
         prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)

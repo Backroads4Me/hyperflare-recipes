@@ -650,6 +650,18 @@ class TieredMoeOffloadParameters(ParameterGroup):
         scope=ParameterScope.NONE,
         help="directory for packed 4 KiB-aligned external expert extent segments (reused across exports when matching)",
     )
+    offload_max_concurrency: str | None = param(
+        None,
+        flag="--offload-max-concurrency",
+        metavar="N|TP:N,...",
+        value_type=str,
+        manifest_key="offload_max_concurrency",
+        dict_key="offload_max_concurrency",
+        scope=ParameterScope.NONE,
+        default_label="4 (clamped offload default)",
+        help="maximum simultaneously active requests for tiered MoE offload (-pool) deployments "
+             "(single integer N or per-TP schedule TP:N,... for unified --tp export; default: 4)",
+    )
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
     default_multi_gpu_predictor: str | None = None
@@ -657,6 +669,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
     default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
     auto_extents_dir: bool = False
+    unified_offload_child: bool = False
+    unified_offload_max_concurrency: int | None = None
     SUPPORTED_GPU_CAPABILITIES: ClassVar[tuple[tuple[int, int], ...]] = ((12, 0), (12, 1))
 
     @property
@@ -727,26 +741,83 @@ class TieredMoeOffloadParameters(ParameterGroup):
         explicit = context.explicit_flags
         updates: dict[str, Any] = {}
         max_concurrency = root.max_concurrency
-        if "--max-concurrency" not in explicit and max_concurrency > self.default_max_concurrency:
+        clamp_vision = False
+        if self.unified_offload_child:
+            target_mc = (
+                self.unified_offload_max_concurrency
+                if self.unified_offload_max_concurrency is not None
+                else min(max_concurrency, self.default_max_concurrency)
+            )
+            if target_mc != max_concurrency:
+                max_concurrency = target_mc
+                updates["max_concurrency"] = max_concurrency
+                clamp_vision = True
+            if hasattr(root, "tiered_moe_offload"):
+                updates["tiered_moe_offload"] = replace(
+                    self,
+                    unified_offload_child=False,
+                    unified_offload_max_concurrency=None,
+                )
+        elif self.offload_max_concurrency is not None:
+            # Leave conflicting or non-export per-TP combinations untouched so validate() emits the canonical error.
+            if "--max-concurrency" not in explicit:
+                from ignition.parameters import parse_tp_int_schedule, resolve_tp_int_value
+
+                parsed_offload_mc = parse_tp_int_schedule(
+                    self.offload_max_concurrency,
+                    flag="--offload-max-concurrency",
+                    min_value=1,
+                    max_value=getattr(root, "max_concurrency_limit", None),
+                )
+                if not (
+                    isinstance(parsed_offload_mc, dict)
+                    and (self.offload_only or (context.command is not None and context.command != "export"))
+                ):
+                    tp_sizes = tuple(getattr(context, "tp_sizes", ()))
+                    default_offload_mc = min(max_concurrency, self.default_max_concurrency)
+                    resolved_mc, resolved_explicit = resolve_tp_int_value(
+                        parsed_offload_mc,
+                        tp=context.world_size,
+                        tp_sizes=tp_sizes,
+                        default=default_offload_mc,
+                        flag="--offload-max-concurrency",
+                    )
+                    if resolved_explicit or max_concurrency > self.default_max_concurrency:
+                        max_concurrency = resolved_mc
+                        updates["max_concurrency"] = max_concurrency
+                        clamp_vision = not resolved_explicit
+        elif "--max-concurrency" not in explicit and max_concurrency > self.default_max_concurrency:
             max_concurrency = self.default_max_concurrency
             updates["max_concurrency"] = max_concurrency
-            if (
-                root.vision is not None
-                and root.vision.image_concurrency is not None
-                and root.vision.image_concurrency > max_concurrency
-            ):
-                updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
+            clamp_vision = True
+        if (
+            clamp_vision
+            and root.vision is not None
+            and root.vision.image_concurrency is not None
+            and root.vision.image_concurrency > max_concurrency
+        ):
+            updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
         spec = root.speculation
         if spec is not None and spec.draft_tokens > 0:
+            default_spec = getattr(context.defaults, "speculation", None) if context.defaults is not None else None
             spec_updates: dict[str, Any] = {}
             draft_tokens = spec.draft_tokens
             if "--mtp-draft-tokens" not in explicit and draft_tokens > self.default_draft_tokens:
                 draft_tokens = self.default_draft_tokens
                 spec_updates["draft_tokens"] = draft_tokens
             if "--speculative-token-capacity" not in explicit:
+                # Unified offload strips --speculative-token-capacity from child argv, so start from the
+                # recipe default before clamping rather than inheriting a lower parent CLI override.
+                base_spec = (
+                    replace(spec, token_capacity=default_spec.token_capacity)
+                    if (self.unified_offload_child and default_spec is not None)
+                    else spec
+                )
                 target_cap = max(draft_tokens + 1, self.default_speculative_token_capacity)
-                if spec.effective_token_capacity(max_concurrency) > target_cap:
+                if base_spec.effective_token_capacity(max_concurrency) > target_cap:
                     spec_updates["token_capacity"] = target_cap
+                elif base_spec.token_capacity != spec.token_capacity:
+                    spec_updates["token_capacity"] = base_spec.token_capacity
             if "--speculative-graph-budget" not in explicit and spec.packed_verification and spec.graph_budget is not None:
                 spec_updates["graph_budget"] = None
             if spec_updates:
@@ -794,11 +865,45 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "--offload-predictor and --offload-predictor-weights "
                     "require --enable-offload"
                 )
+            if self.offload_max_concurrency is not None:
+                raise UsageError("--offload-max-concurrency requires --enable-offload")
             if self.extents_dir is not None and any(
                 gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus
             ):
                 raise UsageError("--offload-extents-dir requires SM120/SM121 packed FP4 experts")
             return
+        root = context.root
+        if self.offload_max_concurrency is not None:
+            from ignition.parameters import parse_tp_int_schedule, validate_tp_int_schedule
+
+            parsed_offload_mc = parse_tp_int_schedule(
+                self.offload_max_concurrency,
+                flag="--offload-max-concurrency",
+                min_value=1,
+                max_value=getattr(root, "max_concurrency_limit", None) if root is not None else None,
+            )
+            if isinstance(parsed_offload_mc, dict):
+                if context.command is not None and context.command != "export":
+                    raise UsageError(
+                        "--offload-max-concurrency per-TP mapping is supported by ignition export with --tp only"
+                    )
+                if self.offload_only:
+                    raise UsageError(
+                        "--offload-max-concurrency per-TP mapping is for unified export; "
+                        "use --max-concurrency TP:N,... with --offload-only"
+                    )
+                validate_tp_int_schedule(
+                    parsed_offload_mc,
+                    tp_sizes=tuple(getattr(context, "tp_sizes", ())),
+                    flag="--offload-max-concurrency",
+                )
+            if (
+                (self.offload_only or (context.command is not None and context.command != "export"))
+                and "--max-concurrency" in context.explicit_flags
+            ):
+                raise UsageError(
+                    "--offload-max-concurrency cannot accompany explicit --max-concurrency outside unified export"
+                )
         if (
             self.predictor_mode == "learned"
             and self.predictor_weights is None
@@ -810,9 +915,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
             )
         if any(gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus):
             raise UsageError("--enable-offload requires SM120/SM121 packed FP4 experts")
-        root = context.root
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
             raise UsageError("--enable-offload cannot accompany --mixed-prefill")
+
+    def _preserves_parent_offload_concurrency(self, context: ParameterContext) -> bool:
+        """True when the unified offload child inherits parent concurrency and speculative caps."""
+        return False
 
     def unified_export_variants(
         self, context: ParameterContext, *, kernel_cache, staging_dir=None,
@@ -820,7 +928,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if not self.enabled or self.offload_only:
             return None
         from dataclasses import replace
-        from ignition.parameters import UnifiedExportVariant
+        from ignition.parameters import (
+            UnifiedExportVariant,
+            parse_tp_int_schedule,
+            resolve_tp_int_value,
+        )
 
         lcm_shards = getattr(context, "lcm_shards", None)
         extents_dir = self.resolve_extents_dir(
@@ -828,6 +940,46 @@ class TieredMoeOffloadParameters(ParameterGroup):
         )
         optional_resident = lcm_shards is not None
         auto_extents_dir = self.extents_dir is None
+        preserve_parent_offload = self._preserves_parent_offload_concurrency(context)
+        offload_mc: int | None = None
+        if not preserve_parent_offload and self.offload_max_concurrency is not None:
+            parsed_offload_mc = parse_tp_int_schedule(
+                self.offload_max_concurrency,
+                flag="--offload-max-concurrency",
+                min_value=1,
+                max_value=getattr(context.root, "max_concurrency_limit", None) if context.root is not None else None,
+            )
+            resolved_mc, resolved_explicit = resolve_tp_int_value(
+                parsed_offload_mc,
+                tp=context.world_size,
+                tp_sizes=tuple(getattr(context, "tp_sizes", ())),
+                default=self.default_max_concurrency,
+                flag="--offload-max-concurrency",
+            )
+            if resolved_explicit:
+                offload_mc = resolved_mc
+        if preserve_parent_offload:
+            if "--max-concurrency" in context.explicit_flags and context.root is not None:
+                planned_offload_mc = context.root.max_concurrency
+            elif context.root is not None:
+                planned_offload_mc = min(context.root.max_concurrency, self.default_max_concurrency)
+            else:
+                planned_offload_mc = self.default_max_concurrency
+        elif offload_mc is not None:
+            planned_offload_mc = offload_mc
+        elif "--max-concurrency" in context.explicit_flags and context.defaults is not None:
+            # Stripping --max-concurrency returns the offload child to the recipe default before clamping.
+            planned_offload_mc = min(context.defaults.max_concurrency, self.default_max_concurrency)
+        elif context.root is not None:
+            planned_offload_mc = min(context.root.max_concurrency, self.default_max_concurrency)
+        else:
+            planned_offload_mc = self.default_max_concurrency
+        clamp_image_concurrency = (
+            context.root is not None
+            and context.root.vision is not None
+            and context.root.vision.image_concurrency is not None
+            and context.root.vision.image_concurrency > planned_offload_mc
+        )
         resident = replace(
             self,
             enabled=False,
@@ -835,15 +987,45 @@ class TieredMoeOffloadParameters(ParameterGroup):
             predictor_mode="auto",
             predictor_weights=None,
             extents_dir=extents_dir,
+            offload_max_concurrency=None,
             auto_extents_dir=auto_extents_dir,
+            unified_offload_child=False,
+            unified_offload_max_concurrency=None,
         )
         offload = replace(
             self,
             enabled=True,
             offload_only=True,
             extents_dir=extents_dir,
+            offload_max_concurrency=None,
             auto_extents_dir=auto_extents_dir,
+            unified_offload_child=not preserve_parent_offload,
+            unified_offload_max_concurrency=None if preserve_parent_offload else planned_offload_mc,
         )
+        offload_strip = [
+            "--enable-offload",
+            "--offload-only",
+            "--offload-extents-dir",
+            "--offload-max-concurrency",
+        ]
+        if not preserve_parent_offload:
+            offload_strip.extend((
+                "--max-concurrency",
+                "--speculative-token-capacity",
+                "--speculative-graph-budget",
+            ))
+        if clamp_image_concurrency:
+            offload_strip.append("--image-concurrency")
+        offload_extra = [
+            "--enable-offload",
+            "--offload-only",
+            "--offload-extents-dir",
+            extents_dir,
+        ]
+        if clamp_image_concurrency:
+            offload_extra.extend(("--image-concurrency", str(planned_offload_mc)))
+        if offload_mc is not None:
+            offload_extra.extend(("--max-concurrency", str(offload_mc)))
         return (
             UnifiedExportVariant(
                 label="resident",
@@ -854,6 +1036,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "--offload-predictor",
                     "--offload-predictor-weights",
                     "--offload-extents-dir",
+                    "--offload-max-concurrency",
                 ),
                 extra_args=("--offload-extents-dir", extents_dir),
                 optional_on_capacity_error=optional_resident,
@@ -861,12 +1044,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
             UnifiedExportVariant(
                 label="offload",
                 group=offload,
-                strip_flags=(
-                    "--enable-offload",
-                    "--offload-only",
-                    "--offload-extents-dir",
-                ),
-                extra_args=("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+                strip_flags=tuple(offload_strip),
+                extra_args=tuple(offload_extra),
                 optional_on_capacity_error=False,
             ),
         )
@@ -889,6 +1068,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
             args.extend(["--offload-predictor", self.predictor_mode])
         if self.predictor_weights is not None:
             args.extend(["--offload-predictor-weights", self.predictor_weights])
+        if (
+            self.offload_max_concurrency is not None
+            and not self.offload_only
+            and getattr(context, "command", None) in (None, "export")
+        ):
+            args.extend(["--offload-max-concurrency", self.offload_max_concurrency])
         if self._has_user_extents_dir:
             args.extend(["--offload-extents-dir", self.extents_dir])
         return args

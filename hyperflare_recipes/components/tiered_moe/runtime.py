@@ -107,6 +107,8 @@ def direct_pool_nvfp4_slab_compatible(
         return False
     if getattr(layout, "template_rep_spec", None) is not None:
         return False
+    if csf_resident and int(getattr(layout, "csf_destination", 0)) != 0:
+        return False
     impl_plan = getattr(layout, "template_impl_plan", None)
     quant_modes = getattr(impl_plan, "quant_modes", ())
     activation = str(getattr(impl_plan, "activation", "silu"))
@@ -1686,6 +1688,8 @@ class TieredMoeAttachment:
                 fields["tiered_moe_atoms_per_expert"] = str(int(trellis_layout.atoms_per_expert))
         if self.packer is not None and self.packer.layout is not None and self.packer.layout.csf_resident_scales:
             fields["tiered_moe_csf_resident"] = "1"
+            if int(self.packer.layout.csf_destination) != 0:
+                fields["tiered_moe_csf_destination"] = str(int(self.packer.layout.csf_destination))
         return fields
 
     def bind_weights(

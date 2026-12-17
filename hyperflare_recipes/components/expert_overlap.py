@@ -588,7 +588,10 @@ class ConcurrentSharedExpert:
                 values, scales, gain, fp4 = _weight_parts(projection.weight)
                 if scales.dtype == torch.float8_e8m0fnu:
                     scales = scales.view(torch.uint8)
-                kind = projection.weight.global_scale_kind if fp4 else "none"
+                kind = projection.weight.global_scale_kind if fp4 else (
+                    getattr(projection.weight, "global_scale_kind", "multiplier")
+                    if gain is not None else "none"
+                )
                 activation_scale = projection.activation_scale
             elif isinstance(projection, BlockFP8Projection):
                 values, scales = projection.weight.values, projection.weight.scales

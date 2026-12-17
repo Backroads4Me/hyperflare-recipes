@@ -102,6 +102,13 @@ def _target_head_mxfp8_savings(geometry) -> int:
     return bf16_bytes - mxfp8_packed_bytes(geometry.vocab_size, geometry.hidden_size)
 
 
+def _nvfp4_draft_head_bytes(geometry, world_size: int) -> int:
+    """Per-rank persistent NVFP4 draft head bytes (4-bit values, 128-padded swizzled E4M3 scales, FP32 gain)."""
+    local_rows = geometry.vocab_size // world_size
+    padded_rows = (local_rows + 127) // 128 * 128
+    return local_rows * (geometry.hidden_size // 2) + padded_rows * (geometry.hidden_size // 16) + 4
+
+
 @dataclass(frozen=True)
 class Qwen38Checkpoint(Checkpoint):
     """Qwen3.8 checkpoint carrying the checkpoint configuration's validated rotary parameters."""
@@ -284,10 +291,6 @@ class Qwen38Parameters(RecipeParameters):
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
-            if self.tiered_moe_offload.uses_shared_extents and self.force_moe_decode_a16:
-                raise UsageError(
-                    "--expert-scale-compression cannot accompany --force-moe-decode-a16 with tiered MoE offload"
-                )
         if (
             self.tiered_moe_offload.uses_shared_extents
             and isinstance(context.checkpoint, Qwen38Checkpoint)
@@ -328,13 +331,12 @@ class Qwen38Parameters(RecipeParameters):
         ) and (self.speculation is None or self.speculation.method not in ("dflash2", "tether")):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2 or tether")
         if (
-            self.draft_quantization.draft_head_quantization is not None
-            and not tether_nvfp4_head(self.speculation.method, self.draft_quantization.draft_head_quantization)
+            self.draft_quantization.draft_head_quantization == "mxfp8"
             and isinstance(context.checkpoint, Qwen38Checkpoint)
             and context.checkpoint.mxfp8_lm_head
         ):
             raise UsageError(
-                "--draft-head-quantization requires BF16 checkpoint vocabulary weights; "
+                "--draft-head-quantization mxfp8 requires BF16 checkpoint vocabulary weights; "
                 "this checkpoint's lm_head is already MXFP8"
             )
         if (
@@ -377,6 +379,14 @@ class Qwen38Parameters(RecipeParameters):
             # (3,686,400 B for Qwen3.8; 2,457,600 B for Qwen4-35B), always loaded
             # independently of --online-mxfp8.
             weights_bytes += g.num_hidden_layers * 15 * g.hidden_size * 2
+        if (
+            self.draft_quantization.draft_head_quantization == "nvfp4"
+            and self.speculation is not None
+            and self.speculation.method in ("dflash2", "tether")
+            and self.speculation.draft_tokens > 0
+            and context.world_size
+        ):
+            weights_bytes += _nvfp4_draft_head_bytes(g, context.world_size)
         if (
             (
                 self.target_head_quantization == "mxfp8"
@@ -692,9 +702,6 @@ class Qwen4Parameters(Qwen38Parameters):
             # even when the draft lookup needs only one row per request.
             fp8 = isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.fp8_ple
             size += g.ple_staging_bytes(self.separate_token_capacity, fp8=fp8)
-        if self.draft_quantization.draft_head_quantization == "nvfp4":
-            # TP1 has 128-aligned vocabulary rows, one scale per 16 values and one FP32 gain.
-            size += g.vocab_size * (g.hidden_size // 2 + g.hidden_size // 16) + 4
         return size
 
     def filter_world_sizes(self, world_sizes, context):

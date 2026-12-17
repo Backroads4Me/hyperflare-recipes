@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+DRAFT_DIRECTORY = "draft"
 REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr"
 REVISION = "abd478065678ee83a93821c4b3f512da24e4cecb"
 SUPER_REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr"
@@ -102,7 +103,40 @@ class DraftConfig:
             raise ValueError("LiLiCorr mask token must belong to the target vocabulary")
         if min(c["rope_theta"], c["rms_norm_eps"], d["lilicorr_vector_eps"], d["lilicorr_logit_scale"]) <= 0:
             raise ValueError("LiLiCorr rotary base, normalization epsilons, and logit scale must be positive")
+        if d.get("litetree_enabled", False):
+            if d.get("litetree_num_drafts") != c["block_size"] - 1:
+                raise ValueError("LiteTree num_drafts must equal block_size - 1")
+            if d.get("litetree_num_candidates") != 20 or d.get("litetree_bigram_entries_per_token") != 8:
+                raise ValueError("LiteTree supports 20 candidates and 8 bigram entries per token")
+            top_p = d.get("litetree_nucleus_top_p", 0.95)
+            hedge_w = d.get("litetree_sampled_token_weight", 0.5)
+            if not (0.0 < float(top_p) <= 1.0) or not (0.0 <= float(hedge_w) <= 1.0):
+                raise ValueError("LiteTree nucleus_top_p and sampled_token_weight must be valid probabilities")
         return cls(c)
+
+    @property
+    def is_litetree(self) -> bool:
+        return bool(self.text["dflash_config"].get("litetree_enabled", False))
+
+    @property
+    def litetree_num_drafts(self) -> int:
+        return int(self.text["dflash_config"].get("litetree_num_drafts", self.block_size - 1))
+
+    @property
+    def litetree_num_candidates(self) -> int:
+        return int(self.text["dflash_config"].get("litetree_num_candidates", 20))
+
+    @property
+    def litetree_bigram_entries_per_token(self) -> int:
+        return int(self.text["dflash_config"].get("litetree_bigram_entries_per_token", 8))
+
+    @property
+    def litetree_nucleus_top_p(self) -> float:
+        return float(self.text["dflash_config"].get("litetree_nucleus_top_p", 0.95))
+
+    @property
+    def litetree_sampled_token_weight(self) -> float:
+        return float(self.text["dflash_config"].get("litetree_sampled_token_weight", 0.5))
 
     @property
     def block_size(self):

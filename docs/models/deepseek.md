@@ -100,9 +100,12 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
   - `--resident-max-concurrency N`: decouple resident deployment max concurrency
-    from offloaded deployment concurrency during unified multi-TP exports (for
-    example `--max-concurrency 16 --resident-max-concurrency 32` on unified
-    TrellisMX 3.00 bpw TP1/2/3 exports).
+    from offloaded deployment concurrency during unified multi-TP exports by
+    preserving parent `--max-concurrency` and explicit speculative budgets on
+    the offload deployment while overriding and scaling them on the resident
+    deployment (for example `--max-concurrency 16 --resident-max-concurrency 32`
+    on unified TrellisMX 3.00 bpw TP1/2/3 exports; cannot accompany
+    `--offload-max-concurrency`).
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).

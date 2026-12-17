@@ -1218,6 +1218,7 @@ class ExpertSlabLayout:
     first_atom: int = 0
     lcm_shards: int = 0
     csf_resident_scales: bool = False
+    csf_destination: int = 0
 
 
 @dataclass(frozen=True)
@@ -1421,6 +1422,17 @@ class OffloadedTrellisLayer:
         object.__setattr__(self, "_sidecar_metadata", dict(metadata))
 
 
+def _validated_nvfp4_csf_destination(impl: Any, *, owner: str) -> int:
+    """Validate and return matching resident NVFP4 CSF scale destination (0 or 1)."""
+    d1 = int(getattr(impl.nvfp4_csf.first.scales, "destination", 0))
+    d2 = int(getattr(impl.nvfp4_csf.second.scales, "destination", 0))
+    if d1 != d2 or d1 not in (0, 1):
+        raise ValueError(
+            f"{owner} with resident NVFP4 CSF scales require matching destination in (0, 1), got {(d1, d2)}"
+        )
+    return d1
+
+
 class TieredExpertExtentPacker:
     """Streams one MoE layer at a time into 4 KiB-aligned external extent segments.
 
@@ -1554,6 +1566,7 @@ class TieredExpertExtentPacker:
         *,
         a4_prefill_scales: bool | None = None,
         csf_resident_scales: bool | None = None,
+        csf_destination: int | None = None,
         w13_normalized: bool | None = None,
     ) -> None:
         if self._cached_scales_cpu is not None or not self._scales_path.exists():
@@ -1567,6 +1580,10 @@ class TieredExpertExtentPacker:
                 and (
                     csf_resident_scales is None
                     or bool(loaded.get("csf_resident_scales", False)) is bool(csf_resident_scales)
+                )
+                and (
+                    csf_destination is None
+                    or int(loaded.get("csf_destination", 0)) == int(csf_destination)
                 )
                 and (
                     w13_normalized is None
@@ -1600,6 +1617,7 @@ class TieredExpertExtentPacker:
             or meta.get("b_w1s") != layout.b_w1s
             or meta.get("b_w2s") != layout.b_w2s
             or bool(meta.get("csf_resident_scales", False)) != bool(layout.csf_resident_scales)
+            or int(meta.get("csf_destination", 0)) != int(layout.csf_destination)
             or bool(meta.get("w13_normalized", False)) != bool(layout.template_w13_normalized)
         ):
             return False
@@ -1614,11 +1632,13 @@ class TieredExpertExtentPacker:
             and meta.get("scales_version") == SCALES_CACHE_VERSION
             and meta.get("a4_prefill_scales") is layout.template_a4_prefill_scales
             and bool(meta.get("csf_resident_scales", False)) == bool(layout.csf_resident_scales)
+            and int(meta.get("csf_destination", 0)) == int(layout.csf_destination)
             and bool(meta.get("w13_normalized", False)) == bool(layout.template_w13_normalized)
         ):
             self._load_cached_scales_if_present(
                 a4_prefill_scales=layout.template_a4_prefill_scales,
                 csf_resident_scales=layout.csf_resident_scales,
+                csf_destination=layout.csf_destination,
                 w13_normalized=layout.template_w13_normalized,
             )
         self._seg_paths = segs
@@ -2198,6 +2218,7 @@ class TieredExpertExtentPacker:
         w2s: torch.Tensor | None,
         *,
         csf_resident: bool,
+        csf_destination: int = 0,
     ) -> tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.dtype]:
         """Derive expanded block-scale shapes and dtypes for ExpertSlabLayout."""
         if csf_resident:
@@ -2208,18 +2229,22 @@ class TieredExpertExtentPacker:
             else:
                 activation = str(getattr(getattr(impl, "plan", None), "activation", "silu"))
                 w1_rows = require_nvfp4_w1_rows(activation, self.config.intermediate_size)
-                w1s_shape = (
-                    ((w1_rows + 127) // 128) * 128,
-                    ((self.config.hidden_size // 16 + 3) // 4) * 4,
-                )
-            w2s_shape = (
-                tuple(src_w2s.shape[1:])
-                if src_w2s is not None
-                else (
+                if csf_destination == 1:
+                    w1s_shape = (self.config.hidden_size // 16, w1_rows)
+                else:
+                    w1s_shape = (
+                        ((w1_rows + 127) // 128) * 128,
+                        ((self.config.hidden_size // 16 + 3) // 4) * 4,
+                    )
+            if src_w2s is not None:
+                w2s_shape = tuple(src_w2s.shape[1:])
+            elif csf_destination == 1:
+                w2s_shape = (self.config.intermediate_size // 16, self.config.hidden_size)
+            else:
+                w2s_shape = (
                     ((self.config.hidden_size + 127) // 128) * 128,
                     ((self.config.intermediate_size // 16 + 3) // 4) * 4,
                 )
-            )
             w1s_dtype = src_w1s.dtype if src_w1s is not None else torch.float8_e4m3fn
             w2s_dtype = src_w2s.dtype if src_w2s is not None else torch.float8_e4m3fn
             return w1s_shape, w2s_shape, w1s_dtype, w2s_dtype
@@ -2317,11 +2342,9 @@ class TieredExpertExtentPacker:
         csf_resident = getattr(impl, "nvfp4_csf", None) is not None
         if csf_resident and _is_mxfp4_layer(impl):
             raise ValueError("tiered MoE packer does not support MXFP4 CSF scales")
-        if csf_resident and (impl.representation is not None or bool(getattr(impl, "a4_prefill_scales", False))):
-            raise ValueError(
-                "tiered MoE resident NVFP4 CSF scales require W4A4 NVFP4 experts "
-                "(without a4_prefill_scales or custom representation)"
-            )
+        layer_csf_destination = 0
+        if csf_resident:
+            layer_csf_destination = _validated_nvfp4_csf_destination(impl, owner="tiered MoE")
 
         rep_spec: _RepresentationSpec | None = None
         if impl.representation is not None:
@@ -2338,7 +2361,9 @@ class TieredExpertExtentPacker:
                     "expected 4-tensor repacked weights aliasing w1_fp4/w2_fp4/w1_blockscale/w2_blockscale"
                 )
             if (
-                getattr(rep_val, field_names[0]).data_ptr() != impl.w1_fp4.data_ptr()
+                impl.w1_blockscale is None
+                or impl.w2_blockscale is None
+                or getattr(rep_val, field_names[0]).data_ptr() != impl.w1_fp4.data_ptr()
                 or getattr(rep_val, field_names[1]).data_ptr() != impl.w2_fp4.data_ptr()
                 or getattr(rep_val, field_names[2]).data_ptr() != impl.w1_blockscale.data_ptr()
                 or getattr(rep_val, field_names[3]).data_ptr() != impl.w2_blockscale.data_ptr()
@@ -2405,7 +2430,7 @@ class TieredExpertExtentPacker:
                 )
             else:
                 w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
-                    impl, w1s, w2s, csf_resident=csf_resident
+                    impl, w1s, w2s, csf_resident=csf_resident, csf_destination=layer_csf_destination
                 )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
@@ -2418,6 +2443,7 @@ class TieredExpertExtentPacker:
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     template_w13_normalized=layer_w13_normalized,
                     csf_resident_scales=csf_resident,
+                    csf_destination=layer_csf_destination,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
         elif want_canonical != self._canonical_mode:
@@ -2425,6 +2451,10 @@ class TieredExpertExtentPacker:
         elif csf_resident != self.layout.csf_resident_scales:
             raise ValueError(
                 f"layer {layer_idx} csf_resident_scales={csf_resident} differs from layer 0 ({self.layout.csf_resident_scales})"
+            )
+        elif layer_csf_destination != self.layout.csf_destination:
+            raise ValueError(
+                f"layer {layer_idx} csf_destination={layer_csf_destination} differs from layer 0 ({self.layout.csf_destination})"
             )
         elif (b_w1, b_w2, b_w1s, b_w2s, slab_bytes) != (
             self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes,
@@ -3227,6 +3257,7 @@ class TieredExpertExtentPacker:
             and self.lcm_shards > 1
             and is_w4a8_mxfp4
         )
+        layer_csf_destination = 0
         if csf_resident:
             if want_canonical:
                 if bool(getattr(impl, "a4_prefill_scales", False)):
@@ -3236,11 +3267,8 @@ class TieredExpertExtentPacker:
                     )
             elif is_mxfp4:
                 raise ValueError("shared slab extents do not support MXFP4 CSF scales")
-            elif impl.representation is not None or bool(getattr(impl, "a4_prefill_scales", False)):
-                raise ValueError(
-                    "shared slab extents with resident NVFP4 CSF scales require W4A4 NVFP4 experts "
-                    "(without a4_prefill_scales or custom representation)"
-                )
+            else:
+                layer_csf_destination = _validated_nvfp4_csf_destination(impl, owner="shared slab extents")
 
         w1 = impl.w1_fp4
         w2 = impl.w2_fp4
@@ -3276,7 +3304,7 @@ class TieredExpertExtentPacker:
                 )
             else:
                 w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
-                    impl, w1s, w2s, csf_resident=csf_resident
+                    impl, w1s, w2s, csf_resident=csf_resident, csf_destination=layer_csf_destination
                 )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
@@ -3288,6 +3316,7 @@ class TieredExpertExtentPacker:
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     template_w13_normalized=layer_w13_normalized,
                     csf_resident_scales=csf_resident,
+                    csf_destination=layer_csf_destination,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
         elif want_canonical != self._canonical_mode:
@@ -3295,6 +3324,10 @@ class TieredExpertExtentPacker:
         elif csf_resident != self.layout.csf_resident_scales:
             raise ValueError(
                 f"layer {layer_idx} csf_resident_scales={csf_resident} differs from layer 0 ({self.layout.csf_resident_scales})"
+            )
+        elif layer_csf_destination != self.layout.csf_destination:
+            raise ValueError(
+                f"layer {layer_idx} csf_destination={layer_csf_destination} differs from layer 0 ({self.layout.csf_destination})"
             )
         elif (b_w1, b_w2, b_w1s, b_w2s, slab_bytes) != (
             self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes,
@@ -4241,6 +4274,7 @@ class TieredExpertExtentPacker:
             "scales_version": SCALES_CACHE_VERSION,
             "a4_prefill_scales": self.layout.template_a4_prefill_scales,
             "csf_resident_scales": bool(self.layout.csf_resident_scales),
+            "csf_destination": int(self.layout.csf_destination),
             "w13_normalized": bool(self.layout.template_w13_normalized),
             "segments": [p.name for p in self._seg_paths],
         }
@@ -4259,6 +4293,7 @@ class TieredExpertExtentPacker:
                     "version": SCALES_CACHE_VERSION,
                     "a4_prefill_scales": self.layout.template_a4_prefill_scales,
                     "csf_resident_scales": bool(self.layout.csf_resident_scales),
+                    "csf_destination": int(self.layout.csf_destination),
                     "w13_normalized": bool(self.layout.template_w13_normalized),
                     "num_experts": self.config.num_experts,
                     "layers": self._scales_to_save,

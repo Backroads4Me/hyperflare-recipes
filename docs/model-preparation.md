@@ -144,26 +144,37 @@ alongside universal `ignition` flags (`--max-concurrency`,
   FP4 MoE recipes (`qwen38`, `qwen4_35b`, `glm53`, `deepseek41`, `kimi3`,
   `kimi31`), exports one unified core containing both a fixed-residency
   deployment and a 3-tier (VRAM / Host RAM / NVMe) offload deployment sharing
-  4 KiB-aligned routed-expert slabs. Add `--offload-only` to omit the resident
-  deployment (clamping omitted defaults to concurrency `4`, `3` draft tokens,
-  and `8` target rows). Configure lookahead with `--offload-predictor
-  auto|learned|direct|none`, `--offload-predictor-weights PATH|hf://...`
-  (defaulting to pinned `local-inference-lab/hyperflare-offload-predictors` when
-  available; on `deepseek41` multi-GPU TrellisMX exports `auto` selects
-  demand-only `none` while still loading published knapsack placement
-  priorities, whereas standard MXFP4 multi-GPU exports keep `learned` and
-  explicit `--offload-predictor none` performs no network fetch), and
-  `--offload-extents-dir DIR`. Incompatible with
-  `--mixed-prefill` and `--row-shard-prefill`. On `qwen38` and `qwen4_35b`
-  W4A4 NVFP4 paths, `--expert-scale-compression csf` works alongside
-  `--enable-offload` by keeping compressed CSF scales resident in VRAM while
-  offloading 2-tensor FP4 expert slabs (incompatible with
-  `--force-moe-decode-a16`); other offload recipes (`deepseek41`, `kimi3`,
-  `kimi31`, `glm53`) bypass or unpack scale compression into 4-tensor slabs for
-  offloaded deployments (pre-encoded `mxfp4_csf` checkpoints cannot be packed
-  into offload slabs). For multi-TP resident `deepseek41` MXFP4 exports on
-  SM120/SM121 (`lcm_shards > 1`), canonical weight sharing automatically packs
-  2-tensor logical FP4 expert atoms while keeping per-TP CSF scales resident.
+  4 KiB-aligned routed-expert slabs. Unified exports strip resident
+  `--max-concurrency`, `--speculative-token-capacity`, and
+  `--speculative-graph-budget` for the offload (`-pool`) deployment, clamping it
+  to concurrency `4` unless `--offload-max-concurrency N|TP:N,...` sets a scalar
+  or per-TP concurrency (and clamping any larger explicit `--image-concurrency`
+  to the offload deployment's concurrency; on `deepseek41`,
+  `--resident-max-concurrency` instead keeps parent concurrency and explicit
+  speculative budgets on the offload deployment while scaling the resident
+  deployment and rejects `--offload-max-concurrency`). Add `--offload-only` to
+  omit the resident deployment (clamping omitted defaults to concurrency `4`,
+  `5` draft tokens, and `8` target rows). Configure lookahead with
+  `--offload-predictor auto|learned|direct|none`, `--offload-predictor-weights
+  PATH|hf://...` (defaulting to pinned
+  `local-inference-lab/hyperflare-offload-predictors` when available; on
+  `deepseek41` multi-GPU TrellisMX exports `auto` selects demand-only `none`
+  while still loading published knapsack placement priorities, whereas standard
+  MXFP4 multi-GPU exports keep `learned` and explicit `--offload-predictor none`
+  performs no network fetch), `--offload-max-concurrency N|TP:N,...`, and
+  `--offload-extents-dir DIR`. Incompatible with `--mixed-prefill` and
+  `--row-shard-prefill`. On `qwen38` and `qwen4_35b` NVFP4 paths,
+  `--expert-scale-compression csf` works alongside `--enable-offload` (including
+  with `--force-moe-decode-a16`) by keeping compressed CSF scales resident in
+  VRAM while offloading 2-tensor FP4 expert slabs (using zero-copy direct-pool
+  kernels on W4A4 paths when rank-local intermediate width is divisible by 128
+  and staged per-layer CSF scale expansion otherwise); other offload recipes
+  (`deepseek41`, `kimi3`, `kimi31`, `glm53`) bypass or unpack scale compression
+  into 4-tensor slabs for offloaded deployments (pre-encoded `mxfp4_csf`
+  checkpoints cannot be packed into offload slabs). For multi-TP resident
+  `deepseek41` MXFP4 exports on SM120/SM121 (`lcm_shards > 1`), canonical weight
+  sharing automatically packs 2-tensor logical FP4 expert atoms while keeping
+  per-TP CSF scales resident.
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`

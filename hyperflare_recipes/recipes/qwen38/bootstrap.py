@@ -213,14 +213,6 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("MTP expert quantization must be nvfp4")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("expert scale compression must be None or 'csf'")
-        if (
-            self.expert_scale_compression is not None
-            and self.tiered_moe_offload.uses_shared_extents
-            and self.force_moe_decode_a16
-        ):
-            raise ValueError(
-                "--expert-scale-compression cannot accompany --force-moe-decode-a16 with tiered MoE offload"
-            )
         if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
             raise ValueError("--mtp-expert-quantization requires MTP speculation")
         if self.target_head_quantization not in (None, "mxfp8"):
@@ -773,8 +765,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_qwen38_checkpoint(snapshot)
     tether_nvfp4 = tether_nvfp4_head(config.speculative_method, config.draft_head_quantization)
-    if config.draft_head_quantization is not None and not tether_nvfp4 and "lm_head" in (manifest.quantized_layers or ()):
-        raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
+    if config.draft_head_quantization == "mxfp8" and "lm_head" in (manifest.quantized_layers or ()):
+        raise ValueError("MXFP8 draft head conversion requires BF16 checkpoint vocabulary weights")
     if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
         raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
     g = manifest.geometry
@@ -845,13 +837,26 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             extra = draft_head.values.nbytes + draft_head.scale_mma.nbytes + draft_head.global_scale.nbytes
             weights = replace(weights, allocated_bytes=weights.allocated_bytes + extra)
         elif has_parallel_draft and config.draft_head_quantization is not None:
-            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+            from b12x.gemm.blockscaled import MXFP8LinearWeight
+            from hyperflare_recipes.components.vocabulary import (
+                mxfp8_draft_head,
+                nvfp4_draft_projection,
+            )
 
             head = weights.target_lm_head
-            if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
-                raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
-            converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
-            draft_head = converters[config.draft_head_quantization](head)
+            is_bf16 = isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16
+            if config.draft_head_quantization == "nvfp4":
+                if not (is_bf16 or isinstance(head, MXFP8LinearWeight)):
+                    raise ValueError(
+                        "NVFP4 draft head conversion requires BF16 or MXFP8 checkpoint vocabulary weights"
+                    )
+                draft_head = nvfp4_draft_projection(head)
+                extra = draft_head.values.nbytes + draft_head.scale_mma.nbytes + draft_head.global_scale.nbytes
+                weights = replace(weights, allocated_bytes=weights.allocated_bytes + extra)
+            else:
+                if not is_bf16:
+                    raise ValueError("MXFP8 draft head conversion requires BF16 checkpoint vocabulary weights")
+                draft_head = mxfp8_draft_head(head)
             del head
         if (
             (config.target_head_quantization is not None or target_online_mxfp8)

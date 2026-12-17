@@ -969,6 +969,133 @@ def test_resident_max_concurrency_unified_export_scaling(monkeypatch):
     assert "--speculative-graph-budget" in out[1].extra_args and "64" in out[1].extra_args
 
 
+def test_resident_max_concurrency_unified_export_preserves_offload_and_rejects_offload_mc(tmp_path):
+    from dataclasses import replace
+    from ignition.cli import export_option_arities, parse_args, preparation
+    from ignition.cli.serve import _rewrite_export_argv
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, explicit_flags_from_args
+    from hyperflare_recipes.recipes import recipes as all_recipes, resolve as resolve_model
+
+    model = resolve_model("deepseek-v4.1-flash")
+    raw_argv = [
+        "export",
+        "deepseek-v4.1-flash",
+        "--enable-offload",
+        "--max-concurrency",
+        "16",
+        "--resident-max-concurrency",
+        "32",
+        "--speculative-token-capacity",
+        "64",
+        "--speculative-graph-budget",
+        "32",
+        "--row-shard-prefill",
+        "--row-shard-attention",
+    ]
+    args = parse_args(raw_argv, recipes=all_recipes())
+    resolved = preparation.resolve_parameters(model, args, None, world_size=3, command="export")
+    ctx = ParameterContext(
+        recipe=model.recipe,
+        checkpoint=model.checkpoint,
+        root=resolved,
+        defaults=model.recipe.parameters,
+        gpus=(SimpleNamespace(capability=(12, 0)),) * 3,
+        world_size=3,
+        explicit_flags=explicit_flags_from_args(args),
+        command="export",
+    )
+    entries = resolved.unified_export_entries(ctx, kernel_cache=tmp_path / "k")
+    assert entries is not None and [e.label for e in entries] == ["resident", "offload"]
+    res_entry, off_entry = entries
+
+    # Offload preserves parent --max-concurrency and explicit speculative caps.
+    assert off_entry.parameters.max_concurrency == 16
+    assert off_entry.parameters.speculation.token_capacity == 64
+    assert off_entry.parameters.speculation.graph_budget == 32
+    assert off_entry.parameters.row_shard_prefill is False
+    assert off_entry.parameters.row_shard_attention is False
+    assert off_entry.parameters.resident_max_concurrency is None
+    assert "--resident-max-concurrency" in off_entry.strip_flags
+    assert "--max-concurrency" not in off_entry.strip_flags
+    assert "--speculative-token-capacity" not in off_entry.strip_flags
+    assert "--speculative-graph-budget" not in off_entry.strip_flags
+
+    # Resident scales from base concurrency 16 to 32 while keeping row-sharded prefill.
+    assert res_entry.parameters.max_concurrency == 32
+    assert res_entry.parameters.speculation.token_capacity == 128
+    assert res_entry.parameters.speculation.graph_budget == 64
+    assert res_entry.parameters.row_shard_prefill is True
+    assert res_entry.parameters.row_shard_attention is True
+    assert res_entry.parameters.resident_max_concurrency is None
+
+    # Rewritten child argvs parse and resolve identically to parent-planned entries.
+    arities = {**export_option_arities(), **getattr(args, "_option_arities", {})}
+    for entry, world, expected_mc, expected_cap, expected_budget in (
+        (off_entry, 1, 16, 64, 32),
+        (res_entry, 4, 32, 128, 64),
+    ):
+        child_argv = _rewrite_export_argv(
+            raw_argv,
+            arities=arities,
+            strip_flags=entry.strip_flags,
+            extra_args=entry.extra_args,
+            destination=tmp_path / f"out-{entry.label}",
+        )
+        child_args = parse_args(child_argv, recipes=all_recipes())
+        child_resolved = preparation.resolve_parameters(
+            model, child_args, None, world_size=world, command="export",
+        )
+        assert child_resolved.max_concurrency == expected_mc
+        assert child_resolved.speculation.token_capacity == expected_cap
+        assert child_resolved.speculation.graph_budget == expected_budget
+        assert child_resolved.row_shard_prefill is entry.parameters.row_shard_prefill
+        assert child_resolved.resident_max_concurrency is None
+
+    # Combining --resident-max-concurrency and --offload-max-concurrency is rejected.
+    conflict_args = parse_args(
+        [
+            "export",
+            "deepseek-v4.1-flash",
+            "--enable-offload",
+            "--resident-max-concurrency",
+            "32",
+            "--offload-max-concurrency",
+            "8",
+        ],
+        recipes=all_recipes(),
+    )
+    with pytest.raises(UsageError, match="--resident-max-concurrency cannot accompany --offload-max-concurrency"):
+        preparation.resolve_parameters(model, conflict_args, None, world_size=3, command="export")
+
+    # Without --resident-max-concurrency, --offload-max-concurrency isolates offload from resident.
+    offload_mc_args = parse_args(
+        [
+            "export",
+            "deepseek-v4.1-flash",
+            "--enable-offload",
+            "--max-concurrency",
+            "32",
+            "--offload-max-concurrency",
+            "8",
+        ],
+        recipes=all_recipes(),
+    )
+    offload_mc_resolved = preparation.resolve_parameters(
+        model, offload_mc_args, None, world_size=3, command="export",
+    )
+    offload_mc_ctx = replace(
+        ctx,
+        root=offload_mc_resolved,
+        explicit_flags=explicit_flags_from_args(offload_mc_args),
+    )
+    res_iso, off_iso = offload_mc_resolved.unified_export_entries(offload_mc_ctx, kernel_cache=tmp_path / "k")
+    assert res_iso.parameters.max_concurrency == 32
+    assert off_iso.parameters.max_concurrency == 8
+    assert "--max-concurrency" in off_iso.strip_flags
+    assert off_iso.extra_args[-2:] == ("--max-concurrency", "8")
+
+
 def test_quantized_projection_strided_a_propagates_to_blockscaled_query():
     from b12x import gemm as _b12x_gemm
     from b12x.gemm import blockscaled
