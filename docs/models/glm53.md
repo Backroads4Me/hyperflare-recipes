@@ -31,7 +31,8 @@ reasoning effort is `max`.
 
 ## Recipe-specific flags (`Glm53Parameters`)
 
-- `--enable-offload` (`--offload-only`, `--offload-predictor`): unified
+- `--enable-offload` (`--offload-only`, `--offload-predictor`,
+  `--offload-max-concurrency`): unified
   fixed-residency + 3-tier MoE offload export on SM120/SM121.
 - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill and
   optional sequence-parallel KDA/MLA attention (`--row-shard-attention` requires

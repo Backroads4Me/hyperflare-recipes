@@ -655,6 +655,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
         flag="--offload-max-concurrency",
         metavar="N|TP:N,...",
         value_type=str,
+        manifest_key="offload_max_concurrency",
+        dict_key="offload_max_concurrency",
         scope=ParameterScope.NONE,
         default_label="4 (clamped offload default)",
         help="maximum simultaneously active requests for tiered MoE offload (-pool) deployments "
@@ -739,6 +741,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
         explicit = context.explicit_flags
         updates: dict[str, Any] = {}
         max_concurrency = root.max_concurrency
+        clamp_vision = False
         if self.unified_offload_child:
             target_mc = (
                 self.unified_offload_max_concurrency
@@ -748,12 +751,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
             if target_mc != max_concurrency:
                 max_concurrency = target_mc
                 updates["max_concurrency"] = max_concurrency
-                if (
-                    root.vision is not None
-                    and root.vision.image_concurrency is not None
-                    and root.vision.image_concurrency > max_concurrency
-                ):
-                    updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
+                clamp_vision = True
             if hasattr(root, "tiered_moe_offload"):
                 updates["tiered_moe_offload"] = replace(
                     self,
@@ -787,21 +785,18 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     if resolved_explicit or max_concurrency > self.default_max_concurrency:
                         max_concurrency = resolved_mc
                         updates["max_concurrency"] = max_concurrency
-                        if (
-                            root.vision is not None
-                            and root.vision.image_concurrency is not None
-                            and root.vision.image_concurrency > max_concurrency
-                        ):
-                            updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
+                        clamp_vision = not resolved_explicit
         elif "--max-concurrency" not in explicit and max_concurrency > self.default_max_concurrency:
             max_concurrency = self.default_max_concurrency
             updates["max_concurrency"] = max_concurrency
-            if (
-                root.vision is not None
-                and root.vision.image_concurrency is not None
-                and root.vision.image_concurrency > max_concurrency
-            ):
-                updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
+            clamp_vision = True
+        if (
+            clamp_vision
+            and root.vision is not None
+            and root.vision.image_concurrency is not None
+            and root.vision.image_concurrency > max_concurrency
+        ):
+            updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
         spec = root.speculation
         if spec is not None and spec.draft_tokens > 0:
             default_spec = getattr(context.defaults, "speculation", None) if context.defaults is not None else None
@@ -923,6 +918,10 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
             raise UsageError("--enable-offload cannot accompany --mixed-prefill")
 
+    def _preserves_parent_offload_concurrency(self, context: ParameterContext) -> bool:
+        """True when the unified offload child inherits parent concurrency and speculative caps."""
+        return False
+
     def unified_export_variants(
         self, context: ParameterContext, *, kernel_cache, staging_dir=None,
     ):
@@ -941,8 +940,9 @@ class TieredMoeOffloadParameters(ParameterGroup):
         )
         optional_resident = lcm_shards is not None
         auto_extents_dir = self.extents_dir is None
+        preserve_parent_offload = self._preserves_parent_offload_concurrency(context)
         offload_mc: int | None = None
-        if self.offload_max_concurrency is not None:
+        if not preserve_parent_offload and self.offload_max_concurrency is not None:
             parsed_offload_mc = parse_tp_int_schedule(
                 self.offload_max_concurrency,
                 flag="--offload-max-concurrency",
@@ -958,7 +958,14 @@ class TieredMoeOffloadParameters(ParameterGroup):
             )
             if resolved_explicit:
                 offload_mc = resolved_mc
-        if offload_mc is not None:
+        if preserve_parent_offload:
+            if "--max-concurrency" in context.explicit_flags and context.root is not None:
+                planned_offload_mc = context.root.max_concurrency
+            elif context.root is not None:
+                planned_offload_mc = min(context.root.max_concurrency, self.default_max_concurrency)
+            else:
+                planned_offload_mc = self.default_max_concurrency
+        elif offload_mc is not None:
             planned_offload_mc = offload_mc
         elif "--max-concurrency" in context.explicit_flags and context.defaults is not None:
             # Stripping --max-concurrency returns the offload child to the recipe default before clamping.
@@ -967,6 +974,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
             planned_offload_mc = min(context.root.max_concurrency, self.default_max_concurrency)
         else:
             planned_offload_mc = self.default_max_concurrency
+        clamp_image_concurrency = (
+            context.root is not None
+            and context.root.vision is not None
+            and context.root.vision.image_concurrency is not None
+            and context.root.vision.image_concurrency > planned_offload_mc
+        )
         resident = replace(
             self,
             enabled=False,
@@ -986,16 +999,33 @@ class TieredMoeOffloadParameters(ParameterGroup):
             extents_dir=extents_dir,
             offload_max_concurrency=None,
             auto_extents_dir=auto_extents_dir,
-            unified_offload_child=True,
-            unified_offload_max_concurrency=planned_offload_mc,
+            unified_offload_child=not preserve_parent_offload,
+            unified_offload_max_concurrency=None if preserve_parent_offload else planned_offload_mc,
         )
-        offload_extra = (
+        offload_strip = [
+            "--enable-offload",
+            "--offload-only",
+            "--offload-extents-dir",
+            "--offload-max-concurrency",
+        ]
+        if not preserve_parent_offload:
+            offload_strip.extend((
+                "--max-concurrency",
+                "--speculative-token-capacity",
+                "--speculative-graph-budget",
+            ))
+        if clamp_image_concurrency:
+            offload_strip.append("--image-concurrency")
+        offload_extra = [
             "--enable-offload",
             "--offload-only",
             "--offload-extents-dir",
             extents_dir,
-            *(("--max-concurrency", str(offload_mc)) if offload_mc is not None else ()),
-        )
+        ]
+        if clamp_image_concurrency:
+            offload_extra.extend(("--image-concurrency", str(planned_offload_mc)))
+        if offload_mc is not None:
+            offload_extra.extend(("--max-concurrency", str(offload_mc)))
         return (
             UnifiedExportVariant(
                 label="resident",
@@ -1014,16 +1044,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
             UnifiedExportVariant(
                 label="offload",
                 group=offload,
-                strip_flags=(
-                    "--enable-offload",
-                    "--offload-only",
-                    "--offload-extents-dir",
-                    "--offload-max-concurrency",
-                    "--max-concurrency",
-                    "--speculative-token-capacity",
-                    "--speculative-graph-budget",
-                ),
-                extra_args=offload_extra,
+                strip_flags=tuple(offload_strip),
+                extra_args=tuple(offload_extra),
                 optional_on_capacity_error=False,
             ),
         )
@@ -1046,6 +1068,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
             args.extend(["--offload-predictor", self.predictor_mode])
         if self.predictor_weights is not None:
             args.extend(["--offload-predictor-weights", self.predictor_weights])
+        if (
+            self.offload_max_concurrency is not None
+            and not self.offload_only
+            and getattr(context, "command", None) in (None, "export")
+        ):
+            args.extend(["--offload-max-concurrency", self.offload_max_concurrency])
         if self._has_user_extents_dir:
             args.extend(["--offload-extents-dir", self.extents_dir])
         return args

@@ -1265,6 +1265,37 @@ def _fake_add_bf16_if_active(dst, src, active_flag, cache_dir) -> None:
     pass
 
 
+def _validate_csf_destination(csf_destination: int) -> int:
+    if csf_destination not in (0, 1):
+        raise ValueError(f"unsupported resident CSF destination {csf_destination!r}; expected 0 or 1")
+    return int(csf_destination)
+
+
+def _nvfp4_csf_plane(
+    data: torch.Tensor,
+    *,
+    rows: int,
+    columns: int,
+    num_experts: int,
+    csf_destination: int,
+    payload_cls: Any,
+    plane_cls: Any,
+):
+    dest = _validate_csf_destination(csf_destination)
+    payload = payload_cls(
+        data,
+        rows=rows,
+        columns=columns,
+        num_experts=num_experts,
+        quantization="nvfp4",
+        native_codes=True,
+        group_record_bytes=3,
+        destination=dest,
+        sections=1,
+    )
+    return plane_cls(payload, layout=1) if dest == 1 else plane_cls(payload)
+
+
 @torch.library.custom_op(
     "flare::tiered_moe_expand_csf_scales",
     mutates_args=("valid_active_ids", "stg_w1s", "stg_w2s", "exp_w1s", "exp_w2s"),
@@ -1295,11 +1326,9 @@ def _op_expand_csf_scales(
     )
     from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair, decode_nvfp4_csf_pair
 
-    if csf_destination not in (0, 1):
-        raise ValueError(f"unsupported resident CSF destination {csf_destination!r}; expected 0 or 1")
-    csf_layout = int(csf_destination == 1)
+    dest = _validate_csf_destination(csf_destination)
 
-    def _full_plane(view: torch.Tensor, rows: int, cols: int) -> Nvfp4CompactBlockPlane:
+    def _full_plane(view: torch.Tensor, rows: int, cols: int):
         layout = BlockStorageLayout(rows, cols, num_experts, "nvfp4", group_records=True)
         storage = view.untyped_storage()
         avail = storage.nbytes() - view.storage_offset()
@@ -1310,18 +1339,15 @@ def _op_expand_csf_scales(
         full = torch.empty(0, dtype=torch.uint8, device=view.device).set_(
             storage, view.storage_offset(), (max_len,)
         )
-        payload = CsfBlockPayload(
+        return _nvfp4_csf_plane(
             full,
             rows=rows,
             columns=cols,
             num_experts=num_experts,
-            quantization="nvfp4",
-            native_codes=True,
-            group_record_bytes=3,
-            destination=csf_destination,
-            sections=1,
+            csf_destination=dest,
+            payload_cls=CsfBlockPayload,
+            plane_cls=Nvfp4CompactBlockPlane,
         )
-        return Nvfp4CompactBlockPlane(payload, layout=csf_layout) if csf_layout else Nvfp4CompactBlockPlane(payload)
 
     mod = _kernel_mod(cache_dir)
     mod.tiered_moe_mask_csf_active_ids(
@@ -1470,34 +1496,26 @@ def precompile_staged_csf_scales(
     from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
     from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
 
-    if csf_destination not in (0, 1):
-        raise ValueError(f"unsupported resident CSF destination {csf_destination!r}; expected 0 or 1")
-    csf_layout = int(csf_destination == 1)
+    dest = _validate_csf_destination(csf_destination)
     w1_rows = require_nvfp4_w1_rows(activation, inter)
-    payload1 = CsfBlockPayload(
+    p1 = _nvfp4_csf_plane(
         w1_csf,
         rows=w1_rows,
         columns=hidden // 16,
         num_experts=num_experts,
-        quantization="nvfp4",
-        native_codes=True,
-        group_record_bytes=3,
-        destination=csf_destination,
-        sections=1,
+        csf_destination=dest,
+        payload_cls=CsfBlockPayload,
+        plane_cls=Nvfp4CompactBlockPlane,
     )
-    payload2 = CsfBlockPayload(
+    p2 = _nvfp4_csf_plane(
         w2_csf,
         rows=hidden,
         columns=inter // 16,
         num_experts=num_experts,
-        quantization="nvfp4",
-        native_codes=True,
-        group_record_bytes=3,
-        destination=csf_destination,
-        sections=1,
+        csf_destination=dest,
+        payload_cls=CsfBlockPayload,
+        plane_cls=Nvfp4CompactBlockPlane,
     )
-    p1 = Nvfp4CompactBlockPlane(payload1, layout=csf_layout) if csf_layout else Nvfp4CompactBlockPlane(payload1)
-    p2 = Nvfp4CompactBlockPlane(payload2, layout=csf_layout) if csf_layout else Nvfp4CompactBlockPlane(payload2)
     with retain_compiled_programs() as retained:
         prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
         retained.owners[id(prog)] = prog

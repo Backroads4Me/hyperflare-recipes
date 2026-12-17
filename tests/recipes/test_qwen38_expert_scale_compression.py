@@ -186,7 +186,7 @@ def test_inspect_replacement_fails_closed_for_non_nvfp4_mixed_and_empty_qlayers(
         )
 
 
-def test_validate_and_preparation_config_reject_sm103_and_offload_a16():
+def test_validate_and_preparation_config_csf_sm103_rejection_and_offload_a16():
     csf_params = replace(
         QWEN4_35B_RECIPE.parameters,
         max_concurrency=1,

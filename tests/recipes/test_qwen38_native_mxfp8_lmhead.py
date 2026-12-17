@@ -988,3 +988,97 @@ def test_dflash2_nvfp4_draft_head_budgets_separate_storage(recipe, rank_bytes, n
         separate.validate(context)
         baseline = recipe.weights_bytes(checkpoint, world_size, shared)
         assert recipe.weights_bytes(checkpoint, world_size, separate) == baseline + expected
+
+
+def test_dflash2_nvfp4_draft_head_from_mxfp8_lm_head_converts_and_accounts_bytes(monkeypatch):
+    from dataclasses import dataclass
+    from hyperflare_recipes.components import vocabulary as vocab_mod
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from hyperflare_recipes.recipes.qwen38 import bootstrap
+
+    class _StopAtBind(RuntimeError):
+        pass
+
+    fake_mxfp8_head = object.__new__(MXFP8LinearWeight)
+    fake_nvfp4 = SimpleNamespace(
+        values=torch.empty((64, 64), dtype=torch.uint8),
+        scale_mma=torch.empty((128, 8), dtype=torch.uint8),
+        global_scale=torch.ones((), dtype=torch.float32),
+    )
+    expected_extra = (
+        fake_nvfp4.values.nbytes + fake_nvfp4.scale_mma.nbytes + fake_nvfp4.global_scale.nbytes
+    )
+    converted: list[object] = []
+    bound_weights: list[object] = []
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "inspect_qwen38_checkpoint",
+        lambda _snap: SimpleNamespace(
+            geometry=QWEN4_35B_GEOMETRY,
+            quantized_layers={"lm_head": {"quant_algo": "MXFP8", "group_size": 32}},
+        ),
+    )
+    monkeypatch.setattr(
+        vocab_mod,
+        "nvfp4_draft_projection",
+        lambda head: converted.append(head) or fake_nvfp4,
+    )
+
+    @dataclass(frozen=True)
+    class _FakeLoadedWeights:
+        target_lm_head: object
+        lm_head: object
+        allocated_bytes: int
+
+    monkeypatch.setattr(
+        bootstrap.ModelWeights,
+        "load",
+        classmethod(
+            lambda cls, *a, **kw: _FakeLoadedWeights(
+                target_lm_head=fake_mxfp8_head,
+                lm_head=fake_mxfp8_head,
+                allocated_bytes=10_000,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        TieredMoeAttachment,
+        "bind_weights",
+        lambda self, weights, **kw: (bound_weights.append(weights), (_ for _ in ()).throw(_StopAtBind())),
+    )
+
+    dflash_nvfp4 = replace(
+        QWEN4_35B_RECIPE.parameters,
+        speculation=replace(QWEN4_35B_RECIPE.parameters.speculation, method="dflash2", draft_tokens=7),
+        draft_quantization=replace(
+            QWEN4_35B_RECIPE.parameters.draft_quantization, draft_head_quantization="nvfp4",
+        ),
+    )
+    cfg = bootstrap.PreparationConfig(
+        parameters=dflash_nvfp4,
+        geometry=QWEN4_35B_GEOMETRY,
+        draft_snapshot="/tmp/fake-draft",
+        snapshot_budget_bytes=256 << 20,
+    )
+    with pytest.raises(_StopAtBind):
+        bootstrap.prepare_model("/tmp/fake-snap", cfg)
+    assert converted == [fake_mxfp8_head]
+    assert len(bound_weights) == 1
+    assert bound_weights[0].allocated_bytes == 10_000 + expected_extra
+
+    # Unsupported non-BF16 / non-MXFP8 target head raises ValueError cleanly.
+    monkeypatch.setattr(
+        bootstrap.ModelWeights,
+        "load",
+        classmethod(
+            lambda cls, *a, **kw: _FakeLoadedWeights(
+                target_lm_head=torch.empty((64, 64), dtype=torch.float16),
+                lm_head=None,
+                allocated_bytes=10_000,
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="NVFP4 draft head conversion requires BF16 or MXFP8"):
+        bootstrap.prepare_model("/tmp/fake-snap", cfg)

@@ -1422,6 +1422,17 @@ class OffloadedTrellisLayer:
         object.__setattr__(self, "_sidecar_metadata", dict(metadata))
 
 
+def _validated_nvfp4_csf_destination(impl: Any, *, owner: str) -> int:
+    """Validate and return matching resident NVFP4 CSF scale destination (0 or 1)."""
+    d1 = int(getattr(impl.nvfp4_csf.first.scales, "destination", 0))
+    d2 = int(getattr(impl.nvfp4_csf.second.scales, "destination", 0))
+    if d1 != d2 or d1 not in (0, 1):
+        raise ValueError(
+            f"{owner} with resident NVFP4 CSF scales require matching destination in (0, 1), got {(d1, d2)}"
+        )
+    return d1
+
+
 class TieredExpertExtentPacker:
     """Streams one MoE layer at a time into 4 KiB-aligned external extent segments.
 
@@ -2333,13 +2344,7 @@ class TieredExpertExtentPacker:
             raise ValueError("tiered MoE packer does not support MXFP4 CSF scales")
         layer_csf_destination = 0
         if csf_resident:
-            d1 = int(getattr(impl.nvfp4_csf.first.scales, "destination", 0))
-            d2 = int(getattr(impl.nvfp4_csf.second.scales, "destination", 0))
-            if d1 != d2 or d1 not in (0, 1):
-                raise ValueError(
-                    f"tiered MoE resident NVFP4 CSF scales require matching destination in (0, 1), got {(d1, d2)}"
-                )
-            layer_csf_destination = d1
+            layer_csf_destination = _validated_nvfp4_csf_destination(impl, owner="tiered MoE")
 
         rep_spec: _RepresentationSpec | None = None
         if impl.representation is not None:
@@ -2356,7 +2361,9 @@ class TieredExpertExtentPacker:
                     "expected 4-tensor repacked weights aliasing w1_fp4/w2_fp4/w1_blockscale/w2_blockscale"
                 )
             if (
-                getattr(rep_val, field_names[0]).data_ptr() != impl.w1_fp4.data_ptr()
+                impl.w1_blockscale is None
+                or impl.w2_blockscale is None
+                or getattr(rep_val, field_names[0]).data_ptr() != impl.w1_fp4.data_ptr()
                 or getattr(rep_val, field_names[1]).data_ptr() != impl.w2_fp4.data_ptr()
                 or getattr(rep_val, field_names[2]).data_ptr() != impl.w1_blockscale.data_ptr()
                 or getattr(rep_val, field_names[3]).data_ptr() != impl.w2_blockscale.data_ptr()
@@ -3261,13 +3268,7 @@ class TieredExpertExtentPacker:
             elif is_mxfp4:
                 raise ValueError("shared slab extents do not support MXFP4 CSF scales")
             else:
-                d1 = int(getattr(impl.nvfp4_csf.first.scales, "destination", 0))
-                d2 = int(getattr(impl.nvfp4_csf.second.scales, "destination", 0))
-                if d1 != d2 or d1 not in (0, 1):
-                    raise ValueError(
-                        f"shared slab extents with resident NVFP4 CSF scales require matching destination in (0, 1), got {(d1, d2)}"
-                    )
-                layer_csf_destination = d1
+                layer_csf_destination = _validated_nvfp4_csf_destination(impl, owner="shared slab extents")
 
         w1 = impl.w1_fp4
         w2 = impl.w2_fp4

@@ -55,12 +55,17 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
     `--draft-body-quantization`, `--markov-head-quantization`)
   - `TieredMoeOffloadParameters` (`--enable-offload`, `--offload-only`,
     `--offload-predictor auto|learned|direct|none`,
-    `--offload-predictor-weights`, `--offload-extents-dir`): on SM120/SM121
-    packed FP4 MoE recipes, `--enable-offload` exports one unified core with
-    fixed-residency and 3-tier offload deployments sharing 4 KiB-aligned
-    routed-expert slabs (add `--offload-only` to omit the resident deployment,
+    `--offload-predictor-weights`, `--offload-extents-dir`,
+    `--offload-max-concurrency`): on SM120/SM121 packed FP4 MoE recipes,
+    `--enable-offload` exports one unified core with fixed-residency and 3-tier
+    offload deployments sharing 4 KiB-aligned routed-expert slabs. Unified
+    exports strip resident `--max-concurrency`, `--speculative-token-capacity`,
+    and `--speculative-graph-budget` for the offload deployment (clamping it to
+    concurrency `4` unless `--offload-max-concurrency N|TP:N,...` sets an
+    explicit concurrency, and clamping any larger explicit `--image-concurrency`
+    on the offload child). Add `--offload-only` to omit the resident deployment,
     which clamps omitted concurrency/speculation defaults to leaner offload
-    bounds).
+    bounds.
 - Put single-recipe options on a recipe-local `RecipeParameters` subclass via
   `param(...)`, overriding hooks (`validate`, `filter_world_sizes`,
   `adjust_weights_bytes`, `adjust_rank_costs`, `manifest_parameters`,

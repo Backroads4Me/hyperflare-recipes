@@ -117,6 +117,13 @@ def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
 
 @dataclass(frozen=True)
 class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
+    def _preserves_parent_offload_concurrency(self, context: ParameterContext) -> bool:
+        return (
+            context.root is not None
+            and getattr(context.root, "resident_max_concurrency", None) is not None
+            and self.offload_max_concurrency is None
+        )
+
     def status_parts(self, context: ParameterContext) -> list[str]:
         if (
             self.enabled
@@ -477,6 +484,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 and not (_is_exl3_checkpoint(context.checkpoint) and self._is_single_gpu_probe(context.gpus))
             ):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
+        if self.resident_max_concurrency is not None and self.tiered_moe_offload.offload_max_concurrency is not None:
+            raise UsageError("--resident-max-concurrency cannot accompany --offload-max-concurrency")
         if _preencoded_mxfp4_csf(context.checkpoint):
             if self.tiered_moe_offload.enabled:
                 raise UsageError("--enable-offload is not supported for pre-encoded MXFP4 CSF checkpoints")

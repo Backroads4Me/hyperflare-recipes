@@ -1678,7 +1678,7 @@ def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(
     assert len(specs["strided_initializers"]) == 1
 
     # 5. Qwen3.8 accepts --expert-scale-compression csf with shared slab extents or offload
-    #    (keeping CSF scales resident in VRAM), and rejects it only with --force-moe-decode-a16.
+    #    (keeping CSF scales resident in VRAM), including with --force-moe-decode-a16.
     import hyperflare_recipes.recipes.qwen38.recipe as qwen38_recipe
     from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
 
@@ -4279,6 +4279,13 @@ def test_unified_offload_isolates_resident_max_concurrency_and_supports_offload_
         assert off_e.parameters.max_concurrency == expected_off_mc
         assert off_e.parameters.tiered_moe_offload.offload_max_concurrency is None
         assert off_e.extra_args[-2:] == ("--max-concurrency", str(expected_off_mc))
+        if expected_off_mc <= 4:
+            assert off_e.parameters.speculation.packed_verification is False
+            assert off_e.parameters.speculation.graph_budget is None
+        else:
+            assert off_e.parameters.speculation.packed_verification is True
+            assert off_e.parameters.speculation.graph_budget == off_e.parameters.speculation.effective_graph_budget(expected_off_mc)
+            assert off_e.parameters.speculation.graph_budget != 64
         # Validating resolved child parameters with derived explicit_flags succeeds cleanly.
         child_explicit = (tp_ctx.explicit_flags - frozenset(off_e.strip_flags)) | flags_from_extra_args(off_e.extra_args)
         off_e.parameters.tiered_moe_offload.validate(
@@ -4364,6 +4371,251 @@ def test_unified_offload_isolates_resident_max_concurrency_and_supports_offload_
     conflict = replace(root.tiered_moe_offload, offload_only=True, offload_max_concurrency="8")
     with pytest.raises(UsageError, match="cannot accompany explicit --max-concurrency"):
         conflict.validate(ctx_tp2)
+
+    # Explicit --image-concurrency exceeding resolved offload concurrency clamps consistently
+    # in both parent planning and rewritten child argv, while --offload-only rejects mismatches.
+    from ignition.cli import export_option_arities
+    from ignition.cli.serve import _rewrite_export_argv
+    from ignition.parameters import explicit_flags_from_args
+
+    img_raw = [
+        "export",
+        "qwen3.8-flash",
+        "--enable-offload",
+        "--max-concurrency",
+        "32",
+        "--image-concurrency",
+        "4",
+        "--offload-max-concurrency",
+        "2",
+    ]
+    img_args = parse_args(img_raw, recipes=all_recipes())
+    img_resolved = preparation.resolve_parameters(model, img_args, None, world_size=1, command="export")
+    img_ctx = ParameterContext(
+        recipe=model.recipe,
+        checkpoint=model.checkpoint,
+        root=img_resolved,
+        defaults=model.recipe.parameters,
+        gpus=sm120,
+        world_size=1,
+        explicit_flags=explicit_flags_from_args(img_args),
+        command="export",
+    )
+    img_res, img_off = img_resolved.unified_export_entries(img_ctx, kernel_cache=tmp_path / "k")
+    assert img_res.parameters.max_concurrency == 32
+    assert img_res.parameters.vision.image_concurrency == 4
+    assert img_off.parameters.max_concurrency == 2
+    assert img_off.parameters.vision.image_concurrency == 2
+    assert "--image-concurrency" in img_off.strip_flags
+    assert "--image-concurrency" in img_off.extra_args
+    assert img_off.extra_args[-2:] == ("--max-concurrency", "2")
+    arities = {**export_option_arities(), **getattr(img_args, "_option_arities", {})}
+    img_child_argv = _rewrite_export_argv(
+        img_raw,
+        arities=arities,
+        strip_flags=img_off.strip_flags,
+        extra_args=img_off.extra_args,
+        destination=tmp_path / "img-offload",
+    )
+    img_child_args = parse_args(img_child_argv, recipes=all_recipes())
+    img_child_resolved = preparation.resolve_parameters(
+        model, img_child_args, None, world_size=1, command="export",
+    )
+    assert img_child_resolved.max_concurrency == img_off.parameters.max_concurrency == 2
+    assert img_child_resolved.vision.image_concurrency == img_off.parameters.vision.image_concurrency == 2
+
+    # Implicit offload clamp without --offload-max-concurrency also keeps parent/child image_concurrency in sync.
+    imp_img_raw = [
+        "export",
+        "qwen3.8-flash",
+        "--enable-offload",
+        "--max-concurrency",
+        "32",
+        "--image-concurrency",
+        "8",
+    ]
+    imp_img_args = parse_args(imp_img_raw, recipes=all_recipes())
+    imp_img_resolved = preparation.resolve_parameters(model, imp_img_args, None, world_size=1, command="export")
+    imp_img_ctx = replace(img_ctx, root=imp_img_resolved, explicit_flags=explicit_flags_from_args(imp_img_args))
+    imp_res, imp_off = imp_img_resolved.unified_export_entries(imp_img_ctx, kernel_cache=tmp_path / "k")
+    assert imp_res.parameters.vision.image_concurrency == 8
+    assert imp_off.parameters.max_concurrency == 4
+    assert imp_off.parameters.vision.image_concurrency == 4
+    assert "--image-concurrency" in imp_off.strip_flags
+    imp_child_argv = _rewrite_export_argv(
+        imp_img_raw,
+        arities=arities,
+        strip_flags=imp_off.strip_flags,
+        extra_args=imp_off.extra_args,
+        destination=tmp_path / "img-offload-implicit",
+    )
+    imp_child_resolved = preparation.resolve_parameters(
+        model, parse_args(imp_child_argv, recipes=all_recipes()), None, world_size=1, command="export",
+    )
+    assert imp_child_resolved.max_concurrency == 4
+    assert imp_child_resolved.vision.image_concurrency == 4
+
+    # Per-TP --offload-max-concurrency 1:2,2:8 clamps --image-concurrency 4 only at TP1.
+    tp_img_raw = [
+        "export",
+        "qwen3.8-flash",
+        "--tp",
+        "1,2",
+        "--enable-offload",
+        "--max-concurrency",
+        "1:32,2:64",
+        "--image-concurrency",
+        "4",
+        "--offload-max-concurrency",
+        "1:2,2:8",
+    ]
+    tp_img_args = parse_args(tp_img_raw, recipes=all_recipes())
+    tp_img_arities = {**export_option_arities(), **getattr(tp_img_args, "_option_arities", {})}
+    for tp, expected_off_mc, expected_off_img in ((1, 2, 2), (2, 8, 4)):
+        tp_resolved = preparation.resolve_parameters(
+            model, tp_img_args, None, tp_sizes=(1, 2), world_size=tp, command="export",
+        )
+        tp_ctx_i = ParameterContext(
+            recipe=model.recipe,
+            checkpoint=model.checkpoint,
+            root=tp_resolved,
+            defaults=model.recipe.parameters,
+            gpus=sm120 * tp,
+            world_size=tp,
+            tp_sizes=(1, 2),
+            explicit_flags=explicit_flags_from_args(tp_img_args),
+            command="export",
+        )
+        _, tp_off = tp_resolved.unified_export_entries(tp_ctx_i, kernel_cache=tmp_path / "k")
+        assert tp_off.parameters.max_concurrency == expected_off_mc
+        assert tp_off.parameters.vision.image_concurrency == expected_off_img
+        if expected_off_img < 4:
+            assert "--image-concurrency" in tp_off.strip_flags
+        else:
+            assert "--image-concurrency" not in tp_off.strip_flags
+        tp_child_argv = _rewrite_export_argv(
+            tp_img_raw,
+            arities=tp_img_arities,
+            strip_flags=tuple(set(tp_off.strip_flags) | {"--tp"}),
+            extra_args=tp_off.extra_args,
+            destination=tmp_path / f"img-offload-tp{tp}",
+        )
+        tp_child_args = parse_args(tp_child_argv, recipes=all_recipes())
+        tp_child_resolved = preparation.resolve_parameters(
+            model, tp_child_args, None, world_size=tp, command="export",
+        )
+        assert tp_child_resolved.max_concurrency == expected_off_mc
+        assert tp_child_resolved.vision.image_concurrency == expected_off_img
+
+    # Standalone --offload-only with explicit --offload-max-concurrency < --image-concurrency rejects.
+    bad_offload_img_args = parse_args(
+        [
+            "export",
+            "qwen3.8-flash",
+            "--enable-offload",
+            "--offload-only",
+            "--offload-max-concurrency",
+            "2",
+            "--image-concurrency",
+            "4",
+        ],
+        recipes=all_recipes(),
+    )
+    with pytest.raises(UsageError, match="--image-concurrency"):
+        preparation.resolve_parameters(model, bad_offload_img_args, None, world_size=1, command="export")
+
+    # reproduction_args() preserves --offload-max-concurrency on unified exports and omits it
+    # on --offload-only and non-export commands so replay never collides with --max-concurrency.
+    uni_repro_args = parse_args(
+        [
+            "export",
+            "qwen3.8-flash",
+            "--enable-offload",
+            "--max-concurrency",
+            "32",
+            "--offload-max-concurrency",
+            "8",
+        ],
+        recipes=all_recipes(),
+    )
+    uni_resolved = preparation.resolve_parameters(model, uni_repro_args, None, world_size=1, command="export")
+    assert uni_resolved.to_dict()["offload_max_concurrency"] == "8"
+    uni_ctx = ParameterContext(
+        recipe=model.recipe,
+        checkpoint=model.checkpoint,
+        root=uni_resolved,
+        defaults=model.recipe.parameters,
+        world_size=1,
+        command="export",
+    )
+    uni_repro = uni_resolved.reproduction_args(uni_ctx)
+    assert "--offload-max-concurrency" in uni_repro
+    assert uni_repro[uni_repro.index("--offload-max-concurrency") + 1] == "8"
+    replay_uni = preparation.resolve_parameters(
+        model, parse_args(["export", "qwen3.8-flash", *uni_repro], recipes=all_recipes()),
+        None, world_size=1, command="export",
+    )
+    replay_res, replay_off = replay_uni.unified_export_entries(
+        replace(uni_ctx, root=replay_uni, explicit_flags=frozenset({"--max-concurrency", "--enable-offload", "--offload-max-concurrency"})),
+        kernel_cache=tmp_path / "k",
+    )
+    assert replay_res.parameters.max_concurrency == 32
+    assert replay_off.parameters.max_concurrency == 8
+
+    for direct_mc in ("8", "32"):
+        off_only_args = parse_args(
+            ["export", "qwen3.8-flash", "--enable-offload", "--offload-only", "--offload-max-concurrency", direct_mc],
+            recipes=all_recipes(),
+        )
+        off_only_resolved = preparation.resolve_parameters(
+            model, off_only_args, None, world_size=1, command="export",
+        )
+        off_only_repro = off_only_resolved.reproduction_args(
+            ParameterContext(
+                recipe=model.recipe,
+                checkpoint=model.checkpoint,
+                root=off_only_resolved,
+                defaults=model.recipe.parameters,
+                world_size=1,
+            )
+        )
+        assert "--offload-max-concurrency" not in off_only_repro
+        assert ["--max-concurrency", direct_mc] == off_only_repro[
+            off_only_repro.index("--max-concurrency") : off_only_repro.index("--max-concurrency") + 2
+        ]
+        replayed_off_only = preparation.resolve_parameters(
+            model,
+            parse_args(["export", "qwen3.8-flash", *off_only_repro], recipes=all_recipes()),
+            None,
+            world_size=1,
+            command="export",
+        )
+        assert replayed_off_only.max_concurrency == int(direct_mc)
+
+    bench_off_args = parse_args(
+        ["bench", "qwen3.8-flash", "--enable-offload", "--offload-max-concurrency", "8"],
+        recipes=all_recipes(),
+    )
+    bench_resolved = preparation.resolve_parameters(model, bench_off_args, None, world_size=1, command="bench")
+    bench_repro = bench_resolved.reproduction_args(
+        ParameterContext(
+            recipe=model.recipe,
+            checkpoint=model.checkpoint,
+            root=bench_resolved,
+            defaults=model.recipe.parameters,
+            world_size=1,
+            command="bench",
+        )
+    )
+    assert "--offload-max-concurrency" not in bench_repro
+    replayed_bench = preparation.resolve_parameters(
+        model,
+        parse_args(["bench", "qwen3.8-flash", *bench_repro], recipes=all_recipes()),
+        None,
+        world_size=1,
+        command="bench",
+    )
+    assert replayed_bench.max_concurrency == 8
 
 
 def test_resident_csf_destination_metadata_and_direct_pool_guard(monkeypatch):
@@ -4454,4 +4706,27 @@ def test_resident_csf_destination_metadata_and_direct_pool_guard(monkeypatch):
     assert packer._scale_layout_metadata(stub_impl, None, None, csf_resident=True, csf_destination=1) == (
         (160, 320), (10, 2560), torch.float8_e4m3fn, torch.float8_e4m3fn,
     )
+
+    # Resident CSF layers with a repacked representation and missing blockscale tensors raise ValueError (not AttributeError).
+    from b12x.moe import fused_moe
+
+    dummy_t = torch.empty((4, 16), dtype=torch.uint8)
+    bad_rep_impl = SimpleNamespace(
+        nvfp4_csf=SimpleNamespace(
+            first=SimpleNamespace(scales=SimpleNamespace(destination=1)),
+            second=SimpleNamespace(scales=SimpleNamespace(destination=1)),
+        ),
+        representation=SimpleNamespace(
+            value=SimpleNamespace(w13=dummy_t, w2=dummy_t, w13_scale=dummy_t, w2_scale=dummy_t),
+        ),
+        w1_fp4=dummy_t,
+        w2_fp4=dummy_t,
+        w1_blockscale=None,
+        w2_blockscale=None,
+        plan=SimpleNamespace(quant_modes=("nvfp4",), activation="silu"),
+    )
+    bad_prepared = object.__new__(fused_moe.PreparedExperts)
+    object.__setattr__(bad_prepared, "_impl", bad_rep_impl)
+    with pytest.raises(ValueError, match="repacked expert representation must alias"):
+        packer.ingest_layer(0, bad_prepared, device=torch.device("cpu"))
 

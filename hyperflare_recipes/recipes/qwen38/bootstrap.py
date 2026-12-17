@@ -836,21 +836,17 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             from b12x.gemm.blockscaled import MXFP8LinearWeight
             from hyperflare_recipes.components.vocabulary import (
                 mxfp8_draft_head,
-                nvfp4_draft_head,
                 nvfp4_draft_projection,
             )
 
             head = weights.target_lm_head
             is_bf16 = isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16
             if config.draft_head_quantization == "nvfp4":
-                if is_bf16:
-                    draft_head = nvfp4_draft_head(head)
-                elif isinstance(head, MXFP8LinearWeight):
-                    draft_head = nvfp4_draft_projection(head)
-                else:
+                if not (is_bf16 or isinstance(head, MXFP8LinearWeight)):
                     raise ValueError(
                         "NVFP4 draft head conversion requires BF16 or MXFP8 checkpoint vocabulary weights"
                     )
+                draft_head = nvfp4_draft_projection(head)
                 extra = draft_head.values.nbytes + draft_head.scale_mma.nbytes + draft_head.global_scale.nbytes
                 weights = replace(weights, allocated_bytes=weights.allocated_bytes + extra)
             else:
