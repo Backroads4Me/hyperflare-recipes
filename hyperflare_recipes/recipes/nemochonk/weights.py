@@ -28,7 +28,7 @@ from hyperflare_recipes.components.sm103_mxfp4_csf import (
 )
 from hyperflare_recipes.components.sm103_mxfp4_moe import pack_mxfp4_scales_to_mma
 from hyperflare_recipes.components.wide_residual import swizzled_mxfp8_scale_shape
-from ignition.preparation.core_storage import persistent_copy
+from ignition.preparation.persistent import persistent_copy
 
 from .config import LayerSpec, ModelConfig
 
@@ -59,8 +59,7 @@ class WideConnectionWeights:
 class GdpWeights:
     norm: torch.Tensor
     connection: WideConnectionWeights
-    wqkv_gate: LinearWeight  # fused [Q + K + V + Gate, dim] BF16
-    w_decay_beta: LinearWeight  # fused [H + 3*H, dim] BF16
+    in_proj: LinearWeight  # fused [Q + K + V + Gate + Decay + Beta, dim] BF16
     conv_weight: torch.Tensor  # stacked [CONV_DIM, 4] BF16
     a_log: torch.Tensor  # float32 [H]
     dt_bias: torch.Tensor  # float32 [H]
@@ -418,10 +417,16 @@ def load_weights(
                 gdp_w = GdpWeights(
                     norm=reader.get_persistent(f"{p}.attention_norm.weight"),
                     connection=reader.get_connection(f"{p}.attention_connection"),
-                    wqkv_gate=reader.get_fused_linear(
-                        (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate")
+                    in_proj=reader.get_fused_linear(
+                        (
+                            f"{attn}.wq",
+                            f"{attn}.wk",
+                            f"{attn}.wv",
+                            f"{attn}.wo_gate",
+                            f"{attn}.w_decay",
+                            f"{attn}.w_beta",
+                        )
                     ),
-                    w_decay_beta=reader.get_fused_linear((f"{attn}.w_decay", f"{attn}.w_beta")),
                     conv_weight=persistent_copy(conv_w),
                     a_log=persistent_copy(reader.get(f"{attn}.decay.A_log").float().contiguous()),
                     dt_bias=persistent_copy(reader.get(f"{attn}.decay.dt_bias").float().contiguous()),

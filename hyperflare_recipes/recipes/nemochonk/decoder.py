@@ -25,13 +25,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 from flashinfer import mxfp8_quantize
-from flashinfer.gemm import mm_mxfp8
+from flashinfer.gemm import gemm_base, mm_bf16, mm_mxfp8
 from triton.language.extra.cuda import libdevice
 
 from hyperflare_recipes.components.gdp_sm103 import (
@@ -147,6 +148,94 @@ class PreparedLayerNorm:
         )
 
 
+@lru_cache(maxsize=8)
+def _ll_mxfp8_runner(device_index: int):
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return gemm_base._cutedsl_low_latency_blockscaled_gemm_runner(major * 10 + minor, True)
+
+
+@lru_cache(maxsize=8)
+def _cd_mxfp8_runner(device_index: int):
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return gemm_base._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
+
+
+@lru_cache(maxsize=256)
+def _select_ll_mxfp8_tactic(rows: int, n: int, k: int, device_index: int):
+    """Select the fastest valid GB300 low-latency MXFP8 split-K tactic for ``[rows, k] @ [k, n]``."""
+    target = torch.device("cuda", device_index)
+    runner = _ll_mxfp8_runner(device_index)
+    a = torch.empty((1,), dtype=torch.float8_e4m3fn, device=target).expand(rows, k)
+    b = torch.empty((1,), dtype=torch.float8_e4m3fn, device=target).expand(k, n)
+    sf = torch.empty((1,), dtype=torch.uint8, device=target)
+    out = torch.empty((rows, n), dtype=torch.bfloat16, device="meta")
+    valid = set(runner.get_valid_tactics([a, b, sf, sf, torch.bfloat16, out, sf], None))
+    if not valid:
+        return None
+    sm_count = torch.cuda.get_device_properties(device_index).multi_processor_count
+    n_tiles = (n + 127) // 128
+    # Prefer split-K=4 when CTA count fits cleanly in one wave, split-K=2 for medium-wide N (e.g. 12288).
+    sk_order = (4, 2, 1) if n_tiles * 4 <= sm_count else ((2, 1) if n_tiles * 2 <= sm_count + 40 else (1,))
+    for sk in sk_order:
+        for stages in (6, 4, 5):
+            cand = (128, stages, 1, sk)
+            if cand in valid:
+                return cand
+    return -1
+
+
+@lru_cache(maxsize=256)
+def _select_cd_mxfp8_tactic(rows: int, n: int, k: int, device_index: int):
+    """Select a CuTe-DSL split-K MXFP8 tactic for ``9 <= rows <= 32``."""
+    import cutlass
+    from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm100_splitk import (
+        Sm100BlockScaledSplitKGemmKernel as splitk_kernel,
+    )
+
+    if not splitk_kernel.supports_m(rows):
+        return -1
+    sm_count = torch.cuda.get_device_properties(device_index).multi_processor_count
+    n_tiles = (n + 127) // 128
+    if n_tiles >= sm_count:
+        return -1
+    for slices in (4, 2):
+        if n_tiles * slices <= sm_count and splitk_kernel.is_valid_tactic(rows, k, cutlass.Float8E4M3FN, slices):
+            return (splitk_kernel.mma_tiler_mn_for_m(rows), (1, 1), True, False, slices)
+    return -1
+
+
+def run_bf16_linear_into(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    workspace: torch.Tensor | None = None,
+) -> None:
+    """Execute BF16 ``x @ weight.T -> out``, using FlashInfer SM103 CuTe-DSL PDL for ``M <= 32``."""
+    rows, k = x.shape
+    n = weight.shape[0]
+    if (
+        workspace is not None
+        and 1 <= rows <= 32
+        and k % 128 == 0
+        and n % 8 == 0
+        and out.dtype == torch.bfloat16
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+    ):
+        mm_bf16(
+            x,
+            weight.T,
+            out=out,
+            out_dtype=torch.bfloat16,
+            backend="cute-dsl",
+            workspace_buffer=workspace,
+            pdl=True,
+        )
+    else:
+        torch.matmul(x, weight.T, out=out)
+
+
 def run_linear_into(
     x: torch.Tensor,
     lw: LinearWeight,
@@ -154,16 +243,40 @@ def run_linear_into(
     *,
     x_fp8: torch.Tensor | None = None,
     x_sf: torch.Tensor | None = None,
+    workspace: torch.Tensor | None = None,
 ) -> None:
     """Execute BF16 or checkpoint-exact MXFP8 linear projection into pre-allocated ``out``."""
     if lw.is_mxfp8:
         if x_fp8 is None or x_sf is None:
             xq, xsf = mxfp8_quantize(x, is_sf_swizzled_layout=True)
-            mm_mxfp8(xq, lw.weight.T, xsf.view(torch.uint8).flatten(), lw.scale, out=out, out_dtype=out.dtype)
+            x_sf_flat = xsf.view(torch.uint8).flatten()
         else:
-            mm_mxfp8(x_fp8, lw.weight.T, x_sf.flatten(), lw.scale, out=out, out_dtype=out.dtype)
+            xq = x_fp8
+            x_sf_flat = x_sf.flatten()
+        rows, k = xq.shape
+        n = lw.weight.shape[0]
+        if workspace is not None and k % 128 == 0 and n >= 128 and out.dtype == torch.bfloat16:
+            dev_idx = xq.device.index
+            if rows <= 8:
+                tactic = _select_ll_mxfp8_tactic(rows, n, k, dev_idx)
+                if tactic is not None:
+                    _ll_mxfp8_runner(dev_idx)(
+                        inputs=[xq, lw.weight.T, x_sf_flat, lw.scale, torch.bfloat16, out, workspace],
+                        tactic=tactic,
+                    )
+                    return
+            elif rows <= 32:
+                tactic = _select_cd_mxfp8_tactic(rows, n, k, dev_idx)
+                _cd_mxfp8_runner(dev_idx)(
+                    inputs=[xq, lw.weight.T, x_sf_flat, lw.scale, torch.bfloat16, out, workspace],
+                    tactic=tactic,
+                )
+                return
+            mm_mxfp8(xq, lw.weight.T, x_sf_flat, lw.scale, out=out, out_dtype=out.dtype, backend="cute-dsl")
+            return
+        mm_mxfp8(xq, lw.weight.T, x_sf_flat, lw.scale, out=out, out_dtype=out.dtype)
     else:
-        torch.matmul(x, lw.weight.T, out=out)
+        run_bf16_linear_into(x, lw.weight, out, workspace=workspace)
 
 
 @dataclass
@@ -192,9 +305,8 @@ class DecoderScratch:
     dense_mid: torch.Tensor
     dense_mid_q: torch.Tensor | None
     dense_mid_sf: torch.Tensor | None
-    # GDP main-stream scratch
-    gdp_qkv_gate: torch.Tensor
-    gdp_decay_beta: torch.Tensor
+    # GDP main-stream scratch (single fused [Q+K+V+Gate+Decay+Beta] projection output)
+    gdp_in_proj: torch.Tensor
     gdp_q: torch.Tensor
     gdp_k: torch.Tensor
     gdp_v: torch.Tensor
@@ -221,8 +333,10 @@ class DecoderScratch:
     moe_active_count: torch.Tensor
     moe_normed: torch.Tensor
     routed_out: torch.Tensor
-    # Output readout
+    # Output readout and disjoint FlashInfer GEMM workspaces (main vs. side stream)
     final_hidden: torch.Tensor
+    gemm_workspace: torch.Tensor
+    side_gemm_workspace: torch.Tensor
 
     @classmethod
     def allocate(
@@ -273,7 +387,7 @@ class DecoderScratch:
                 (decode_batch, decode_steps, 3, config.gdp_n_v_heads, 64), dtype=torch.bfloat16, device=device
             )
             gdp_beta_u = torch.empty(
-                (decode_batch, decode_steps, 3, config.gdp_n_v_heads), dtype=torch.float32, device=device
+                (decode_batch, decode_steps, 3, config.gdp_n_v_heads), dtype=torch.bfloat16, device=device
             )
             gdp_raw_out = torch.empty(
                 (decode_batch, decode_steps, config.gdp_n_v_heads, 64), dtype=torch.bfloat16, device=device
@@ -311,8 +425,9 @@ class DecoderScratch:
             dense_mid=torch.empty((rows, config.hidden_dim), dtype=torch.bfloat16, device=device),
             dense_mid_q=dense_mid_q,
             dense_mid_sf=dense_mid_sf,
-            gdp_qkv_gate=torch.empty((rows, conv_dim + gate_dim), dtype=torch.bfloat16, device=device),
-            gdp_decay_beta=torch.empty((rows, 4 * config.gdp_n_v_heads), dtype=torch.bfloat16, device=device),
+            gdp_in_proj=torch.empty(
+                (rows, conv_dim + gate_dim + 4 * config.gdp_n_v_heads), dtype=torch.bfloat16, device=device
+            ),
             gdp_q=gdp_q,
             gdp_k=gdp_k,
             gdp_v=gdp_v,
@@ -338,6 +453,8 @@ class DecoderScratch:
             moe_normed=torch.empty((rows, latent), dtype=torch.bfloat16, device=device),
             routed_out=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
             final_hidden=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
+            gemm_workspace=torch.empty(gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device),
+            side_gemm_workspace=torch.empty(gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device),
         )
 
 
@@ -473,20 +590,23 @@ class _PreparedLatentMoE:
                 use_fused_finalize=use_fused_finalize,
             )
 
-    def __call__(self, shortcut_input: torch.Tensor) -> None:
+    def __call__(self, shortcut_input: torch.Tensor, *, workspace: torch.Tensor | None = None) -> None:
         s = self.scratch
-        run_linear_into(shortcut_input, self.moe_w.down_gate, s.moe_packed)
+        ws = s.side_gemm_workspace if workspace is None else workspace
+        run_linear_into(shortcut_input, self.moe_w.down_gate, s.moe_packed, workspace=ws)
         self.prologue()
         if self.inline_experts is not None:
-            routed_lat = self.inline_experts.run_mxfp8(s.moe_q, s.moe_sf, s.moe_topk_ids, s.moe_topk_w)
+            self.inline_experts.run_mxfp8(
+                s.moe_q, s.moe_sf, s.moe_topk_ids, s.moe_topk_w, out=s.moe_normed
+            )
         else:
             if self.csf_expand is not None:
                 self.csf_expand()
             assert self.dense_experts is not None
             routed_lat = self.dense_experts.run_mxfp8(s.moe_q, s.moe_sf, s.moe_topk_ids, s.moe_topk_w)
-        s.moe_normed.copy_(routed_lat)
+            s.moe_normed.copy_(routed_lat)
         self.post_norm()
-        run_linear_into(s.moe_normed, self.moe_w.routed_expert_up_proj, s.routed_out)
+        run_linear_into(s.moe_normed, self.moe_w.routed_expert_up_proj, s.routed_out, workspace=ws)
 
 
 class PreparedNemoChonkDecoder:
@@ -622,10 +742,11 @@ class PreparedNemoChonkDecoder:
             if blk.gdp is not None:
                 gdp_w = blk.gdp
                 gstate = pool.gdp_state(blk.spec.checkpoint_index)
-                qkv_slice = scratch.gdp_qkv_gate[:, :conv_dim]
-                gate_slice = scratch.gdp_qkv_gate[:, conv_dim:]
-                decay_slice = scratch.gdp_decay_beta[:, : cfg.gdp_n_v_heads]
-                beta_raw = scratch.gdp_decay_beta[:, cfg.gdp_n_v_heads :]
+                qkv_slice = scratch.gdp_in_proj[:, :conv_dim]
+                gate_slice = scratch.gdp_in_proj[:, conv_dim : conv_dim + gate_dim]
+                decay_start = conv_dim + gate_dim
+                decay_slice = scratch.gdp_in_proj[:, decay_start : decay_start + cfg.gdp_n_v_heads]
+                beta_raw = scratch.gdp_in_proj[:, decay_start + cfg.gdp_n_v_heads :]
                 if is_prefill:
                     assert metadata.gdp_cu_seqlens is not None
                     gdp_prep = PreparedGdpPrefillPrep(
@@ -638,6 +759,8 @@ class PreparedNemoChonkDecoder:
                         scratch.gdp_k,
                         scratch.gdp_v,
                         has_initial_state=metadata.gdp_has_initial_state,
+                        beta_in=beta_raw,
+                        beta_out=scratch.gdp_beta_u,
                     )
                     gdp_core = Sm103GdpPrefill(
                         scratch.gdp_q,
@@ -664,6 +787,8 @@ class PreparedNemoChonkDecoder:
                         scratch.gdp_v,
                         out_indices=metadata.gdp_out_indices,
                         conv_step_indices=metadata.gdp_step_indices,
+                        beta_in=beta_raw.view(batch_size, steps_per_req, 3 * cfg.gdp_n_v_heads),
+                        beta_out=scratch.gdp_beta_u,
                     )
                     gdp_core = Sm103GdpDecodeMtp(
                         scratch.gdp_q,
@@ -694,7 +819,6 @@ class PreparedNemoChonkDecoder:
                     "weights": gdp_w,
                     "prep": gdp_prep,
                     "core": gdp_core,
-                    "beta_raw": beta_raw,
                     "gated_norm": gated_norm,
                 }
                 mixer_conn = gdp_w.connection
@@ -732,7 +856,6 @@ class PreparedNemoChonkDecoder:
                     next_n=steps_per_req if not is_prefill else rows,
                     max_seq_len=max_seq_len,
                     page_size=PAGE_TOKENS,
-                    weights_scale=(128.0 ** -0.5) * (cfg.dsa_n_heads ** -0.5),
                 )
                 sparse_mqa = PreparedFp8SparseMqa(
                     q_view,
@@ -840,33 +963,31 @@ class PreparedNemoChonkDecoder:
         s = self.scratch
         cfg = self.config
         rows = s.mix_in.shape[0]
+        ws = s.gemm_workspace
         if op["type"] == "gdp":
             w = op["weights"]
-            run_linear_into(s.mix_in, w.wqkv_gate, s.gdp_qkv_gate)
-            run_linear_into(s.mix_in, w.w_decay_beta, s.gdp_decay_beta)
-            # Transpose beta logits from [rows, H, 3] -> [..., 3, H] FP32 into scratch.gdp_beta_u.
-            beta_t = op["beta_raw"].view(rows, cfg.gdp_n_v_heads, 3).transpose(1, 2).float()
-            s.gdp_beta_u.view(rows, 3, cfg.gdp_n_v_heads).copy_(beta_t)
+            run_linear_into(s.mix_in, w.in_proj, s.gdp_in_proj, workspace=ws)
             op["prep"]()
             op["core"]()
             op["gated_norm"]()
-            run_linear_into(s.gdp_norm_out, w.wo, s.mix_out)
+            run_linear_into(s.gdp_norm_out, w.wo, s.mix_out, workspace=ws)
         else:
             w = op["weights"]
-            run_linear_into(s.mix_in, w.wqkv, s.mqa_qkv, x_fp8=s.mix_in_q, x_sf=s.mix_in_sf)
+            run_linear_into(s.mix_in, w.wqkv, s.mqa_qkv, x_fp8=s.mix_in_q, x_sf=s.mix_in_sf, workspace=ws)
             op["kv_write"]()
             op["q_in_ln"]()
-            run_linear_into(s.idx_q_in, w.indexer_wq_b, s.idx_q_proj)
-            run_linear_into(s.mix_in, w.indexer_wk_weights, s.idx_wk_w)
+            run_linear_into(s.idx_q_in, w.indexer_wq_b, s.idx_q_proj, workspace=ws)
+            run_linear_into(s.mix_in, w.indexer_wk_weights, s.idx_wk_w, workspace=ws)
             op["k_ln"]()
             op["indexer"]()
             op["sparse_mqa"]()
-            run_linear_into(s.mqa_attn_out.view(rows, cfg.n_heads * 256), w.wo, s.mix_out)
+            run_linear_into(s.mqa_attn_out.view(rows, cfg.n_heads * 256), w.wo, s.mix_out, workspace=ws)
 
     def forward_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
         """Execute full 44/56-block NemoChonk trunk on ``embeddings [rows, dim]`` -> ``final_hidden``."""
         s = self.scratch
         dim = self.config.dim
+        ws = s.gemm_workspace
         # Initialize 3 wide-residual streams by replicating token embeddings across all 3 streams.
         s.streams_a[:, 0:dim].copy_(embeddings)
         s.streams_a[:, dim : 2 * dim].copy_(embeddings)
@@ -878,9 +999,9 @@ class PreparedNemoChonkDecoder:
             kind = op["kind"]
             if kind == "-":
                 w = op["weights"]
-                run_linear_into(s.ffn_in, w.w1, s.dense_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf)
+                run_linear_into(s.ffn_in, w.w1, s.dense_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws)
                 op["act"]()
-                run_linear_into(s.dense_mid, w.w2, s.mix_out, x_fp8=s.dense_mid_q, x_sf=s.dense_mid_sf)
+                run_linear_into(s.dense_mid, w.w2, s.mix_out, x_fp8=s.dense_mid_q, x_sf=s.dense_mid_sf, workspace=ws)
                 op["post_step"]()
             elif kind == "M":
                 self._run_mixer(op["mixer"])
@@ -892,25 +1013,39 @@ class PreparedNemoChonkDecoder:
                     self.fork_event.record(main_stream)
                     self.side_stream.wait_event(self.fork_event)
                     with torch.cuda.stream(self.side_stream):
-                        op["routed_moe"](s.shortcut_in)
+                        op["routed_moe"](s.shortcut_in, workspace=s.side_gemm_workspace)
                     self.join_event.record(self.side_stream)
 
                     self._run_mixer(op["mixer"])
                     op["mid_step"]()
-                    run_linear_into(s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf)
+                    run_linear_into(
+                        s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws
+                    )
                     op["shared_act"]()
                     run_linear_into(
-                        s.shared_mid, moe_w.shared_w2, s.shared_out, x_fp8=s.shared_mid_q, x_sf=s.shared_mid_sf
+                        s.shared_mid,
+                        moe_w.shared_w2,
+                        s.shared_out,
+                        x_fp8=s.shared_mid_q,
+                        x_sf=s.shared_mid_sf,
+                        workspace=ws,
                     )
                     main_stream.wait_event(self.join_event)
                 else:
                     self._run_mixer(op["mixer"])
                     op["mid_step"]()
-                    op["routed_moe"](s.shortcut_in)
-                    run_linear_into(s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf)
+                    op["routed_moe"](s.shortcut_in, workspace=ws)
+                    run_linear_into(
+                        s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws
+                    )
                     op["shared_act"]()
                     run_linear_into(
-                        s.shared_mid, moe_w.shared_w2, s.shared_out, x_fp8=s.shared_mid_q, x_sf=s.shared_mid_sf
+                        s.shared_mid,
+                        moe_w.shared_w2,
+                        s.shared_out,
+                        x_fp8=s.shared_mid_q,
+                        x_sf=s.shared_mid_sf,
+                        workspace=ws,
                     )
                 op["post_step"]()
 

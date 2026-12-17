@@ -53,6 +53,8 @@ def _gdp_decode_conv1d_silu_scatter_kernel(
     q_out_ptr,
     k_out_ptr,
     v_out_ptr,
+    beta_in_ptr,
+    beta_out_ptr,
     qkv_b_stride,
     qkv_t_stride,
     state_slot_stride,
@@ -64,6 +66,10 @@ def _gdp_decode_conv1d_silu_scatter_kernel(
     k_t_stride,
     v_b_stride,
     v_t_stride,
+    beta_in_b_stride,
+    beta_in_t_stride,
+    beta_out_b_stride,
+    beta_out_t_stride,
     T_STEPS: tl.constexpr,
     NUM_HOUSEHOLDER: tl.constexpr,
     H_QK: tl.constexpr,
@@ -76,15 +82,17 @@ def _gdp_decode_conv1d_silu_scatter_kernel(
     BLOCK_C: tl.constexpr,
     UPDATE_STATE: tl.constexpr,
     SCATTER_CONV_PER_TOKEN: tl.constexpr,
+    TRANSPOSE_BETA: tl.constexpr,
 ):
-    """Fused GDP decode/MTP conv1d (k=4) + SiLU + coalesced state update + (H,U,D)->(U,H,D) scatter.
+    """Fused GDP decode/MTP conv1d (k=4) + SiLU + coalesced state update + Q/K/V/beta scatter.
 
     Reads fused ``[B, T, Q_DIM + K_TOTAL + V_TOTAL]`` projection rows and the coalesced
     tap-major 3-tap conv state pool ``[pool, 3, CONV_DIM]``, advances causal depthwise
     conv1d + SiLU for ``T_STEPS`` tokens in registers, writes per-token or final conv
     state snapshots for MTP rollback (skipping inactive rows with ``init_idx < 0`` while
-    zeroing their Q/K/V outputs), and scatters ``q``, ``k``, ``v`` directly into the
-    exact token-major Householder layout consumed by ``Sm103GdpDecodeMtp``.
+    zeroing their Q/K/V/beta outputs), optionally transposes ``beta`` from ``[H_V, U]``
+    into ``[U, H_V]`` with zero extra launches, and scatters ``q``, ``k``, ``v`` directly
+    into the token-major Householder layout consumed by ``Sm103GdpDecodeMtp``.
     """
     b_idx = tl.program_id(0).to(tl.int64)
     c_block = tl.program_id(1).to(tl.int64)
@@ -94,6 +102,13 @@ def _gdp_decode_conv1d_silu_scatter_kernel(
     is_q = c_offs < Q_DIM
     is_k = (c_offs >= Q_DIM) & (c_offs < Q_DIM + K_TOTAL)
     is_v = (c_offs >= Q_DIM + K_TOTAL) & c_mask
+
+    if TRANSPOSE_BETA:
+        beta_total = NUM_HOUSEHOLDER * H_V
+        is_beta = c_offs < beta_total
+        b_h = c_offs // NUM_HOUSEHOLDER
+        b_u = c_offs % NUM_HOUSEHOLDER
+        b_dst_off = b_u * H_V + b_h
 
     # Precompute destination offsets inside a token slice:
     # Checkpoint wk is [H_QK, U, K_DIM] -> scatter to [U, H_QK, K_DIM].
@@ -119,6 +134,13 @@ def _gdp_decode_conv1d_silu_scatter_kernel(
             tl.store(q_out_ptr + b_idx * q_b_stride + t * q_t_stride + c_offs, zeros, mask=is_q)
             tl.store(k_out_ptr + b_idx * k_b_stride + t * k_t_stride + k_dst_off, zeros, mask=is_k)
             tl.store(v_out_ptr + b_idx * v_b_stride + t * v_t_stride + v_dst_off, zeros, mask=is_v)
+            if TRANSPOSE_BETA:
+                b_zeros = tl.zeros((BLOCK_C,), dtype=beta_out_ptr.dtype.element_ty)
+                tl.store(
+                    beta_out_ptr + b_idx * beta_out_b_stride + t * beta_out_t_stride + b_dst_off,
+                    b_zeros,
+                    mask=is_beta,
+                )
         return
 
     w0 = tl.load(conv_weight_ptr + c_offs * 4 + 0, mask=c_mask, other=0.0).to(tl.float32)
@@ -142,6 +164,17 @@ def _gdp_decode_conv1d_silu_scatter_kernel(
         tl.store(q_out_ptr + b_idx * q_b_stride + t * q_t_stride + c_offs, y, mask=is_q)
         tl.store(k_out_ptr + b_idx * k_b_stride + t * k_t_stride + k_dst_off, y, mask=is_k)
         tl.store(v_out_ptr + b_idx * v_b_stride + t * v_t_stride + v_dst_off, y, mask=is_v)
+        if TRANSPOSE_BETA:
+            b_val = tl.load(
+                beta_in_ptr + b_idx * beta_in_b_stride + t * beta_in_t_stride + c_offs,
+                mask=is_beta,
+                other=0.0,
+            ).to(beta_out_ptr.dtype.element_ty)
+            tl.store(
+                beta_out_ptr + b_idx * beta_out_b_stride + t * beta_out_t_stride + b_dst_off,
+                b_val,
+                mask=is_beta,
+            )
         s0 = s1
         s1 = s2
         s2 = x
@@ -173,12 +206,16 @@ def _gdp_prefill_conv1d_silu_scatter_kernel(
     q_out_ptr,
     k_out_ptr,
     v_out_ptr,
+    beta_in_ptr,
+    beta_out_ptr,
     qkv_t_stride,
     state_slot_stride,
     state_tap_stride,
     q_t_stride,
     k_t_stride,
     v_t_stride,
+    beta_in_t_stride,
+    beta_out_t_stride,
     total_tokens,
     NUM_SEQS: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -192,8 +229,9 @@ def _gdp_prefill_conv1d_silu_scatter_kernel(
     CONV_DIM: tl.constexpr,
     BLOCK_C: tl.constexpr,
     HAS_INIT_MASK: tl.constexpr,
+    TRANSPOSE_BETA: tl.constexpr,
 ):
-    """Parallel varlen GDP prefill conv1d (k=4) + SiLU + (H,U,D)->(U,H,D) scatter.
+    """Parallel varlen GDP prefill conv1d (k=4) + SiLU + Q/K/V/beta scatter.
 
     Reads ``conv_state`` strictly read-only so arbitrary variable-length chunks
     (including sequences shorter than 3 tokens) execute without in-place races;
@@ -212,6 +250,13 @@ def _gdp_prefill_conv1d_silu_scatter_kernel(
     is_q = c_offs < Q_DIM
     is_k = (c_offs >= Q_DIM) & (c_offs < Q_DIM + K_TOTAL)
     is_v = (c_offs >= Q_DIM + K_TOTAL) & c_mask
+
+    if TRANSPOSE_BETA:
+        beta_total = NUM_HOUSEHOLDER * H_V
+        is_beta = c_offs < beta_total
+        b_h = c_offs // NUM_HOUSEHOLDER
+        b_u = c_offs % NUM_HOUSEHOLDER
+        b_dst_off = b_u * H_V + b_h
 
     k_rel = tl.maximum(c_offs - Q_DIM, 0)
     k_h = k_rel // (NUM_HOUSEHOLDER * K_DIM)
@@ -249,6 +294,9 @@ def _gdp_prefill_conv1d_silu_scatter_kernel(
                 tl.store(q_out_ptr + tok * q_t_stride + c_offs, zeros, mask=is_q)
                 tl.store(k_out_ptr + tok * k_t_stride + k_dst_off, zeros, mask=is_k)
                 tl.store(v_out_ptr + tok * v_t_stride + v_dst_off, zeros, mask=is_v)
+                if TRANSPOSE_BETA:
+                    b_zeros = tl.zeros((BLOCK_C,), dtype=beta_out_ptr.dtype.element_ty)
+                    tl.store(beta_out_ptr + tok * beta_out_t_stride + b_dst_off, b_zeros, mask=is_beta)
             else:
                 local_pos = tok - seq_start
                 slot = tl.load(state_idx_ptr + seq_idx).to(tl.int64)
@@ -289,6 +337,13 @@ def _gdp_prefill_conv1d_silu_scatter_kernel(
                 tl.store(q_out_ptr + tok * q_t_stride + c_offs, y, mask=is_q)
                 tl.store(k_out_ptr + tok * k_t_stride + k_dst_off, y, mask=is_k)
                 tl.store(v_out_ptr + tok * v_t_stride + v_dst_off, y, mask=is_v)
+                if TRANSPOSE_BETA:
+                    b_val = tl.load(
+                        beta_in_ptr + tok * beta_in_t_stride + c_offs,
+                        mask=is_beta,
+                        other=0.0,
+                    ).to(beta_out_ptr.dtype.element_ty)
+                    tl.store(beta_out_ptr + tok * beta_out_t_stride + b_dst_off, b_val, mask=is_beta)
 
 
 @triton.jit
@@ -398,6 +453,8 @@ class PreparedGdpDecodePrep:
         *,
         out_indices: torch.Tensor | None = None,
         conv_step_indices: torch.Tensor | None = None,
+        beta_in: torch.Tensor | None = None,
+        beta_out: torch.Tensor | None = None,
         update_state: bool = True,
     ) -> None:
         batch, t_steps, conv_dim = qkv.shape
@@ -419,6 +476,18 @@ class PreparedGdpDecodePrep:
             raise ValueError(
                 f"Expected conv_step_indices [{batch}, {t_steps}], got {tuple(conv_step_indices.shape)}"
             )
+        transpose_beta = beta_in is not None or beta_out is not None
+        if transpose_beta:
+            if beta_in is None or beta_out is None:
+                raise ValueError("beta_in and beta_out must both be provided when fusing beta transpose")
+            if beta_in.shape != (batch, t_steps, num_u * h_v) or beta_in.stride(2) != 1:
+                raise ValueError(
+                    f"Expected contiguous-last beta_in [{batch}, {t_steps}, {num_u * h_v}], got {tuple(beta_in.shape)}"
+                )
+            if beta_out.shape != (batch, t_steps, num_u, h_v) or not beta_out.is_contiguous():
+                raise ValueError(
+                    f"Expected contiguous beta_out [{batch}, {t_steps}, {num_u}, {h_v}], got {tuple(beta_out.shape)}"
+                )
 
         block_c = 128
         self.grid = (batch, triton.cdiv(conv_dim, block_c), 1)
@@ -436,7 +505,10 @@ class PreparedGdpDecodePrep:
             "BLOCK_C": block_c,
             "UPDATE_STATE": update_state,
             "SCATTER_CONV_PER_TOKEN": scatter_per_tok,
+            "TRANSPOSE_BETA": transpose_beta,
         }
+        beta_in_arg = beta_in if transpose_beta else qkv
+        beta_out_arg = beta_out if transpose_beta else q_out
         self._args = (
             qkv,
             conv_weight,
@@ -447,6 +519,8 @@ class PreparedGdpDecodePrep:
             q_out,
             k_out,
             v_out,
+            beta_in_arg,
+            beta_out_arg,
             qkv.stride(0),
             qkv.stride(1),
             conv_state.stride(0),
@@ -458,6 +532,10 @@ class PreparedGdpDecodePrep:
             k_out.stride(1),
             v_out.stride(0),
             v_out.stride(1),
+            beta_in.stride(0) if transpose_beta else 0,
+            beta_in.stride(1) if transpose_beta else 0,
+            beta_out.stride(0) if transpose_beta else 0,
+            beta_out.stride(1) if transpose_beta else 0,
         )
         valid_slots = (
             conv_step_indices[conv_step_indices >= 0].unique().long()
@@ -503,6 +581,8 @@ class PreparedGdpPrefillPrep:
         v_out: torch.Tensor,
         *,
         has_initial_state: torch.Tensor | None = None,
+        beta_in: torch.Tensor | None = None,
+        beta_out: torch.Tensor | None = None,
         update_state: bool = True,
     ) -> None:
         if qkv.ndim != 2:
@@ -527,6 +607,18 @@ class PreparedGdpPrefillPrep:
         has_init_mask = has_initial_state is not None
         if has_init_mask and has_initial_state.shape != (num_seqs,):
             raise ValueError(f"Expected has_initial_state [{num_seqs}]")
+        transpose_beta = beta_in is not None or beta_out is not None
+        if transpose_beta:
+            if beta_in is None or beta_out is None:
+                raise ValueError("beta_in and beta_out must both be provided when fusing beta transpose")
+            if beta_in.shape != (total_tokens, num_u * h_v) or beta_in.stride(1) != 1:
+                raise ValueError(
+                    f"Expected contiguous-last beta_in [{total_tokens}, {num_u * h_v}], got {tuple(beta_in.shape)}"
+                )
+            if beta_out.shape != (total_tokens, num_u, h_v) or not beta_out.is_contiguous():
+                raise ValueError(
+                    f"Expected contiguous beta_out [{total_tokens}, {num_u}, {h_v}], got {tuple(beta_out.shape)}"
+                )
 
         block_t = 4
         block_c = 128
@@ -546,8 +638,11 @@ class PreparedGdpPrefillPrep:
             "CONV_DIM": conv_dim,
             "BLOCK_C": block_c,
             "HAS_INIT_MASK": has_init_mask,
+            "TRANSPOSE_BETA": transpose_beta,
         }
         dummy_init = state_indices
+        beta_in_arg = beta_in if transpose_beta else qkv
+        beta_out_arg = beta_out if transpose_beta else q_out
         self._scatter_args = (
             qkv,
             conv_weight,
@@ -558,12 +653,16 @@ class PreparedGdpPrefillPrep:
             q_out,
             k_out,
             v_out,
+            beta_in_arg,
+            beta_out_arg,
             qkv.stride(0),
             conv_state.stride(0),
             conv_state.stride(1),
             q_out.stride(0),
             k_out.stride(0),
             v_out.stride(0),
+            beta_in.stride(0) if transpose_beta else 0,
+            beta_out.stride(0) if transpose_beta else 0,
             total_tokens,
         )
         self._scatter_compiled = warmup_triton(

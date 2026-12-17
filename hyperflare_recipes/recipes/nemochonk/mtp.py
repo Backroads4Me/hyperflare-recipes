@@ -207,7 +207,6 @@ class PreparedNemoChonkMtp:
             next_n=next_n,
             max_seq_len=max_seq_len,
             page_size=PAGE_TOKENS,
-            weights_scale=(128.0 ** -0.5) * (cfg.mtp_dsa_n_heads ** -0.5),
         )
         self.sparse_attn = PreparedSparseAttention(
             q_view,
@@ -259,32 +258,40 @@ class PreparedNemoChonkMtp:
         self._h_slice.copy_(trunk_hidden)
         self.norm_e()
         self.norm_h()
-        run_linear_into(ms.concat_eh, self.mtp_w.linear, ms.x)
+        ws = ds.gemm_workspace
+        run_linear_into(ms.concat_eh, self.mtp_w.linear, ms.x, workspace=ws)
 
         self.attn_norm()
         if self.shortcut_norm is not None:
             self.shortcut_norm()
 
-        run_linear_into(ds.mix_in, attn_w.wqkv, ds.mqa_qkv)
+        run_linear_into(ds.mix_in, attn_w.wqkv, ds.mqa_qkv, workspace=ws)
         self.kv_write()
         self.q_in_ln()
-        run_linear_into(ds.idx_q_in, attn_w.indexer_wq_b, ds.idx_q_proj)
-        run_linear_into(ds.mix_in, attn_w.indexer_wk_weights, ds.idx_wk_w)
+        run_linear_into(ds.idx_q_in, attn_w.indexer_wq_b, ds.idx_q_proj, workspace=ws)
+        run_linear_into(ds.mix_in, attn_w.indexer_wk_weights, ds.idx_wk_w, workspace=ws)
         self.k_ln()
         self.indexer()
         if cache_only:
             return ms.h_out
 
         self.sparse_attn(self.k_cache, self.v_cache)
-        run_linear_into(ds.mqa_attn_out.view(rows, self.config.n_heads * 256), attn_w.wo, ds.mix_out)
+        run_linear_into(ds.mqa_attn_out.view(rows, self.config.n_heads * 256), attn_w.wo, ds.mix_out, workspace=ws)
         ms.x.add_(ds.mix_out)
 
         self.ffn_norm()
         routed_src = ds.shortcut_in if self.shortcut_norm is not None else ds.ffn_in
-        self.routed_moe(routed_src)
-        run_linear_into(ds.ffn_in, moe_w.shared_w1, ds.shared_mid)
+        self.routed_moe(routed_src, workspace=ws)
+        run_linear_into(ds.ffn_in, moe_w.shared_w1, ds.shared_mid, workspace=ws)
         self.shared_act()
-        run_linear_into(ds.shared_mid, moe_w.shared_w2, ds.shared_out, x_fp8=ds.shared_mid_q, x_sf=ds.shared_mid_sf)
+        run_linear_into(
+            ds.shared_mid,
+            moe_w.shared_w2,
+            ds.shared_out,
+            x_fp8=ds.shared_mid_q,
+            x_sf=ds.shared_mid_sf,
+            workspace=ws,
+        )
         ms.x.add_(ds.routed_out)
         ms.x.add_(ds.shared_out)
         self.final_norm()

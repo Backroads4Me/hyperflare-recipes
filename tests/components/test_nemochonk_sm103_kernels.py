@@ -780,3 +780,81 @@ def test_mxfp4_csf_encode_expand_and_moe_parity() -> None:
     torch.cuda.synchronize()
     assert torch.equal(p1[uniq], ref_s1_phys[uniq])
     assert torch.equal(p2[uniq], ref_s2_phys[uniq])
+
+
+def test_gdp_prep_fused_beta_transpose_cuda_graph() -> None:
+    device = _require_sm103()
+    torch.manual_seed(41)
+    heads, k_dim, v_dim, num_u = 40, 128, 64, 3
+    q_dim = heads * k_dim
+    k_total = num_u * heads * k_dim
+    v_total = num_u * heads * v_dim
+    conv_dim = q_dim + k_total + v_total
+    conv_w = torch.randn(conv_dim, 4, dtype=torch.bfloat16, device=device)
+
+    # Decode/MTP fused beta transpose [B, T, H*3] -> [B, T, 3, H] with inactive row zeroing.
+    batch, steps = 2, 4
+    conv_state = torch.randn(4, 3, conv_dim, dtype=torch.bfloat16, device=device)
+    qkv = torch.randn(batch, steps, conv_dim, dtype=torch.bfloat16, device=device)
+    beta_in = torch.randn(batch, steps, heads * num_u, dtype=torch.bfloat16, device=device)
+    q_out = torch.empty(batch, steps, heads, k_dim, dtype=torch.bfloat16, device=device)
+    k_out = torch.empty(batch, steps, num_u, heads, k_dim, dtype=torch.bfloat16, device=device)
+    v_out = torch.empty(batch, steps, num_u, heads, v_dim, dtype=torch.bfloat16, device=device)
+    beta_out = torch.full((batch, steps, num_u, heads), 99.0, dtype=torch.bfloat16, device=device)
+    init_idx = torch.tensor([0, -1], dtype=torch.int32, device=device)
+
+    dec_prep = PreparedGdpDecodePrep(
+        qkv,
+        conv_w,
+        conv_state,
+        init_idx,
+        q_out,
+        k_out,
+        v_out,
+        beta_in=beta_in,
+        beta_out=beta_out,
+        update_state=False,
+    )
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        dec_prep()
+    beta_out.fill_(99.0)
+    g.replay()
+    torch.cuda.synchronize()
+    ref_b = beta_in[0].view(steps, heads, num_u).transpose(1, 2).contiguous()
+    assert torch.equal(beta_out[0], ref_b)
+    assert (beta_out[1] == 0).all()
+
+    # Prefill fused beta transpose [T, H*3] -> [T, 3, H] (bf16 -> fp32) with trailing pad tokens.
+    total_t = 7
+    qkv_p = torch.randn(total_t, conv_dim, dtype=torch.bfloat16, device=device)
+    beta_in_p = torch.randn(total_t, heads * num_u, dtype=torch.bfloat16, device=device)
+    q_p = torch.empty(total_t, heads, k_dim, dtype=torch.bfloat16, device=device)
+    k_p = torch.empty(total_t, num_u, heads, k_dim, dtype=torch.bfloat16, device=device)
+    v_p = torch.empty(total_t, num_u, heads, v_dim, dtype=torch.bfloat16, device=device)
+    beta_out_p = torch.full((total_t, num_u, heads), 99.0, dtype=torch.float32, device=device)
+    cu = torch.tensor([0, 5], dtype=torch.int32, device=device)
+    s_idx = torch.tensor([1], dtype=torch.int32, device=device)
+
+    pre_prep = PreparedGdpPrefillPrep(
+        qkv_p,
+        conv_w,
+        conv_state,
+        cu,
+        s_idx,
+        q_p,
+        k_p,
+        v_p,
+        beta_in=beta_in_p,
+        beta_out=beta_out_p,
+        update_state=False,
+    )
+    gp = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gp):
+        pre_prep()
+    beta_out_p.fill_(99.0)
+    gp.replay()
+    torch.cuda.synchronize()
+    ref_p = beta_in_p[:5].view(5, heads, num_u).transpose(1, 2).float().contiguous()
+    assert torch.equal(beta_out_p[:5], ref_p)
+    assert (beta_out_p[5:] == 0).all()

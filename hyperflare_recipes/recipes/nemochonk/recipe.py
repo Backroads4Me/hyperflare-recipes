@@ -44,7 +44,8 @@ class NemoChonkParameters(RecipeParameters):
 
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
-        default="csf",
+        encoding="csf",
+        implicit_default=True,
     )
     embedding_storage: str = param(
         "auto",
