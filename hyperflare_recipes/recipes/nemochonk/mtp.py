@@ -207,6 +207,10 @@ class PreparedNemoChonkMtp:
             next_n=next_n,
             max_seq_len=max_seq_len,
             page_size=PAGE_TOKENS,
+            positions=positions,
+            requests=requests,
+            logits_scratch=decoder_scratch.idx_logits,
+            topk_workspace=decoder_scratch.idx_topk_workspace,
         )
         self.sparse_attn = PreparedSparseAttention(
             q_view,
@@ -271,9 +275,10 @@ class PreparedNemoChonkMtp:
         run_linear_into(ds.idx_q_in, attn_w.indexer_wq_b, ds.idx_q_proj, workspace=ws)
         run_linear_into(ds.mix_in, attn_w.indexer_wk_weights, ds.idx_wk_w, workspace=ws)
         self.k_ln()
-        self.indexer()
         if cache_only:
+            self.indexer.write_only()
             return ms.h_out
+        self.indexer()
 
         self.sparse_attn(self.k_cache, self.v_cache)
         run_linear_into(ds.mqa_attn_out.view(rows, self.config.n_heads * 256), attn_w.wo, ds.mix_out, workspace=ws)

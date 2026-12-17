@@ -151,11 +151,11 @@ RECIPE = Recipe(
     ),
     context=1048576,
     page_tokens=64,
-    verification_rows=0,
+    verification_rows=None,
     parameters=NemoChonkParameters(
-        max_concurrency=16,
+        max_concurrency=32,
         max_concurrency_limit=32,
-        prefill_chunk=4096,
+        prefill_chunk=8192,
         speculation=SpeculationParameters(
             draft_tokens=3,
             max_draft_tokens=3,

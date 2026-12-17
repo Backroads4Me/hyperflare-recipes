@@ -5888,6 +5888,130 @@ def _run_inline_csf_blockscaled_gemm(
     compiled(*pointers, routes, num_tokens, stream=stream)
 
 
+class InlineCsfMoeScratch:
+    """Reusable zero-allocation scratch arena shared across ``Sm103InlineCsfMxfp4Experts`` layers and graphs.
+
+    Separates mutable per-launch routing and FC1/FC2 scratch tensors (safe to include in
+    ``export_zero_ranges``) from constant persistent operands (``alpha``, ``clamped_relu2_limit``)
+    and shared async-memset synchronization handles.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_experts: int,
+        num_local_experts: int,
+        top_k: int,
+        hidden_size: int,
+        intermediate_size: int,
+        max_num_tokens: int,
+        clamp_scale: float,
+        device: torch.device,
+        use_fused_finalize: bool = True,
+    ) -> None:
+        from flashinfer.fused_moe.cute_dsl.moe_utils import (
+            get_max_num_permuted_tokens,
+            get_max_num_tiles,
+        )
+        from ignition.preparation.persistent import persistent_copy
+
+        self.device = device
+        self.num_experts = num_experts
+        self.num_local_experts = num_local_experts
+        self.top_k = top_k
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.max_num_tokens = max_num_tokens
+        self.clamp_scale = float(clamp_scale)
+        self.use_fused_finalize = use_fused_finalize
+
+        tile_candidates = (8, 16, 32, 64, 128)
+        self.max_num_tiles = max(
+            get_max_num_tiles(max_num_tokens, top_k, num_local_experts, ts)
+            for ts in tile_candidates
+        )
+        self.max_num_permuted = max(
+            get_max_num_permuted_tokens(max_num_tokens, top_k, num_local_experts, ts)
+            for ts in tile_candidates
+        )
+        scale_rest_n = intermediate_size // 128
+        max_scale_rest_m = max(
+            ((get_max_num_permuted_tokens(max_num_tokens, top_k, num_local_experts, ts) + ts - 1) // ts)
+            * ((ts + 127) // 128)
+            for ts in tile_candidates
+        )
+
+        # Constant read-only tensors (must NOT be placed in export_zero_ranges).
+        self.alpha = persistent_copy(
+            torch.ones(num_local_experts, dtype=torch.float32, device=device)
+        )
+        self.clamped_relu2_limit = persistent_copy(
+            torch.tensor([clamp_scale], dtype=torch.float32, device=device)
+        )
+        self.dummy_exc_u16 = persistent_copy(
+            torch.zeros(1, dtype=torch.uint16, device=device)
+        )
+
+        # Mutable scratch tensors (safe for export_zero_ranges).
+        self.tile_idx_to_expert_idx = torch.empty(
+            (self.max_num_tiles,), dtype=torch.int32, device=device
+        )
+        self.tile_idx_to_mn_limit = torch.empty(
+            (self.max_num_tiles,), dtype=torch.int32, device=device
+        )
+        self.expanded_idx_to_permuted_idx = torch.empty(
+            (max_num_tokens, top_k), dtype=torch.int32, device=device
+        )
+        self.permuted_idx_to_expanded_idx = torch.empty(
+            (self.max_num_permuted,), dtype=torch.int32, device=device
+        )
+        self.total_num_padded_tokens = torch.empty((1,), dtype=torch.int32, device=device)
+        self.num_non_exiting_tiles = torch.empty((1,), dtype=torch.int32, device=device)
+        self.expert_counts = torch.empty((2 * num_experts,), dtype=torch.int32, device=device)
+        self.gemm1_out = torch.empty(
+            (self.max_num_permuted, intermediate_size),
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        )
+        self.gemm1_out_scale_flat = torch.empty(
+            (max_scale_rest_m * scale_rest_n * 512,),
+            dtype=torch.uint8,
+            device=device,
+        )
+        self.gemm2_unfused = (
+            None
+            if use_fused_finalize
+            else torch.empty(
+                (self.max_num_permuted, hidden_size), dtype=torch.bfloat16, device=device
+            )
+        )
+        self.moe_output = torch.empty(
+            (max_num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+        )
+
+        self.aux_stream = torch.cuda.Stream(device=device)
+        self.main_event = torch.cuda.Event()
+        self.memset_event = torch.cuda.Event()
+
+    def zeroable_tensors(self) -> tuple[torch.Tensor, ...]:
+        """Return only mutable scratch tensors safe for ``export_zero_ranges``."""
+        tensors = [
+            self.tile_idx_to_expert_idx,
+            self.tile_idx_to_mn_limit,
+            self.expanded_idx_to_permuted_idx,
+            self.permuted_idx_to_expanded_idx,
+            self.total_num_padded_tokens,
+            self.num_non_exiting_tiles,
+            self.expert_counts,
+            self.gemm1_out,
+            self.gemm1_out_scale_flat,
+            self.moe_output,
+        ]
+        if self.gemm2_unfused is not None:
+            tensors.append(self.gemm2_unfused)
+        return tuple(tensors)
+
+
 class Sm103InlineCsfMxfp4Experts:
     """Prepared SM103 MXFP4 x MXFP8 routed experts with inline 1-bit CSF scale decoding.
 
@@ -5917,6 +6041,7 @@ class Sm103InlineCsfMxfp4Experts:
         enable_pdl: bool = True,
         fc2_split_k: int = 1,
         use_async_memset: bool = True,
+        scratch: InlineCsfMoeScratch | None = None,
     ) -> None:
         from flashinfer.fused_moe.cute_dsl.moe_utils import (
             get_max_num_permuted_tokens,
@@ -6007,13 +6132,8 @@ class Sm103InlineCsfMxfp4Experts:
         self.w2_weight = w2_weight.contiguous()
         self.w1_csf = w1_csf
         self.w2_csf = w2_csf
-        self.alpha = torch.ones(num_local_experts, dtype=torch.float32, device=device)
-        self.clamped_relu2_limit = torch.tensor(
-            [clamp_scale], dtype=torch.float32, device=device
-        )
-        self._dummy_exc_u16 = torch.empty(1, dtype=torch.uint16, device=device)
 
-        # Pre-allocate all routing, intermediate, and output workspace buffers
+        # Pre-allocate or bind shared routing, intermediate, and output workspace buffers
         # once at preparation time for zero-allocation CUDA graph capture/replay.
         max_num_tiles = get_max_num_tiles(
             max_num_tokens, top_k, num_local_experts, resolved_tile
@@ -6021,60 +6141,110 @@ class Sm103InlineCsfMxfp4Experts:
         max_num_permuted = get_max_num_permuted_tokens(
             max_num_tokens, top_k, num_local_experts, resolved_tile
         )
-        self._tile_idx_to_expert_idx = torch.empty(
-            (max_num_tiles,), dtype=torch.int32, device=device
-        )
-        self._tile_idx_to_mn_limit = torch.empty(
-            (max_num_tiles,), dtype=torch.int32, device=device
-        )
-        self._expanded_idx_to_permuted_idx = torch.empty(
-            (max_num_tokens, top_k), dtype=torch.int32, device=device
-        )
-        self._permuted_idx_to_expanded_idx = torch.empty(
-            (max_num_permuted,), dtype=torch.int32, device=device
-        )
-        self._total_num_padded_tokens = torch.empty(
-            (1,), dtype=torch.int32, device=device
-        )
-        self._num_non_exiting_tiles = torch.empty(
-            (1,), dtype=torch.int32, device=device
-        )
-        self._expert_counts = torch.empty(
-            (2 * num_experts,), dtype=torch.int32, device=device
-        )
-
-        self._gemm1_out = torch.empty(
-            (max_num_permuted, intermediate_size),
-            dtype=torch.float8_e4m3fn,
-            device=device,
-        )
         self._scale_rest_n = intermediate_size // 128
         max_scale_rest_m = ((max_num_permuted + resolved_tile - 1) // resolved_tile) * (
             (resolved_tile + 127) // 128
         )
-        self._gemm1_out_scale_flat = torch.empty(
-            (max_scale_rest_m * self._scale_rest_n * 512,),
-            dtype=torch.uint8,
-            device=device,
-        )
-        self._gemm2_unfused = (
-            None
-            if use_fused_finalize
-            else torch.empty(
-                (max_num_permuted, hidden_size), dtype=torch.bfloat16, device=device
-            )
-        )
-        self._moe_output = torch.empty(
-            (max_num_tokens, hidden_size), dtype=torch.bfloat16, device=device
-        )
+        req_scale_bytes = max_scale_rest_m * self._scale_rest_n * 512
 
-        self._aux_stream: Optional[torch.cuda.Stream] = None
-        self._main_event: Optional[torch.cuda.Event] = None
-        self._memset_event: Optional[torch.cuda.Event] = None
-        if use_fused_finalize and use_async_memset:
-            self._aux_stream = torch.cuda.Stream(device=device)
-            self._main_event = torch.cuda.Event()
-            self._memset_event = torch.cuda.Event()
+        if scratch is not None:
+            if (
+                scratch.device != device
+                or scratch.hidden_size != hidden_size
+                or scratch.intermediate_size != intermediate_size
+                or scratch.num_experts != num_experts
+                or scratch.num_local_experts != num_local_experts
+                or scratch.top_k != top_k
+                or scratch.max_num_tokens < max_num_tokens
+                or scratch.max_num_tiles < max_num_tiles
+                or scratch.max_num_permuted < max_num_permuted
+                or scratch.gemm1_out_scale_flat.numel() < req_scale_bytes
+                or scratch.clamp_scale != float(clamp_scale)
+            ):
+                raise ValueError("shared InlineCsfMoeScratch geometry does not cover this layer")
+            if not use_fused_finalize and scratch.gemm2_unfused is None:
+                raise ValueError("unfused finalize requires scratch allocated with use_fused_finalize=False")
+            self.alpha = scratch.alpha
+            self.clamped_relu2_limit = scratch.clamped_relu2_limit
+            self._dummy_exc_u16 = scratch.dummy_exc_u16
+            self._tile_idx_to_expert_idx = scratch.tile_idx_to_expert_idx[:max_num_tiles]
+            self._tile_idx_to_mn_limit = scratch.tile_idx_to_mn_limit[:max_num_tiles]
+            self._expanded_idx_to_permuted_idx = scratch.expanded_idx_to_permuted_idx[:max_num_tokens]
+            self._permuted_idx_to_expanded_idx = scratch.permuted_idx_to_expanded_idx[:max_num_permuted]
+            self._total_num_padded_tokens = scratch.total_num_padded_tokens
+            self._num_non_exiting_tiles = scratch.num_non_exiting_tiles
+            self._expert_counts = scratch.expert_counts
+            self._gemm1_out = scratch.gemm1_out[:max_num_permuted]
+            self._gemm1_out_scale_flat = scratch.gemm1_out_scale_flat[:req_scale_bytes]
+            self._gemm2_unfused = (
+                None if use_fused_finalize else scratch.gemm2_unfused[:max_num_permuted]
+            )
+            self._moe_output = scratch.moe_output[:max_num_tokens]
+            self._aux_stream = scratch.aux_stream if (use_fused_finalize and use_async_memset) else None
+            self._main_event = scratch.main_event if (use_fused_finalize and use_async_memset) else None
+            self._memset_event = scratch.memset_event if (use_fused_finalize and use_async_memset) else None
+        else:
+            from ignition.preparation.persistent import persistent_copy
+
+            self.alpha = persistent_copy(
+                torch.ones(num_local_experts, dtype=torch.float32, device=device)
+            )
+            self.clamped_relu2_limit = persistent_copy(
+                torch.tensor([clamp_scale], dtype=torch.float32, device=device)
+            )
+            self._dummy_exc_u16 = persistent_copy(
+                torch.zeros(1, dtype=torch.uint16, device=device)
+            )
+            self._tile_idx_to_expert_idx = torch.empty(
+                (max_num_tiles,), dtype=torch.int32, device=device
+            )
+            self._tile_idx_to_mn_limit = torch.empty(
+                (max_num_tiles,), dtype=torch.int32, device=device
+            )
+            self._expanded_idx_to_permuted_idx = torch.empty(
+                (max_num_tokens, top_k), dtype=torch.int32, device=device
+            )
+            self._permuted_idx_to_expanded_idx = torch.empty(
+                (max_num_permuted,), dtype=torch.int32, device=device
+            )
+            self._total_num_padded_tokens = torch.empty(
+                (1,), dtype=torch.int32, device=device
+            )
+            self._num_non_exiting_tiles = torch.empty(
+                (1,), dtype=torch.int32, device=device
+            )
+            self._expert_counts = torch.empty(
+                (2 * num_experts,), dtype=torch.int32, device=device
+            )
+
+            self._gemm1_out = torch.empty(
+                (max_num_permuted, intermediate_size),
+                dtype=torch.float8_e4m3fn,
+                device=device,
+            )
+            self._gemm1_out_scale_flat = torch.empty(
+                (req_scale_bytes,),
+                dtype=torch.uint8,
+                device=device,
+            )
+            self._gemm2_unfused = (
+                None
+                if use_fused_finalize
+                else torch.empty(
+                    (max_num_permuted, hidden_size), dtype=torch.bfloat16, device=device
+                )
+            )
+            self._moe_output = torch.empty(
+                (max_num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+            )
+
+            self._aux_stream: Optional[torch.cuda.Stream] = None
+            self._main_event: Optional[torch.cuda.Event] = None
+            self._memset_event: Optional[torch.cuda.Event] = None
+            if use_fused_finalize and use_async_memset:
+                self._aux_stream = torch.cuda.Stream(device=device)
+                self._main_event = torch.cuda.Event()
+                self._memset_event = torch.cuda.Event()
 
     def _run_moe_sort(
         self,

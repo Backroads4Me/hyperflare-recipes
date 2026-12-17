@@ -1030,6 +1030,8 @@ class Sm103GdpPrefill:
         output: torch.Tensor,
         *,
         lower_bound: float | None = None,
+        workspace_box: list[torch.Tensor | None] | None = None,
+        log_decay_buf: torch.Tensor | None = None,
     ) -> None:
         from cudnn.linear_attention.ops import gdp as cudnn_gdp
         from cudnn.linear_attention.ops.common import get_handle
@@ -1057,7 +1059,11 @@ class Sm103GdpPrefill:
         self.num_householder = k.shape[1]
 
         if lower_bound is not None:
-            self.log_decay = torch.empty(decay.shape, dtype=torch.float32, device=decay.device)
+            self.log_decay = (
+                torch.empty(decay.shape, dtype=torch.float32, device=decay.device)
+                if log_decay_buf is None
+                else log_decay_buf
+            )
             self.bounded_decay = PreparedBoundedLogDecay(
                 decay, a_log, dt_bias, self.log_decay, lower_bound=lower_bound
             )
@@ -1119,7 +1125,14 @@ class Sm103GdpPrefill:
             self._graph, self._tensors = matched
         self._handle = get_handle(q.device)
         ws_bytes = max(int(self._graph.get_workspace_size()), 1)
-        self._workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=q.device)
+        if workspace_box is not None:
+            existing = workspace_box[0]
+            if existing is None or existing.numel() < ws_bytes:
+                existing = torch.empty(ws_bytes, dtype=torch.uint8, device=q.device)
+                workspace_box[0] = existing
+            self._workspace = existing[:ws_bytes]
+        else:
+            self._workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=q.device)
         self._variant_pack = {
             self._tensors["q"]: q,
             self._tensors["k"]: k,

@@ -355,11 +355,14 @@ def _indexer_qk_quant_write_kernel(
     kv_fused_ptr,
     slot_mapping_ptr,
     seq_lens_ptr,
+    positions_ptr,
+    requests_ptr,
     row_lengths_ptr,
     q_row_stride,
     w_row_stride,
     k_row_stride,
     page_stride,
+    max_seq_len,
     weights_scale,
     q_amax_floor,
     k_amax_floor,
@@ -368,6 +371,7 @@ def _indexer_qk_quant_write_kernel(
     N_HEADS_PAD: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    USE_POSITIONS: tl.constexpr,
 ):
     """Fused DSA indexer prep: Q quantize + weight scale + row_lengths + K planar page write."""
     row = tl.program_id(0).to(tl.int64)
@@ -396,9 +400,14 @@ def _indexer_qk_quant_write_kernel(
         return
 
     if role == 0:
-        req = row // NEXT_N
-        slot_in_req = row % NEXT_N
-        vis = tl.load(seq_lens_ptr + req) - (NEXT_N - 1 - slot_in_req)
+        if USE_POSITIONS:
+            req_id = tl.load(requests_ptr + row)
+            pos = tl.load(positions_ptr + row)
+            vis = tl.where(req_id >= 0, tl.minimum(pos + 1, max_seq_len), 0)
+        else:
+            req = row // NEXT_N
+            slot_in_req = row % NEXT_N
+            vis = tl.load(seq_lens_ptr + req) - (NEXT_N - 1 - slot_in_req)
         tl.store(row_lengths_ptr + row, tl.maximum(vis, 0))
     if role >= N_HEADS:
         tl.store(
@@ -651,11 +660,53 @@ class PreparedFp8SparseMqa:
 class Sm103NemochonkIndexer:
     """Prepared SM103 FP8 DSA indexer using FlashInfer's parametric ``fp8_paged_mqa_logits``.
 
-    Handles both Nano (4 indexer heads, padded to 8 when ``next_n == 1`` to satisfy
-    Blackwell UMMA's ``next_n * num_heads % 8 == 0`` constraint) and Flash (8 heads,
-    native for all ``next_n >= 1``). Pre-allocates the schedule metadata, logits, and
-    quantized Q/weight buffers for zero-allocation CUDA graph capture.
+    Handles both Nano (4 indexer heads, padded to 8 when ``tile_n == 1`` to satisfy
+    Blackwell UMMA's ``tile_n * num_heads % 8 == 0`` constraint) and Flash (8 heads,
+    native for all ``tile_n >= 1``). For single-sequence prefill chunks (``batch_size == 1``)
+    where ``next_n * n_heads > 256`` or ``next_n * max_seq_len * 4 > max_logits_bytes``,
+    automatically tiles ``next_n`` over a compact shared ``logits_scratch`` buffer so
+    1M-context prefill runs with bounded workspace and zero per-layer logits blowup.
     """
+
+    @staticmethod
+    def tile_rows_for(
+        batch_size: int,
+        next_n: int,
+        n_heads: int,
+        max_seq_len: int,
+        *,
+        max_logits_bytes: int = 64 * 1024 * 1024,
+    ) -> tuple[int, int]:
+        """Return ``(tile_n, n_heads_pad)`` satisfying FlashInfer UMMA and logits workspace limits."""
+        # Start with minimum 4-aligned head count.
+        base_pad = ((n_heads + 3) // 4) * 4
+        if batch_size == 1:
+            # FlashInfer enforces tile_n * n_heads_pad <= 256 and total elements < 2**31.
+            max_by_umma = max(1, 256 // base_pad)
+            max_by_mem = max(1, max_logits_bytes // max(1, max_seq_len * 4))
+            cap = min(next_n, max_by_umma, max_by_mem)
+            # Pick the largest power-of-2 or even tile <= cap that keeps (tile_n * n_heads_pad) % 8 == 0.
+            tile_n = cap
+            while tile_n > 1 and (next_n % tile_n != 0) and tile_n > 16:
+                tile_n -= 1
+            if tile_n < 1:
+                tile_n = 1
+        else:
+            tile_n = next_n
+
+        n_heads_pad = base_pad
+        while (n_heads_pad % 4 != 0) or ((tile_n * n_heads_pad) % 8 != 0):
+            n_heads_pad += 4
+        if batch_size == 1 and tile_n * n_heads_pad > 256:
+            tile_n = max(1, 256 // n_heads_pad)
+        # Also verify tail tile satisfies (tail * n_heads_pad) % 8 == 0 when next_n % tile_n != 0.
+        tail = next_n % tile_n
+        if tail > 0:
+            while (n_heads_pad % 4 != 0) or ((tail * n_heads_pad) % 8 != 0) or ((tile_n * n_heads_pad) % 8 != 0):
+                n_heads_pad += 4
+            if batch_size == 1 and tile_n * n_heads_pad > 256:
+                tile_n = max(1, 256 // n_heads_pad)
+        return tile_n, n_heads_pad
 
     def __init__(
         self,
@@ -671,6 +722,11 @@ class Sm103NemochonkIndexer:
         next_n: int,
         max_seq_len: int,
         page_size: int = 64,
+        positions: torch.Tensor | None = None,
+        requests: torch.Tensor | None = None,
+        logits_scratch: torch.Tensor | None = None,
+        topk_workspace: torch.Tensor | None = None,
+        max_logits_bytes: int = 64 * 1024 * 1024,
         q_amax_floor: float = 1e-10,
         k_amax_floor: float = 1e-10,
     ) -> None:
@@ -678,7 +734,9 @@ class Sm103NemochonkIndexer:
             compute_paged_mqa_logits_schedule,
             fp8_paged_mqa_logits,
         )
+        from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
         import flashinfer
+        from ignition.preparation.persistent import persistent_zeros
 
         rows, n_heads, head_dim = q_bf16.shape
         if head_dim != _INDEX_DIM or rows % next_n != 0:
@@ -690,15 +748,22 @@ class Sm103NemochonkIndexer:
             raise ValueError(f"Expected int32 block_tables [{batch_size}, width]")
         if kv_fused.ndim != 2 or kv_fused.dtype != torch.uint8 or kv_fused.shape[1] != page_size * INDEX_RECORD_BYTES:
             raise ValueError(f"Expected uint8 kv_fused [pages, {page_size * INDEX_RECORD_BYTES}]")
+        use_positions = positions is not None or requests is not None
+        if use_positions:
+            if positions is None or requests is None:
+                raise ValueError("positions and requests must both be provided when using exact row lengths")
+            if positions.shape != (rows,) or requests.shape != (rows,):
+                raise ValueError(f"Expected positions and requests [{rows}]")
 
-        # Blackwell UMMA requires num_heads % 4 == 0 and next_n * num_heads % 8 == 0.
-        n_heads_pad = n_heads
-        while (n_heads_pad % 4 != 0) or ((next_n * n_heads_pad) % 8 != 0):
-            n_heads_pad += 4
+        tile_n, n_heads_pad = self.tile_rows_for(
+            batch_size, next_n, n_heads, max_seq_len, max_logits_bytes=max_logits_bytes
+        )
+        tile_rows = batch_size * tile_n
 
         device = q_bf16.device
         self.batch_size = batch_size
         self.next_n = next_n
+        self.tile_n = tile_n
         self.rows = rows
         self.n_heads = n_heads
         self.n_heads_pad = n_heads_pad
@@ -714,7 +779,22 @@ class Sm103NemochonkIndexer:
 
         self.q_fp8 = torch.empty((rows, n_heads_pad, head_dim), dtype=torch.float8_e4m3fn, device=device)
         self.weights_fp32 = torch.empty((rows, n_heads_pad), dtype=torch.float32, device=device)
-        self.logits = torch.empty((rows, max_seq_len), dtype=torch.float32, device=device)
+        if logits_scratch is not None:
+            if (
+                logits_scratch.dtype != torch.float32
+                or logits_scratch.device != device
+                or logits_scratch.numel() < tile_rows * max_seq_len
+            ):
+                raise ValueError(
+                    f"logits_scratch must hold at least {tile_rows * max_seq_len} float32 elements on {device}"
+                )
+            self.logits = logits_scratch.view(-1)[: tile_rows * max_seq_len].view(tile_rows, max_seq_len)
+        else:
+            self.logits = torch.empty((tile_rows, max_seq_len), dtype=torch.float32, device=device)
+        if topk_workspace is None:
+            self.topk_workspace = persistent_zeros((workspace_bytes(),), dtype=torch.uint8, device=device)
+        else:
+            self.topk_workspace = topk_workspace
         self.row_lengths = torch.empty((rows,), dtype=torch.int32, device=device)
 
         weights_scale = (head_dim ** -0.5) * (n_heads ** -0.5)
@@ -725,7 +805,10 @@ class Sm103NemochonkIndexer:
             "N_HEADS_PAD": n_heads_pad,
             "PAGE_SIZE": page_size,
             "HEAD_DIM": head_dim,
+            "USE_POSITIONS": use_positions,
         }
+        pos_arg = positions if use_positions else slot_mapping
+        req_arg = requests if use_positions else slot_mapping
         self._qk_args = (
             q_bf16,
             weights_bf16,
@@ -735,11 +818,14 @@ class Sm103NemochonkIndexer:
             kv_fused,
             slot_mapping,
             seq_lens,
+            pos_arg,
+            req_arg,
             self.row_lengths,
             q_bf16.stride(0),
             weights_bf16.stride(0),
             k_bf16.stride(0),
             kv_fused.stride(0),
+            int(max_seq_len),
             float(weights_scale),
             float(q_amax_floor),
             float(k_amax_floor),
@@ -752,14 +838,23 @@ class Sm103NemochonkIndexer:
             **self._qk_opts,
         )
 
-        # Pre-allocate schedule buffer and warm up the SM103 UMMA logits kernel.
+        # Pre-allocate schedule buffer(s) and warm up the SM103 UMMA logits kernel.
         self.schedule = compute_paged_mqa_logits_schedule(
-            seq_lens, device=device, next_n=next_n, variant="fp8", use_gpu_kernel=True
+            seq_lens, device=device, next_n=tile_n, variant="fp8", use_gpu_kernel=True
+        )
+        self._tail_n = next_n % tile_n
+        self.tail_schedule = (
+            compute_paged_mqa_logits_schedule(
+                seq_lens, device=device, next_n=self._tail_n, variant="fp8", use_gpu_kernel=True
+            )
+            if self._tail_n > 0
+            else None
         )
         self._kv_view = kv_fused.view(kv_fused.shape[0], page_size, 1, INDEX_RECORD_BYTES)
         self()
 
-    def __call__(self) -> None:
+    def write_only(self) -> None:
+        """Write quantized indexer keys to planar ``kv_fused`` pages without computing logits/top-k."""
         launch_triton(
             _indexer_qk_quant_write_kernel,
             self._qk_compiled,
@@ -768,27 +863,83 @@ class Sm103NemochonkIndexer:
             num_warps=2,
             **self._qk_opts,
         )
+
+    def __call__(self) -> None:
+        self.write_only()
         self._compute_schedule(
             self.seq_lens,
             device=self.seq_lens.device,
-            next_n=self.next_n,
+            next_n=self.tile_n,
             variant="fp8",
             use_gpu_kernel=True,
             out=self.schedule,
         )
-        self._fp8_paged_mqa_logits(
-            self.q_fp8.view(self.batch_size, self.next_n, self.n_heads_pad, _INDEX_DIM),
-            self._kv_view,
-            self.weights_fp32,
-            self.block_tables,
-            self.seq_lens,
-            self.max_seq_len,
-            schedule_meta=self.schedule,
-            out=self.logits,
-        )
-        self._top_k_varlen(
-            self.logits,
-            self.row_lengths,
-            self.topk,
-            out_indices=self.output_indices,
-        )
+        if self.tile_n == self.next_n:
+            self._fp8_paged_mqa_logits(
+                self.q_fp8.view(self.batch_size, self.next_n, self.n_heads_pad, _INDEX_DIM),
+                self._kv_view,
+                self.weights_fp32,
+                self.block_tables,
+                self.seq_lens,
+                self.max_seq_len,
+                schedule_meta=self.schedule,
+                out=self.logits,
+            )
+            self._top_k_varlen(
+                self.logits,
+                self.row_lengths,
+                self.topk,
+                out_indices=self.output_indices,
+                workspace={"gvr2_workspace": self.topk_workspace},
+            )
+            return
+
+        # Tiled single-sequence prefill path (batch_size == 1): contiguous slices of length tile_n.
+        full_end = (self.next_n // self.tile_n) * self.tile_n
+        for start in range(0, full_end, self.tile_n):
+            end = start + self.tile_n
+            self._fp8_paged_mqa_logits(
+                self.q_fp8[start:end].view(1, self.tile_n, self.n_heads_pad, _INDEX_DIM),
+                self._kv_view,
+                self.weights_fp32[start:end],
+                self.block_tables,
+                self.seq_lens,
+                self.max_seq_len,
+                schedule_meta=self.schedule,
+                out=self.logits,
+            )
+            self._top_k_varlen(
+                self.logits,
+                self.row_lengths[start:end],
+                self.topk,
+                out_indices=self.output_indices[start:end],
+                workspace={"gvr2_workspace": self.topk_workspace},
+            )
+        if self._tail_n > 0:
+            assert self.tail_schedule is not None
+            self._compute_schedule(
+                self.seq_lens,
+                device=self.seq_lens.device,
+                next_n=self._tail_n,
+                variant="fp8",
+                use_gpu_kernel=True,
+                out=self.tail_schedule,
+            )
+            tail_logits = self.logits[: self._tail_n]
+            self._fp8_paged_mqa_logits(
+                self.q_fp8[full_end:].view(1, self._tail_n, self.n_heads_pad, _INDEX_DIM),
+                self._kv_view,
+                self.weights_fp32[full_end:],
+                self.block_tables,
+                self.seq_lens,
+                self.max_seq_len,
+                schedule_meta=self.tail_schedule,
+                out=tail_logits,
+            )
+            self._top_k_varlen(
+                tail_logits,
+                self.row_lengths[full_end:],
+                self.topk,
+                out_indices=self.output_indices[full_end:],
+                workspace={"gvr2_workspace": self.topk_workspace},
+            )

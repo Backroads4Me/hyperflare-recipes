@@ -272,7 +272,10 @@ def run_linear_into(
                     tactic=tactic,
                 )
                 return
-            mm_mxfp8(xq, lw.weight.T, x_sf_flat, lw.scale, out=out, out_dtype=out.dtype, backend="cute-dsl")
+            _cd_mxfp8_runner(dev_idx)(
+                inputs=[xq, lw.weight.T, x_sf_flat, lw.scale, torch.bfloat16, out, workspace],
+                tactic=-1,
+            )
             return
         mm_mxfp8(xq, lw.weight.T, x_sf_flat, lw.scale, out=out, out_dtype=out.dtype)
     else:
@@ -333,10 +336,27 @@ class DecoderScratch:
     moe_active_count: torch.Tensor
     moe_normed: torch.Tensor
     routed_out: torch.Tensor
-    # Output readout and disjoint FlashInfer GEMM workspaces (main vs. side stream)
+    # Output readout and disjoint FlashInfer GEMM / indexer / MoE / GDP workspaces
     final_hidden: torch.Tensor
     gemm_workspace: torch.Tensor
     side_gemm_workspace: torch.Tensor
+    idx_logits: torch.Tensor | None = None
+    idx_topk_workspace: torch.Tensor | None = None
+    moe_scratch: object | None = None
+    gdp_prefill_workspace_box: list[torch.Tensor | None] | None = None
+    gdp_log_decay: torch.Tensor | None = None
+
+    def zeroable_tensors(self) -> tuple[torch.Tensor, ...]:
+        """Return mutable scratch tensors safe for ``export_zero_ranges`` (excluding persistent constants)."""
+        skip = {"moe_scratch", "idx_topk_workspace", "gdp_prefill_workspace_box"}
+        out: list[torch.Tensor] = []
+        for field_name in self.__dataclass_fields__:
+            if field_name in skip:
+                continue
+            val = getattr(self, field_name)
+            if isinstance(val, torch.Tensor):
+                out.append(val)
+        return tuple(out)
 
     @classmethod
     def allocate(
@@ -348,6 +368,13 @@ class DecoderScratch:
         decode_batch: int = 1,
         decode_steps: int = 1,
         is_prefill: bool = False,
+        gemm_workspace: torch.Tensor | None = None,
+        side_gemm_workspace: torch.Tensor | None = None,
+        idx_logits: torch.Tensor | None = None,
+        idx_topk_workspace: torch.Tensor | None = None,
+        moe_scratch: object | None = None,
+        gdp_prefill_workspace_box: list[torch.Tensor | None] | None = None,
+        gdp_log_decay: torch.Tensor | None = None,
     ) -> DecoderScratch:
         dim = config.dim
         inter = config.expert_hidden_dim
@@ -453,8 +480,29 @@ class DecoderScratch:
             moe_normed=torch.empty((rows, latent), dtype=torch.bfloat16, device=device),
             routed_out=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
             final_hidden=torch.empty((rows, dim), dtype=torch.bfloat16, device=device),
-            gemm_workspace=torch.empty(gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device),
-            side_gemm_workspace=torch.empty(gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device),
+            gemm_workspace=(
+                torch.empty(gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
+                if gemm_workspace is None
+                else gemm_workspace
+            ),
+            side_gemm_workspace=(
+                torch.empty(gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
+                if side_gemm_workspace is None
+                else side_gemm_workspace
+            ),
+            idx_logits=idx_logits,
+            idx_topk_workspace=idx_topk_workspace,
+            moe_scratch=moe_scratch,
+            gdp_prefill_workspace_box=gdp_prefill_workspace_box,
+            gdp_log_decay=(
+                gdp_log_decay
+                if gdp_log_decay is not None
+                else (
+                    torch.empty((rows, config.gdp_n_v_heads), dtype=torch.float32, device=device)
+                    if is_prefill and config.gdp_decay_lower_bound is not None
+                    else None
+                )
+            ),
         )
 
 
@@ -548,6 +596,7 @@ class _PreparedLatentMoE:
                         enable_pdl=True,
                         fc2_split_k=fc2_split_k,
                         use_async_memset=rows > 1,
+                        scratch=scratch.moe_scratch,
                     )
                 except ImportError:
                     self.inline_experts = None
@@ -695,6 +744,54 @@ class PreparedNemoChonkDecoder:
             **_block_entry_reads(weights.blocks[0]),
         )
 
+        # Share a single bounded indexer logits buffer across all attention layers in this decoder.
+        idx_next_n = rows if is_prefill else steps_per_req
+        idx_batch = 1 if is_prefill else batch_size
+        idx_tile_n, _ = Sm103NemochonkIndexer.tile_rows_for(
+            idx_batch, idx_next_n, cfg.dsa_n_heads, max_seq_len
+        )
+        shared_idx_logits = scratch.idx_logits
+        if shared_idx_logits is None:
+            shared_idx_logits = torch.empty(
+                (idx_batch * idx_tile_n, max_seq_len), dtype=torch.float32, device=scratch.streams_a.device
+            )
+        self._shared_idx_logits = shared_idx_logits
+        if scratch.idx_topk_workspace is None:
+            from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
+            from ignition.preparation.persistent import persistent_zeros
+
+            shared_topk_ws = persistent_zeros(
+                (workspace_bytes(),), dtype=torch.uint8, device=scratch.streams_a.device
+            )
+        else:
+            shared_topk_ws = scratch.idx_topk_workspace
+        self._shared_topk_ws = shared_topk_ws
+
+        # Share one InlineCsfMoeScratch and one cuDNN GDP prefill workspace across all blocks in this decoder.
+        if use_inline_csf and weights.scale_compression == "csf" and scratch.moe_scratch is None:
+            from hyperflare_recipes.components.sm103_mxfp4_csf_moe_kernel import InlineCsfMoeScratch
+
+            self._owned_moe_scratch = InlineCsfMoeScratch(
+                num_experts=cfg.num_experts,
+                num_local_experts=cfg.num_experts,
+                top_k=cfg.num_experts_per_tok,
+                hidden_size=cfg.expert_latent_dim,
+                intermediate_size=cfg.expert_hidden_dim,
+                max_num_tokens=rows,
+                clamp_scale=cfg.clamp_scale,
+                device=scratch.streams_a.device,
+                use_fused_finalize=use_fused_finalize,
+            )
+            scratch.moe_scratch = self._owned_moe_scratch
+        else:
+            self._owned_moe_scratch = None
+        gdp_ws_box = (
+            scratch.gdp_prefill_workspace_box
+            if scratch.gdp_prefill_workspace_box is not None
+            else ([None] if is_prefill else None)
+        )
+        self._gdp_ws_box = gdp_ws_box
+
         # Build per-block prepared operators in order.
         self._block_ops: list[dict] = []
         n_blocks = len(weights.blocks)
@@ -775,6 +872,8 @@ class PreparedNemoChonkDecoder:
                         metadata.gdp_cu_seqlens,
                         scratch.gdp_raw_out,
                         lower_bound=cfg.gdp_decay_lower_bound,
+                        workspace_box=gdp_ws_box,
+                        log_decay_buf=scratch.gdp_log_decay,
                     )
                 else:
                     gdp_prep = PreparedGdpDecodePrep(
@@ -856,6 +955,10 @@ class PreparedNemoChonkDecoder:
                     next_n=steps_per_req if not is_prefill else rows,
                     max_seq_len=max_seq_len,
                     page_size=PAGE_TOKENS,
+                    positions=metadata.positions,
+                    requests=metadata.requests,
+                    logits_scratch=shared_idx_logits,
+                    topk_workspace=shared_topk_ws,
                 )
                 sparse_mqa = PreparedFp8SparseMqa(
                     q_view,
