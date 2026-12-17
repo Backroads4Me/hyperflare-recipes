@@ -266,13 +266,14 @@ class PreparedNemoChonkMtp:
         run_linear_into(ms.concat_eh, self.mtp_w.linear, ms.x, workspace=ws)
 
         self.attn_norm()
-        if self.shortcut_norm is not None:
+        if not cache_only and self.shortcut_norm is not None:
             self.shortcut_norm()
 
         run_linear_into(ds.mix_in, attn_w.wqkv, ds.mqa_qkv, workspace=ws)
         self.kv_write()
-        self.q_in_ln()
-        run_linear_into(ds.idx_q_in, attn_w.indexer_wq_b, ds.idx_q_proj, workspace=ws)
+        if not cache_only:
+            self.q_in_ln()
+            run_linear_into(ds.idx_q_in, attn_w.indexer_wq_b, ds.idx_q_proj, workspace=ws)
         run_linear_into(ds.mix_in, attn_w.indexer_wk_weights, ds.idx_wk_w, workspace=ws)
         self.k_ln()
         if cache_only:
