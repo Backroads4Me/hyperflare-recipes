@@ -347,6 +347,168 @@ wide_residual_step3_wr_r1_fast_kernel(
 #endif
 }
 
+template <int THREADS, int VECS, bool HAS_READ2>
+__global__ void __launch_bounds__(THREADS)
+wide_residual_step3_post_r12_fast_kernel(
+    const __nv_bfloat16* __restrict__ streams,
+    __nv_bfloat16* __restrict__ new_streams,
+    const __nv_bfloat16* __restrict__ update,
+    const __nv_bfloat16* __restrict__ extra_update,
+    const __nv_bfloat16* __restrict__ write_logit,
+    const __nv_bfloat16* __restrict__ retention_logit,
+    const __nv_bfloat16* __restrict__ read_logit1,
+    const __nv_bfloat16* __restrict__ weight1,
+    __nv_bfloat16* __restrict__ out1,
+    const __nv_bfloat16* __restrict__ read_logit2,
+    const __nv_bfloat16* __restrict__ weight2,
+    __nv_bfloat16* __restrict__ out2,
+    int64_t streams_row_stride,
+    int64_t new_streams_row_stride,
+    int64_t update_row_stride,
+    int64_t extra_update_row_stride,
+    int64_t out1_row_stride,
+    int64_t out2_row_stride,
+    int hidden_size,
+    float eps1,
+    float eps2,
+    float max_forget
+) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int tid = threadIdx.x;
+    constexpr int NUM_WARPS = THREADS / 32;
+
+    float ws[3], ret[3], f1[3], f2[3];
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        ws[s] = fast_sigmoid(__bfloat162float(__ldg(write_logit + s))) * 2.0f;
+        ret[s] = fmaf(fast_sigmoid(-__bfloat162float(__ldg(retention_logit + s))), -max_forget, 1.0f);
+        f1[s] = bf16_round(fast_sigmoid(__bfloat162float(__ldg(read_logit1 + s))));
+        if constexpr (HAS_READ2) {
+            f2[s] = bf16_round(fast_sigmoid(__bfloat162float(__ldg(read_logit2 + s))));
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
+
+    const __nv_bfloat16* row_ptr = streams + row * streams_row_stride;
+    __nv_bfloat16* new_row_ptr = new_streams + row * new_streams_row_stride;
+    const __nv_bfloat16* upd_ptr = update + row * update_row_stride;
+    const __nv_bfloat16* ext_ptr = extra_update + row * extra_update_row_stride;
+
+    float mix1[VECS][8];
+    float mix2[HAS_READ2 ? VECS : 1][8];
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+    #pragma unroll
+    for (int v = 0; v < VECS; ++v) {
+        int col0 = (tid + v * THREADS) << 3;
+        if (col0 < hidden_size) {
+            float upd[8], ext[8];
+            load_bf16x8(upd_ptr + col0, upd);
+            load_bf16x8(ext_ptr + col0, ext);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                upd[i] += ext[i];
+                mix1[v][i] = 0.0f;
+                if constexpr (HAS_READ2) mix2[v][i] = 0.0f;
+            }
+            #pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                float x[8];
+                load_bf16x8(row_ptr + static_cast<int64_t>(s) * hidden_size + col0, x);
+                uint4 packed;
+                __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&packed);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __nv_bfloat162 b2 = __floats2bfloat162_rn(
+                        fmaf(upd[2 * i + 0], ws[s], x[2 * i + 0] * ret[s]),
+                        fmaf(upd[2 * i + 1], ws[s], x[2 * i + 1] * ret[s])
+                    );
+                    p[i] = b2;
+                    float2 r2 = __bfloat1622float2(b2);
+                    mix1[v][2 * i + 0] = fmaf(f1[s], r2.x, mix1[v][2 * i + 0]);
+                    mix1[v][2 * i + 1] = fmaf(f1[s], r2.y, mix1[v][2 * i + 1]);
+                    if constexpr (HAS_READ2) {
+                        mix2[v][2 * i + 0] = fmaf(f2[s], r2.x, mix2[v][2 * i + 0]);
+                        mix2[v][2 * i + 1] = fmaf(f2[s], r2.y, mix2[v][2 * i + 1]);
+                    }
+                }
+                *reinterpret_cast<uint4*>(new_row_ptr + static_cast<int64_t>(s) * hidden_size + col0) = packed;
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float m1 = bf16_round(mix1[v][i]);
+                mix1[v][i] = m1;
+                sq1 = fmaf(m1, m1, sq1);
+                if constexpr (HAS_READ2) {
+                    float m2 = bf16_round(mix2[v][i]);
+                    mix2[v][i] = m2;
+                    sq2 = fmaf(m2, m2, sq2);
+                }
+            }
+        }
+    }
+
+    __shared__ float s_red[HAS_READ2 ? 2 * NUM_WARPS : NUM_WARPS];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 16);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 8);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 4);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 2);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 1);
+    if constexpr (HAS_READ2) {
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 16);
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 8);
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 4);
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 2);
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 1);
+    }
+    if (lane == 0) {
+        s_red[warp] = sq1;
+        if constexpr (HAS_READ2) s_red[NUM_WARPS + warp] = sq2;
+    }
+    __syncthreads();
+
+    float total_sq1 = 0.0f;
+    float total_sq2 = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < NUM_WARPS; ++w) {
+        total_sq1 += s_red[w];
+        if constexpr (HAS_READ2) total_sq2 += s_red[NUM_WARPS + w];
+    }
+    const float inv_h = 1.0f / static_cast<float>(hidden_size);
+    float inv_rms1 = rsqrtf(total_sq1 * inv_h + eps1);
+    float inv_rms2 = HAS_READ2 ? rsqrtf(total_sq2 * inv_h + eps2) : 0.0f;
+
+    __nv_bfloat16* out1_ptr = out1 + row * out1_row_stride;
+    __nv_bfloat16* out2_ptr = HAS_READ2 ? (out2 + row * out2_row_stride) : nullptr;
+    #pragma unroll
+    for (int v = 0; v < VECS; ++v) {
+        int col0 = (tid + v * THREADS) << 3;
+        if (col0 < hidden_size) {
+            float w1_reg[8], y1[8];
+            load_bf16x8(weight1 + col0, w1_reg);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) y1[i] = mix1[v][i] * inv_rms1 * w1_reg[i];
+            store_bf16x8(out1_ptr + col0, y1);
+            if constexpr (HAS_READ2) {
+                float w2_reg[8], y2[8];
+                load_bf16x8(weight2 + col0, w2_reg);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) y2[i] = mix2[v][i] * inv_rms2 * w2_reg[i];
+                store_bf16x8(out2_ptr + col0, y2);
+            }
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
 template <int VECS, bool HAS_READ2, bool HAS_LN1, bool INIT_EMB>
 __global__ void wide_residual_step3_bf16_kernel(
     const __nv_bfloat16* __restrict__ streams,
@@ -843,6 +1005,56 @@ void launch_wide_residual_step3_bf16(
         } else {
             if (num_tokens <= 32) launch_fast(std::integral_constant<int, 704>{}, std::integral_constant<int, 1>{});
             else launch_fast(std::integral_constant<int, 352>{}, std::integral_constant<int, 2>{});
+        }
+        return;
+    }
+
+    // Specialized zero-branch fast path for MoE post-step (write + extra_update + BF16 read1 [+ read2]).
+    constexpr uint32_t FAST_POST_R1_MASK = FLAG_WRITE | FLAG_EXTRA_UPD | FLAG_READ1 | FLAG_STORE1;
+    constexpr uint32_t FAST_POST_R12_MASK = FAST_POST_R1_MASK | FLAG_READ2 | FLAG_STORE2;
+    if (!init_emb && (flags == FAST_POST_R1_MASK || flags == FAST_POST_R12_MASK) && (hidden_size == 3072 || hidden_size == 5632)) {
+        cudaLaunchConfig_t fcfg = {};
+        fcfg.gridDim = dim3(static_cast<unsigned int>(grid_rows));
+        fcfg.dynamicSmemBytes = 0;
+        fcfg.stream = stream;
+        fcfg.attrs = attr;
+        fcfg.numAttrs = 1;
+        auto launch_post = [&](auto th_tag, auto v_tag, auto r2_tag) {
+            constexpr int TH = decltype(th_tag)::value;
+            constexpr int V = decltype(v_tag)::value;
+            constexpr bool R2 = decltype(r2_tag)::value;
+            fcfg.blockDim = dim3(TH);
+            cudaError_t err = cudaLaunchKernelEx(
+                &fcfg,
+                wide_residual_step3_post_r12_fast_kernel<TH, V, R2>,
+                reinterpret_cast<const __nv_bfloat16*>(streams_ptr),
+                reinterpret_cast<__nv_bfloat16*>(new_streams_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(update_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(extra_update_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(write_logit_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(retention_logit_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(read_logit1_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(weight1_ptr),
+                reinterpret_cast<__nv_bfloat16*>(out1_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(read_logit2_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(weight2_ptr),
+                reinterpret_cast<__nv_bfloat16*>(out2_ptr),
+                streams_row_stride, new_streams_row_stride, update_row_stride, extra_update_row_stride,
+                out1_row_stride, out2_row_stride, hidden_size,
+                static_cast<float>(eps1), static_cast<float>(eps2), static_cast<float>(max_forget)
+            );
+            TORCH_CHECK(err == cudaSuccess, "wide_residual_step3_post_r12_fast_kernel launch failed: ", cudaGetErrorString(err));
+        };
+        auto dispatch_post = [&](auto th_tag, auto v_tag) {
+            if (flags == FAST_POST_R12_MASK) launch_post(th_tag, v_tag, std::true_type{});
+            else launch_post(th_tag, v_tag, std::false_type{});
+        };
+        if (hidden_size == 3072) {
+            if (num_tokens <= 32) dispatch_post(std::integral_constant<int, 384>{}, std::integral_constant<int, 1>{});
+            else dispatch_post(std::integral_constant<int, 128>{}, std::integral_constant<int, 3>{});
+        } else {
+            if (num_tokens <= 32) dispatch_post(std::integral_constant<int, 704>{}, std::integral_constant<int, 1>{});
+            else dispatch_post(std::integral_constant<int, 352>{}, std::integral_constant<int, 2>{});
         }
         return;
     }

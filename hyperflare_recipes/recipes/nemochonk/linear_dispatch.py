@@ -83,28 +83,50 @@ def _select_bf16_backend(
     if cached is not None:
         return cached
 
-    # Never benchmark while capturing a CUDA graph.
-    if torch.cuda.is_current_stream_capturing():
-        if (
-            workspace is not None
-            and 1 <= rows <= 32
-            and k % 128 == 0
-            and n % 4 == 0
-            and out.dtype == torch.bfloat16
-        ):
-            return "cute-dsl"
-        return "torch_mm"
-
-    candidates: list[str] = []
-    if (
+    has_fi_ws = (
         workspace is not None
+        and workspace.is_contiguous()
+        and workspace.nbytes >= gemm_base.DEFAULT_WORKSPACE_SIZE
+    )
+    can_cutedsl = (
+        has_fi_ws
         and 1 <= rows <= 64
         and k % 128 == 0
         and n % 4 == 0
         and out.dtype == torch.bfloat16
-    ):
+    )
+
+    # Never benchmark while capturing a CUDA graph.
+    if torch.cuda.is_current_stream_capturing():
+        if can_cutedsl and rows <= 32:
+            return "cute-dsl"
+        return "torch_mm"
+
+    # On SM100/SM103, solo microbenchmarking <=128 MiB weights hits warm L2 and mis-selects
+    # non-PDL torch_mm/cudnn over cold-HBM-optimal TMA+tcgen05 PDL kernels (cute-dsl / tgv).
+    major, _ = torch.cuda.get_device_capability(dev_idx)
+    if major >= 10 and can_cutedsl and rows <= 8:
+        preferred = ("tgv", "cute-dsl") if (k >= 16384 and n < k) else ("cute-dsl",)
+        for cand in preferred:
+            try:
+                mm_bf16(
+                    x,
+                    weight.T,
+                    out=out,
+                    out_dtype=out.dtype,
+                    backend=cand,
+                    workspace_buffer=workspace,
+                    pdl=True,
+                )
+                _BF16_BACKEND_CACHE[key] = cand
+                return cand
+            except Exception:
+                continue
+
+    candidates: list[str] = []
+    if can_cutedsl:
         candidates.append("cute-dsl")
-    if workspace is not None and k % 16 == 0 and n % 16 == 0:
+    if has_fi_ws and k % 16 == 0 and n % 16 == 0:
         candidates.extend(("cublaslt", "cudnn"))
     candidates.append("torch_mm")
 
@@ -277,13 +299,13 @@ def run_bf16_linear_into(
         torch.matmul(x, weight.T, out=out)
         return
     backend = _select_bf16_backend(x, weight, out, workspace)
-    if backend == "cute-dsl":
+    if backend in ("cute-dsl", "tgv"):
         mm_bf16(
             x,
             weight.T,
             out=out,
             out_dtype=out.dtype,
-            backend="cute-dsl",
+            backend=backend,
             workspace_buffer=workspace,
             pdl=True,
         )

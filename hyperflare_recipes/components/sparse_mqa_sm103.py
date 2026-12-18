@@ -2180,6 +2180,8 @@ class Sm103NemochonkIndexer:
         q_fp8_scratch: torch.Tensor | None = None,
         weights_fp32_scratch: torch.Tensor | None = None,
         row_lengths_scratch: torch.Tensor | None = None,
+        shared_schedule: torch.Tensor | None = None,
+        compute_shared_schedule: bool = True,
         max_logits_bytes: int = 64 * 1024 * 1024,
         q_amax_floor: float = 1e-10,
         k_amax_floor: float = 1e-10,
@@ -2323,6 +2325,10 @@ class Sm103NemochonkIndexer:
             **self._qk_opts,
         )
 
+        self._shared_schedule = shared_schedule
+        self._compute_shared_schedule = bool(compute_shared_schedule)
+        self._use_cluster_radix = False
+        self._launch_cluster_radix = None
         self._use_triton_prefill = (batch_size == 1) and (next_n > 32)
         if self._use_triton_prefill:
             self._init_triton_prefill(device)
@@ -2332,9 +2338,21 @@ class Sm103NemochonkIndexer:
         self()
 
     def _init_flashinfer_decode(self, device: torch.device) -> None:
-        self.schedule = self._compute_schedule(
-            self.seq_lens, device=device, next_n=self.tile_n, variant="fp8", use_gpu_kernel=True
-        )
+        if self._shared_schedule is not None:
+            self.schedule = self._shared_schedule
+            if self._compute_shared_schedule:
+                self._compute_schedule(
+                    self.seq_lens,
+                    device=device,
+                    next_n=self.tile_n,
+                    variant="fp8",
+                    use_gpu_kernel=True,
+                    out=self.schedule,
+                )
+        else:
+            self.schedule = self._compute_schedule(
+                self.seq_lens, device=device, next_n=self.tile_n, variant="fp8", use_gpu_kernel=True
+            )
         self._tail_n = self.next_n % self.tile_n
         self.tail_schedule = (
             self._compute_schedule(
@@ -2348,10 +2366,35 @@ class Sm103NemochonkIndexer:
             else None
         )
         self._kv_view = self.kv_fused.view(self.kv_fused.shape[0], self.page_size, 1, INDEX_RECORD_BYTES)
+        self.write_only()
+
+        tile_rows = self.batch_size * self.tile_n
+        major, _ = torch.cuda.get_device_capability(device)
+        if major >= 10 and self.topk == 2048 and 1 <= tile_rows <= 16:
+            try:
+                from hyperflare_recipes.components.sm103_nemochonk_megakernels import (
+                    launch_sm103_cluster_radix_topk_2048,
+                    radix_topk_workspace_bytes,
+                )
+
+                if self.topk_workspace.nbytes >= radix_topk_workspace_bytes(tile_rows):
+                    launch_sm103_cluster_radix_topk_2048(
+                        self.logits,
+                        self.row_lengths[:tile_rows],
+                        self.output_indices[:tile_rows],
+                        self.topk_workspace,
+                    )
+                    self._use_cluster_radix = True
+                    self._launch_cluster_radix = launch_sm103_cluster_radix_topk_2048
+                    self._decode_topk_backend = "sm103_cluster_radix"
+                    return
+            except Exception:
+                self._use_cluster_radix = False
+                self._launch_cluster_radix = None
+
         # Hardware-cluster radix_filter eliminates gvr_2's tie/zero cliff on long contexts
         # without radix's non-cooperative inter-CTA arrival spin-wait (which can deadlock
         # when side-stream routed MoE occupies SMs concurrently under stream_overlap).
-        self.write_only()
         if self.tile_n == self.next_n:
             preferred = ("radix_filter", "gvr_2", "auto")
             self._decode_topk_backend = self._pick_topk_backend(
@@ -2714,15 +2757,16 @@ class Sm103NemochonkIndexer:
                     )
             return
 
-        # Decode / small-batch path using FlashInfer SM103 UMMA logits + multi-CTA radix top-K.
-        self._compute_schedule(
-            self.seq_lens,
-            device=self.seq_lens.device,
-            next_n=self.tile_n,
-            variant="fp8",
-            use_gpu_kernel=True,
-            out=self.schedule,
-        )
+        # Decode / small-batch path using FlashInfer SM103 UMMA logits + hardware-cluster radix top-K.
+        if self._compute_shared_schedule:
+            self._compute_schedule(
+                self.seq_lens,
+                device=self.seq_lens.device,
+                next_n=self.tile_n,
+                variant="fp8",
+                use_gpu_kernel=True,
+                out=self.schedule,
+            )
         if self.tile_n == self.next_n:
             self._fp8_paged_mqa_logits(
                 self.q_fp8.view(self.batch_size, self.next_n, self.n_heads_pad, _INDEX_DIM),
@@ -2734,14 +2778,22 @@ class Sm103NemochonkIndexer:
                 schedule_meta=self.schedule,
                 out=self.logits,
             )
-            self._top_k_varlen(
-                self.logits,
-                self.row_lengths,
-                self.topk,
-                out_indices=self.output_indices,
-                backend=self._decode_topk_backend,
-                workspace=self._topk_ws_dict,
-            )
+            if self._use_cluster_radix and self._launch_cluster_radix is not None:
+                self._launch_cluster_radix(
+                    self.logits,
+                    self.row_lengths,
+                    self.output_indices,
+                    self.topk_workspace,
+                )
+            else:
+                self._top_k_varlen(
+                    self.logits,
+                    self.row_lengths,
+                    self.topk,
+                    out_indices=self.output_indices,
+                    backend=self._decode_topk_backend,
+                    workspace=self._topk_ws_dict,
+                )
             return
 
         full_end = (self.next_n // self.tile_n) * self.tile_n
@@ -2757,14 +2809,22 @@ class Sm103NemochonkIndexer:
                 schedule_meta=self.schedule,
                 out=self.logits,
             )
-            self._top_k_varlen(
-                self.logits,
-                self.row_lengths[start:end],
-                self.topk,
-                out_indices=self.output_indices[start:end],
-                backend=self._decode_topk_backend,
-                workspace=self._topk_ws_dict,
-            )
+            if self._use_cluster_radix and self._launch_cluster_radix is not None:
+                self._launch_cluster_radix(
+                    self.logits,
+                    self.row_lengths[start:end],
+                    self.output_indices[start:end],
+                    self.topk_workspace,
+                )
+            else:
+                self._top_k_varlen(
+                    self.logits,
+                    self.row_lengths[start:end],
+                    self.topk,
+                    out_indices=self.output_indices[start:end],
+                    backend=self._decode_topk_backend,
+                    workspace=self._topk_ws_dict,
+                )
         if self._tail_n > 0:
             assert self.tail_schedule is not None
             self._compute_schedule(
@@ -2786,14 +2846,22 @@ class Sm103NemochonkIndexer:
                 schedule_meta=self.tail_schedule,
                 out=tail_logits,
             )
-            self._top_k_varlen(
-                tail_logits,
-                self.row_lengths[full_end:],
-                self.topk,
-                out_indices=self.output_indices[full_end:],
-                backend=self._decode_topk_backend,
-                workspace=self._topk_ws_dict,
-            )
+            if self._use_cluster_radix and self._launch_cluster_radix is not None:
+                self._launch_cluster_radix(
+                    tail_logits,
+                    self.row_lengths[full_end:],
+                    self.output_indices[full_end:],
+                    self.topk_workspace,
+                )
+            else:
+                self._top_k_varlen(
+                    tail_logits,
+                    self.row_lengths[full_end:],
+                    self.topk,
+                    out_indices=self.output_indices[full_end:],
+                    backend=self._decode_topk_backend,
+                    workspace=self._topk_ws_dict,
+                )
 
     def __call__(self) -> None:
         self.write_only()

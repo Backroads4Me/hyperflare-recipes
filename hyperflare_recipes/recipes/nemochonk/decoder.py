@@ -925,6 +925,7 @@ class PreparedNemoChonkDecoder:
         self._block_ops: list[dict] = []
         n_blocks = len(weights.blocks)
         gdp_layer_idx = 0
+        shared_idx_schedule: torch.Tensor | None = None
         self.uses_read_only_gdp_verify = bool(
             (not is_prefill) and steps_per_req > 1 and scratch.gdp_verify_raw_qkv is not None
         )
@@ -1154,7 +1155,11 @@ class PreparedNemoChonkDecoder:
                     q_fp8_scratch=scratch.idx_q_fp8,
                     weights_fp32_scratch=scratch.idx_weights_fp32,
                     row_lengths_scratch=scratch.idx_row_lengths,
+                    shared_schedule=shared_idx_schedule,
+                    compute_shared_schedule=(shared_idx_schedule is None),
                 )
+                if shared_idx_schedule is None and hasattr(indexer, "schedule"):
+                    shared_idx_schedule = indexer.schedule
                 mqa_idx_prep = PreparedFp8MqaAndIndexerPrep(
                     k_view,
                     v_view,

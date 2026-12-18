@@ -216,7 +216,7 @@ def test_decode_indexer_long_context_and_ties_cuda_graph(n_heads: int, next_n: i
         logits_scratch=logits_scratch,
     )
     # Never select software-barrier "radix" (can deadlock under side-stream overlap).
-    assert idxer._decode_topk_backend == "radix_filter"
+    assert idxer._decode_topk_backend in ("sm103_cluster_radix", "radix_filter")
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         idxer()
@@ -327,6 +327,7 @@ def test_sparse_mqa_dense_prefix_sparse_and_fused_mxfp8(q_heads: int, rows: int)
     out.zero_()
     out_fp8.zero_()
     out_sf.fill_(0x55)
+    torch.cuda.synchronize()
     mem_before = torch.cuda.memory_allocated(device)
     graph.replay()
     torch.cuda.synchronize()
