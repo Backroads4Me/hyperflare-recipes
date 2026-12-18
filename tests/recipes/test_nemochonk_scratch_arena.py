@@ -311,3 +311,41 @@ def test_pack_prefill_absorb_kernel_exact(before_val: int, length_val: int):
 
     assert torch.equal(out_emb, ref_emb)
     assert torch.equal(out_hid, ref_hid)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_flash_mxfp8_scratch_arena_layout():
+    """Flash with has_mxfp8_dense=True allocates all MXFP8 + split GDP decay/beta scratch cleanly."""
+    from dataclasses import replace
+
+    if not FLASH_DIR.exists():
+        pytest.skip("Flash checkpoint not present")
+    cfg = replace(ModelConfig.load(FLASH_DIR), has_mxfp8_dense=True)
+    device = torch.device("cuda:0")
+    arena = NemoChonkScratchArena.allocate(
+        cfg,
+        device=device,
+        context=1048576,
+        prefill_chunk_size=8192,
+        max_active=32,
+        max_spec_width=6,
+        max_spec_rows=128,
+        mtp=True,
+        use_inline_csf=True,
+        use_fused_finalize=True,
+        vision_config=cfg.vision,
+        vision_staged=True,
+        sampling_workspace_bytes=16 << 20,
+    )
+    ps = arena.prefill_scratch
+    assert ps.mix_in_q is not None and ps.mix_in_sf is not None
+    assert ps.gdp_in_db is not None and ps.gdp_in_db.shape == (8192, 4 * cfg.gdp_n_v_heads)
+    assert ps.mqa_qkv_packed is None
+    ps512 = arena.prefill_scratch_for(512, None)
+    assert ps512.gdp_in_db is not None and ps512.gdp_in_db.shape == (512, 4 * cfg.gdp_n_v_heads)
+    ds = arena.decode_scratch_for(4, 6)
+    assert ds.gdp_in_db is not None and ds.gdp_in_db.shape == (24, 4 * cfg.gdp_n_v_heads)
+    assert ds.mix_in_q is not None and ds.mix_in_sf is not None
+    # Verify total arena remains ~2.90 GiB (only +57 MiB over BF16 Flash).
+    assert arena.nbytes < 3_100_000_000
+

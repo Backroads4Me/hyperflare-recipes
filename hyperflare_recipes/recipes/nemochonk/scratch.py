@@ -260,6 +260,9 @@ class NemoChonkScratchArena:
             gdp_in_proj = arena.alloc(
                 (p_rows, conv_dim + gate_dim + 4 * config.gdp_n_v_heads), torch.bfloat16
             )
+            gdp_in_db = (
+                arena.alloc((p_rows, 4 * config.gdp_n_v_heads), torch.bfloat16) if mxfp8 else None
+            )
             gdp_q = arena.alloc((p_rows, config.gdp_n_qk_heads, 128), torch.bfloat16)
             gdp_k = arena.alloc((p_rows, 3, config.gdp_n_qk_heads, 128), torch.bfloat16)
             gdp_v = arena.alloc((p_rows, 3, config.gdp_n_v_heads, 64), torch.bfloat16)
@@ -417,6 +420,7 @@ class NemoChonkScratchArena:
                 dense_mid_q=dense_mid_q,
                 dense_mid_sf=dense_mid_sf,
                 gdp_in_proj=gdp_in_proj,
+                gdp_in_db=gdp_in_db,
                 gdp_q=gdp_q,
                 gdp_k=gdp_k,
                 gdp_v=gdp_v,
@@ -731,6 +735,9 @@ class NemoChonkScratchArena:
         out["gdp_in_proj"] = arena.alloc(
             (rows, conv_dim + gate_dim + 4 * config.gdp_n_v_heads), torch.bfloat16
         )
+        out["gdp_in_db"] = (
+            arena.alloc((rows, 4 * config.gdp_n_v_heads), torch.bfloat16) if mxfp8 else None
+        )
         out["gdp_q"] = arena.alloc((b, s, config.gdp_n_qk_heads, 128), torch.bfloat16)
         out["gdp_k"] = arena.alloc((b, s, 3, config.gdp_n_qk_heads, 128), torch.bfloat16)
         out["gdp_v"] = arena.alloc((b, s, 3, config.gdp_n_v_heads, 64), torch.bfloat16)
@@ -853,6 +860,7 @@ class NemoChonkScratchArena:
             dense_mid_q=opt_slice(full.dense_mid_q),
             dense_mid_sf=dense_mid_sf,
             gdp_in_proj=full.gdp_in_proj[:rows],
+            gdp_in_db=opt_slice(full.gdp_in_db),
             gdp_q=full.gdp_q[:rows],
             gdp_k=full.gdp_k[:rows],
             gdp_v=full.gdp_v[:rows],
@@ -939,6 +947,7 @@ class NemoChonkScratchArena:
             dense_mid_q=main["dense_mid_q"],
             dense_mid_sf=main["dense_mid_sf"],
             gdp_in_proj=main["gdp_in_proj"],
+            gdp_in_db=main["gdp_in_db"],
             gdp_q=main["gdp_q"],
             gdp_k=main["gdp_k"],
             gdp_v=main["gdp_v"],

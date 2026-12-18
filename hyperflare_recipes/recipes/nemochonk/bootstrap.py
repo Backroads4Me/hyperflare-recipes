@@ -159,6 +159,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.vision_storage
 
     @property
+    def dense_quantization(self) -> str:
+        return self.parameters.dense_quantization
+
+    @property
     def prefill_capacities(self) -> tuple[int, ...]:
         return prefill_capacities(self.prefill_chunk_size)
 
@@ -245,6 +249,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("NemoChonk embedding_storage must be 'auto', 'device', or 'ram'")
         if self.vision_storage not in ("auto", "device", "ram"):
             raise ValueError("NemoChonk vision_storage must be 'auto', 'device', or 'ram'")
+        if self.dense_quantization not in ("checkpoint", "mxfp8", "mxfp8-gdp"):
+            raise ValueError(
+                "NemoChonk dense_quantization must be 'checkpoint', 'mxfp8', or 'mxfp8-gdp'"
+            )
         for flag in ("stream_overlap", "compile_decoder", "use_inline_csf", "use_fused_finalize"):
             if type(getattr(self, flag)) is not bool:
                 raise TypeError(f"{flag} must be a boolean")
@@ -352,6 +360,7 @@ def _slice_prefill_scratch(
         dense_mid_q=opt_slice(full.dense_mid_q),
         dense_mid_sf=opt_sf(full.dense_mid_sf, config.hidden_dim),
         gdp_in_proj=full.gdp_in_proj[:rows],
+        gdp_in_db=opt_slice(full.gdp_in_db),
         gdp_q=full.gdp_q[:rows],
         gdp_k=full.gdp_k[:rows],
         gdp_v=full.gdp_v[:rows],
@@ -584,9 +593,9 @@ def _seed_decoder_side_streams(
     del a_bf16, b_bf16
 
     if has_mxfp8:
-        # Warm FlashInfer's CuTe-DSL MXFP8 runners outside CoreStorage.transient() so their
-        # module-level cached 4-byte alpha scalars live in persistent storage rather than transient.
-        from .decoder import _cd_mxfp8_runner, _ll_mxfp8_runner
+        # Warm FlashInfer's CuTe-DSL and cuDNN MXFP8 runners outside CoreStorage.transient() so
+        # module-level cached scalars and cuDNN handles live in persistent storage rather than transient.
+        from .linear_dispatch import _cd_mxfp8_runner, _cudnn_mxfp8_runner, _ll_mxfp8_runner
 
         dev_idx = device.index or 0
         ws = torch.empty(gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
@@ -598,6 +607,9 @@ def _seed_decoder_side_streams(
         a512 = torch.zeros((128, 128), dtype=torch.float8_e4m3fn, device=device)
         out512 = torch.empty((128, 128), dtype=torch.bfloat16, device=device)
         _cd_mxfp8_runner(dev_idx)(inputs=[a512, b_fp8.T, sf, sf, torch.bfloat16, out512, ws], tactic=-1)
+        major, _ = torch.cuda.get_device_capability(dev_idx)
+        if major >= 10:
+            _cudnn_mxfp8_runner()(inputs=[a512, b_fp8.T, sf, sf, torch.bfloat16, out512, ws], tactic=-1)
         torch.cuda.synchronize(device)
         del ws, a_fp8, b_fp8, sf, out, a512, out512
 
@@ -636,6 +648,7 @@ def _preparation_identity(
     *,
     scale_compression: ScaleCompression,
     embedding_storage: EmbeddingStorage,
+    dense_quantization: str = "checkpoint",
     mtp: bool,
     vision: bool = False,
     vision_storage: EmbeddingStorage = "device",
@@ -646,6 +659,7 @@ def _preparation_identity(
         "world_size": 1,
         "scale_compression": scale_compression,
         "embedding_storage": embedding_storage,
+        "dense_quantization": dense_quantization,
         "mtp": mtp,
         "vision": vision,
         "vision_storage": vision_storage if vision else None,
@@ -722,10 +736,12 @@ def prepare_rank(
             embedding_storage=embedding_storage,
             vision=vision_enabled,
             vision_storage=vision_storage,
+            dense_quantization=config.dense_quantization,
             mtp=config.mtp,
             allocate_csf_scratch=allocate_csf_scratch,
             core_storage=core_storage,
         )
+    model_config = weights.config
     torch.cuda.empty_cache()
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -792,6 +808,7 @@ def prepare_rank(
             manifest,
             scale_compression=scale_compression,
             embedding_storage=embedding_storage,
+            dense_quantization=config.dense_quantization,
             mtp=config.mtp,
             vision=vision_enabled,
             vision_storage=vision_storage,
@@ -1316,6 +1333,7 @@ def prepare_rank(
         "weights_bytes": weights_bytes,
         "mapped_host_bytes": mapped_host_bytes,
         "embedding_storage": embedding_storage,
+        "dense_quantization": config.dense_quantization,
         "scale_compression": scale_compression,
         "csf_raw_scale_bytes": weights.csf_raw_scale_bytes,
         "csf_compressed_scale_bytes": weights.csf_compressed_scale_bytes,

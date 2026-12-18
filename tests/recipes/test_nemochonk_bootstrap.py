@@ -733,3 +733,155 @@ def test_multimodal_pixtral_contract_and_protobuf_round_trip() -> None:
     assert mc.frontend.image_layout == contract_proto.ROW_BROKEN_IMAGE_LAYOUT
     assert mc.frontend.image_tokens.feature_token == 10
 
+
+def test_dense_quantization_parameter_validation_and_identity(tmp_path: Path) -> None:
+    """NemoChonk dense_quantization parameter validates choices and alters preparation identity."""
+    from hyperflare_recipes.recipes.nemochonk.bootstrap import _preparation_identity
+
+    for choice in ("checkpoint", "mxfp8", "mxfp8-gdp"):
+        params = replace(RECIPE.parameters, prefill_chunk=512, dense_quantization=choice)
+        cfg = PreparationConfig(parameters=params, context=4096)
+        assert cfg.dense_quantization == choice
+
+    with pytest.raises(ValueError, match="dense_quantization"):
+        PreparationConfig(
+            parameters=replace(RECIPE.parameters, prefill_chunk=512, dense_quantization="fp4"),
+            context=4096,
+        )
+
+    (tmp_path / "params.json").write_text('{"dim": 5632}', encoding="utf-8")
+    manifest = SimpleNamespace(shards=(SimpleNamespace(header_sha256="abc123"),))
+    ids = {
+        choice: _preparation_identity(
+            tmp_path,
+            manifest,
+            scale_compression="csf",
+            embedding_storage="ram",
+            dense_quantization=choice,
+            mtp=True,
+        )
+        for choice in ("checkpoint", "mxfp8", "mxfp8-gdp")
+    }
+    assert len(set(ids.values())) == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("rows", [1, 4, 8, 16, 32, 48, 64, 96, 128, 512])
+def test_mxfp8_linear_dispatch_and_cudnn_prefill_parity(rows: int) -> None:
+    """run_linear_into MXFP8 dispatch (LL, CuTe-DSL, and cuDNN prefill) matches BF16 reference."""
+    import flashinfer
+    from flashinfer.gemm import gemm_base
+
+    from hyperflare_recipes.recipes.nemochonk.linear_dispatch import (
+        clear_dispatch_caches,
+        run_linear_into,
+    )
+    from hyperflare_recipes.recipes.nemochonk.weights import (
+        _quantize_mxfp8_rtn,
+        _slice_mxfp8_rows,
+    )
+
+    clear_dispatch_caches()
+    device = torch.device("cuda:0")
+    torch.manual_seed(42 + rows)
+    k, n = 5632, 1024
+    x = torch.randn((rows, k), dtype=torch.bfloat16, device=device) * 0.25
+    w = torch.randn((n, k), dtype=torch.bfloat16, device=device) * 0.05
+    lw = _quantize_mxfp8_rtn(w)
+    ws = torch.empty(gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
+    out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
+    xq, xsf = flashinfer.mxfp8_quantize(x, is_sf_swizzled_layout=True)
+
+    run_linear_into(x, lw, out, x_fp8=xq, x_sf=xsf, workspace=ws)
+    # Also verify CUDA graph capture and replay allocate zero GPU memory after warmup.
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run_linear_into(x, lw, out, x_fp8=xq, x_sf=xsf, workspace=ws)
+    g.replay()
+    torch.cuda.synchronize()
+
+    ref = x @ w.T
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().reshape(1, -1), ref.float().reshape(1, -1)
+    ).item()
+    assert cos > 0.998, f"rows={rows}: cos={cos:.6f}"
+
+    # Verify 128-row-aligned zero-copy MXFP8 row slicing matches full weight slice.
+    if rows == 64:
+        w_big = torch.randn((8704, k), dtype=torch.bfloat16, device=device) * 0.05
+        lw_big = _quantize_mxfp8_rtn(w_big)
+        sliced = _slice_mxfp8_rows(lw_big, 8192, 8704)
+        assert sliced is not None
+        assert sliced.weight.shape == (512, k)
+        out_slice = torch.empty((rows, 512), dtype=torch.bfloat16, device=device)
+        run_linear_into(x, sliced, out_slice, x_fp8=xq, x_sf=xsf, workspace=ws)
+        ref_slice = x @ w_big[8192:].T
+        cos_s = torch.nn.functional.cosine_similarity(
+            out_slice.float().reshape(1, -1), ref_slice.float().reshape(1, -1)
+        ).item()
+        assert cos_s > 0.998
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("t_steps,read_only", [(1, False), (6, True)])
+def test_fused_gdp_decode_split_decay_beta_bit_exact(t_steps: int, read_only: bool) -> None:
+    """PreparedFusedGdpDecode with split decay_beta_in is bit-exact against fused in_proj."""
+    from hyperflare_recipes.components.gdp_sm103 import PreparedFusedGdpDecode
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(900 + t_steps)
+    batch, num_heads = 2, 40
+    conv_dim = num_heads * (128 + 3 * 128 + 3 * 64)
+    gate_dim = num_heads * 64
+    db_dim = 4 * num_heads
+
+    in_proj_full = torch.randn(
+        (batch, t_steps, conv_dim + gate_dim + db_dim), dtype=torch.bfloat16, device=device
+    ) * 0.2
+    in_proj_main = in_proj_full[:, :, : conv_dim + gate_dim].contiguous()
+    in_proj_db = in_proj_full[:, :, conv_dim + gate_dim :].contiguous()
+
+    conv_w = torch.randn((conv_dim, 4), dtype=torch.bfloat16, device=device) * 0.1
+    a_log = torch.randn((num_heads,), dtype=torch.float32, device=device) * 0.5
+    dt_bias = torch.randn((num_heads,), dtype=torch.float32, device=device) * 0.5
+    o_norm = torch.ones((gate_dim,), dtype=torch.bfloat16, device=device)
+
+    conv_s1 = torch.randn((4, 3, conv_dim), dtype=torch.bfloat16, device=device) * 0.1
+    conv_s2 = conv_s1.clone()
+    ssm_s1 = torch.randn((4, num_heads, 64, 128), dtype=torch.float32, device=device) * 0.1
+    ssm_s2 = ssm_s1.clone()
+    init_idx = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    out1 = torch.empty((batch, t_steps, gate_dim), dtype=torch.bfloat16, device=device)
+    out2 = torch.empty_like(out1)
+
+    extra1 = {}
+    extra2 = {}
+    if read_only:
+        vq1 = torch.empty((batch, t_steps, conv_dim), dtype=torch.bfloat16, device=device)
+        vd1 = torch.empty((batch, t_steps, num_heads), dtype=torch.bfloat16, device=device)
+        vb1 = torch.empty((batch, t_steps, 3 * num_heads), dtype=torch.bfloat16, device=device)
+        vq2, vd2, vb2 = torch.empty_like(vq1), torch.empty_like(vd1), torch.empty_like(vb1)
+        extra1.update(read_only_state=True, verify_raw_qkv=vq1, verify_decay=vd1, verify_beta=vb1)
+        extra2.update(read_only_state=True, verify_raw_qkv=vq2, verify_decay=vd2, verify_beta=vb2)
+
+    op_fused = PreparedFusedGdpDecode(
+        in_proj_full, conv_w, a_log, dt_bias, o_norm, conv_s1, ssm_s1, init_idx, out1,
+        lower_bound=-20.0, **extra1,
+    )
+    op_split = PreparedFusedGdpDecode(
+        in_proj_main, conv_w, a_log, dt_bias, o_norm, conv_s2, ssm_s2, init_idx, out2,
+        decay_beta_in=in_proj_db, lower_bound=-20.0, **extra2,
+    )
+    op_fused()
+    op_split()
+    torch.cuda.synchronize()
+
+    assert torch.equal(out1, out2)
+    assert torch.equal(conv_s1, conv_s2)
+    assert torch.equal(ssm_s1, ssm_s2)
+    if read_only:
+        assert torch.equal(vq1, vq2)
+        assert torch.equal(vd1, vd2)
+        assert torch.equal(vb1, vb2)
+
+

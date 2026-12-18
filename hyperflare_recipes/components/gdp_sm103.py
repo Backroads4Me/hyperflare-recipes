@@ -583,6 +583,7 @@ template <int BLOCK_THREADS, int V_PER_THREAD, bool READ_ONLY_STATE, bool SAVE_V
 __global__ void __launch_bounds__(BLOCK_THREADS)
 fused_gdp_decode_bf16_kernel(
     const __nv_bfloat16* __restrict__ in_proj_ptr,
+    const __nv_bfloat16* __restrict__ db_ptr,
     const __nv_bfloat16* __restrict__ conv_weight_ptr,
     const float* __restrict__ a_log_ptr,
     const float* __restrict__ dt_bias_ptr,
@@ -597,6 +598,8 @@ fused_gdp_decode_bf16_kernel(
     __nv_bfloat16* __restrict__ verify_beta_ptr,
     int64_t in_proj_b_stride,
     int64_t in_proj_t_stride,
+    int64_t db_b_stride,
+    int64_t db_t_stride,
     int64_t conv_slot_stride,
     int64_t conv_tap_stride,
     int64_t ssm_slot_stride,
@@ -627,9 +630,6 @@ fused_gdp_decode_bf16_kernel(
     const int64_t q_dim = static_cast<int64_t>(num_heads) * 128;
     const int64_t k_total = static_cast<int64_t>(num_heads) * 384;
     const int64_t conv_dim = q_dim + k_total + static_cast<int64_t>(num_heads) * 192;
-    const int64_t gate_dim = static_cast<int64_t>(num_heads) * 64;
-    const int64_t decay_base = conv_dim + gate_dim;
-    const int64_t beta_base = decay_base + num_heads;
 
     // Preload static weights BEFORE PDL sync.
     int64_t c_conv = 0;
@@ -776,8 +776,9 @@ fused_gdp_decode_bf16_kernel(
             float sg0 = gf.x * exact_sigmoid(gf.x);
             float sg1 = gf.y * exact_sigmoid(gf.y);
             *reinterpret_cast<float2*>(s_gate + lane * 2) = make_float2(sg0, sg1);
+            const __nv_bfloat16* tok_db = db_ptr + b * db_b_stride + t * db_t_stride;
             if (lane == 0) {
-                __nv_bfloat16 dec_bf = tok_in[decay_base + h];
+                __nv_bfloat16 dec_bf = tok_db[h];
                 if constexpr (SAVE_VERIFY) {
                     verify_decay_ptr[b * vdec_b_stride + t * vdec_t_stride + h] = dec_bf;
                 }
@@ -790,7 +791,7 @@ fused_gdp_decode_bf16_kernel(
                 s_alpha = expf(g);
             } else if (lane <= 3) {
                 int u = lane - 1;
-                __nv_bfloat16 bet_bf = tok_in[beta_base + h * 3 + u];
+                __nv_bfloat16 bet_bf = tok_db[num_heads + h * 3 + u];
                 if constexpr (SAVE_VERIFY) {
                     verify_beta_ptr[b * vbet_b_stride + t * vbet_t_stride + h * 3 + u] = bet_bf;
                 }
@@ -936,6 +937,7 @@ template <int T_MAX, bool HAS_LOWER_BOUND, bool NORM_BEFORE_GATE, bool USE_QK_L2
 __global__ void __launch_bounds__(512)
 fused_gdp_decode_v2_ro_bf16_kernel(
     const __nv_bfloat16* __restrict__ in_proj_ptr,
+    const __nv_bfloat16* __restrict__ db_ptr,
     const __nv_bfloat16* __restrict__ conv_weight_ptr,
     const float* __restrict__ a_log_ptr,
     const float* __restrict__ dt_bias_ptr,
@@ -948,6 +950,7 @@ fused_gdp_decode_v2_ro_bf16_kernel(
     __nv_bfloat16* __restrict__ verify_decay_ptr,
     __nv_bfloat16* __restrict__ verify_beta_ptr,
     int64_t in_proj_b_stride, int64_t in_proj_t_stride,
+    int64_t db_b_stride, int64_t db_t_stride,
     int64_t conv_slot_stride, int64_t conv_tap_stride,
     int64_t ssm_slot_stride, int64_t ssm_h_stride,
     int64_t out_b_stride, int64_t out_t_stride,
@@ -967,9 +970,6 @@ fused_gdp_decode_v2_ro_bf16_kernel(
     const int64_t q_dim = static_cast<int64_t>(num_heads) * 128;
     const int64_t k_total = static_cast<int64_t>(num_heads) * 384;
     const int64_t conv_dim = q_dim + k_total + static_cast<int64_t>(num_heads) * 192;
-    const int64_t gate_dim = static_cast<int64_t>(num_heads) * 64;
-    const int64_t decay_base = conv_dim + gate_dim;
-    const int64_t beta_base = decay_base + num_heads;
 
     // Preload static weights BEFORE PDL sync.
     int64_t c_conv = 0;
@@ -1101,8 +1101,8 @@ fused_gdp_decode_v2_ro_bf16_kernel(
     } else if (warp == 7) {
         if (lane < t_steps) {
             int t = lane;
-            const __nv_bfloat16* tok_in = in_proj_ptr + b * in_proj_b_stride + t * in_proj_t_stride;
-            __nv_bfloat16 dec_bf = tok_in[decay_base + h];
+            const __nv_bfloat16* tok_db = db_ptr + b * db_b_stride + t * db_t_stride;
+            __nv_bfloat16 dec_bf = tok_db[h];
             verify_decay_ptr[b * vdec_b_stride + t * vdec_t_stride + h] = dec_bf;
             float x = __bfloat162float(dec_bf) + dt_bias_val;
             float sp = (x <= 20.0f) ? log1pf(__expf(x)) : x;
@@ -1111,7 +1111,7 @@ fused_gdp_decode_v2_ro_bf16_kernel(
             s_alpha[t] = __expf(g);
             #pragma unroll
             for (int u = 0; u < 3; ++u) {
-                __nv_bfloat16 bet_bf = tok_in[beta_base + h * 3 + u];
+                __nv_bfloat16 bet_bf = tok_db[num_heads + h * 3 + u];
                 verify_beta_ptr[b * vbet_b_stride + t * vbet_t_stride + h * 3 + u] = bet_bf;
                 s_beta[t][u] = fast_sigmoid(__bfloat162float(bet_bf));
             }
@@ -1617,12 +1617,13 @@ void launch_gated_rms_norm_64_bf16(
 }
 
 void launch_fused_gdp_decode_bf16(
-    int64_t in_proj_ptr, int64_t conv_weight_ptr,
+    int64_t in_proj_ptr, int64_t db_ptr, int64_t conv_weight_ptr,
     int64_t a_log_ptr, int64_t dt_bias_ptr, int64_t o_norm_ptr,
     int64_t conv_state_ptr, int64_t state_pool_ptr,
     int64_t init_idx_ptr, int64_t out_idx_ptr, int64_t output_ptr,
     int64_t verify_qkv_ptr, int64_t verify_decay_ptr, int64_t verify_beta_ptr,
     int64_t in_proj_b_stride, int64_t in_proj_t_stride,
+    int64_t db_b_stride, int64_t db_t_stride,
     int64_t conv_slot_stride, int64_t conv_tap_stride,
     int64_t ssm_slot_stride, int64_t ssm_h_stride,
     int64_t out_b_stride, int64_t out_t_stride,
@@ -1662,6 +1663,7 @@ void launch_fused_gdp_decode_bf16(
                 &cfg,
                 fused_gdp_decode_v2_ro_bf16_kernel<TMAX, LB, NBG, L2>,
                 reinterpret_cast<const __nv_bfloat16*>(in_proj_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(db_ptr),
                 reinterpret_cast<const __nv_bfloat16*>(conv_weight_ptr),
                 reinterpret_cast<const float*>(a_log_ptr),
                 reinterpret_cast<const float*>(dt_bias_ptr),
@@ -1674,6 +1676,7 @@ void launch_fused_gdp_decode_bf16(
                 reinterpret_cast<__nv_bfloat16*>(verify_decay_ptr),
                 reinterpret_cast<__nv_bfloat16*>(verify_beta_ptr),
                 in_proj_b_stride, in_proj_t_stride,
+                db_b_stride, db_t_stride,
                 conv_slot_stride, conv_tap_stride,
                 ssm_slot_stride, ssm_h_stride,
                 out_b_stride, out_t_stride,
@@ -1712,6 +1715,7 @@ void launch_fused_gdp_decode_bf16(
             &cfg,
             fused_gdp_decode_bf16_kernel<BT, VP, RO, SV, LB, NBG, L2>,
             reinterpret_cast<const __nv_bfloat16*>(in_proj_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(db_ptr),
             reinterpret_cast<const __nv_bfloat16*>(conv_weight_ptr),
             reinterpret_cast<const float*>(a_log_ptr),
             reinterpret_cast<const float*>(dt_bias_ptr),
@@ -1725,6 +1729,7 @@ void launch_fused_gdp_decode_bf16(
             reinterpret_cast<__nv_bfloat16*>(verify_decay_ptr),
             reinterpret_cast<__nv_bfloat16*>(verify_beta_ptr),
             in_proj_b_stride, in_proj_t_stride,
+            db_b_stride, db_t_stride,
             conv_slot_stride, conv_tap_stride,
             ssm_slot_stride, ssm_h_stride,
             out_b_stride, out_t_stride,
@@ -1844,12 +1849,13 @@ void launch_gated_rms_norm_64_bf16(
     int64_t x_row_stride, int64_t gate_row_stride, int64_t out_row_stride,
     int64_t rows, int n_groups, double eps, bool norm_before_gate);
 void launch_fused_gdp_decode_bf16(
-    int64_t in_proj_ptr, int64_t conv_weight_ptr,
+    int64_t in_proj_ptr, int64_t db_ptr, int64_t conv_weight_ptr,
     int64_t a_log_ptr, int64_t dt_bias_ptr, int64_t o_norm_ptr,
     int64_t conv_state_ptr, int64_t state_pool_ptr,
     int64_t init_idx_ptr, int64_t out_idx_ptr, int64_t output_ptr,
     int64_t verify_qkv_ptr, int64_t verify_decay_ptr, int64_t verify_beta_ptr,
     int64_t in_proj_b_stride, int64_t in_proj_t_stride,
+    int64_t db_b_stride, int64_t db_t_stride,
     int64_t conv_slot_stride, int64_t conv_tap_stride,
     int64_t ssm_slot_stride, int64_t ssm_h_stride,
     int64_t out_b_stride, int64_t out_t_stride,
@@ -2818,6 +2824,7 @@ class PreparedFusedGdpDecode:
         init_indices: torch.Tensor,
         output: torch.Tensor,
         *,
+        decay_beta_in: torch.Tensor | None = None,
         out_indices: torch.Tensor | None = None,
         read_only_state: bool = False,
         verify_raw_qkv: torch.Tensor | None = None,
@@ -2842,9 +2849,31 @@ class PreparedFusedGdpDecode:
         num_u = 3
         conv_dim = num_heads * (k_dim + num_u * k_dim + num_u * v_dim)
         gate_dim = num_heads * v_dim
-        expected_in_proj = conv_dim + gate_dim + num_heads + num_u * num_heads
-        if in_proj_dim != expected_in_proj:
-            raise ValueError(f"Expected in_proj last dim {expected_in_proj}, got {in_proj_dim}")
+        if decay_beta_in is None:
+            expected_in_proj = conv_dim + gate_dim + num_heads + num_u * num_heads
+            if in_proj_dim != expected_in_proj:
+                raise ValueError(f"Expected in_proj last dim {expected_in_proj}, got {in_proj_dim}")
+            db_ptr = in_proj.data_ptr() + (conv_dim + gate_dim) * in_proj.element_size()
+            db_b_stride = in_proj.stride(0)
+            db_t_stride = in_proj.stride(1)
+        else:
+            expected_in_proj = conv_dim + gate_dim
+            if in_proj_dim != expected_in_proj:
+                raise ValueError(
+                    f"Expected split in_proj last dim {expected_in_proj}, got {in_proj_dim}"
+                )
+            if (
+                decay_beta_in.shape != (batch, t_steps, num_heads + num_u * num_heads)
+                or decay_beta_in.dtype != torch.bfloat16
+                or decay_beta_in.stride(2) != 1
+            ):
+                raise ValueError(
+                    f"Expected contiguous-last BF16 decay_beta_in [{batch}, {t_steps}, {num_heads + num_u * num_heads}], "
+                    f"got {tuple(decay_beta_in.shape)} ({decay_beta_in.dtype})"
+                )
+            db_ptr = decay_beta_in.data_ptr()
+            db_b_stride = decay_beta_in.stride(0)
+            db_t_stride = decay_beta_in.stride(1)
         if conv_weight.shape != (conv_dim, 4) or conv_weight.dtype != torch.bfloat16 or not conv_weight.is_contiguous():
             raise ValueError(f"Expected contiguous BF16 conv_weight [{conv_dim}, 4]")
         if conv_state.ndim != 3 or conv_state.shape[1:] != (3, conv_dim) or conv_state.dtype != torch.bfloat16 or conv_state.stride(2) != 1:
@@ -2888,11 +2917,12 @@ class PreparedFusedGdpDecode:
         major, minor = torch.cuda.get_device_capability(in_proj.device)
         self._ext = _load_gdp_cuda_ext(major, minor)
         self._keepalive = (
-            in_proj, conv_weight, a_log_f32, dt_bias_f32, o_norm, conv_state, state_pool,
+            in_proj, decay_beta_in, conv_weight, a_log_f32, dt_bias_f32, o_norm, conv_state, state_pool,
             init_indices, out_idx, output, verify_raw_qkv, verify_decay, verify_beta,
         )
         self._cuda_args = (
             in_proj.data_ptr(),
+            db_ptr,
             conv_weight.data_ptr(),
             a_log_f32.data_ptr(),
             dt_bias_f32.data_ptr(),
@@ -2907,6 +2937,8 @@ class PreparedFusedGdpDecode:
             0 if not save_verify else verify_beta.data_ptr(),
             in_proj.stride(0),
             in_proj.stride(1),
+            db_b_stride,
+            db_t_stride,
             conv_state.stride(0),
             conv_state.stride(1),
             state_pool.stride(0),

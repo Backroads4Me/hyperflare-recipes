@@ -69,6 +69,11 @@ def _cd_mxfp8_runner(device_index: int):
     return gemm_base._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
 
 
+@lru_cache(maxsize=8)
+def _cudnn_mxfp8_runner():
+    return gemm_base._cudnn_mm_mxfp8_runner()
+
+
 _BF16_BACKEND_CACHE: dict[tuple[int, int, int, int, torch.dtype], str] = {}
 _BF16_SM103_PLAN_CACHE: dict[tuple[int, int, int, int], tuple[str, object] | None] = {}
 _MXFP8_LL_TACTIC_CACHE: dict[tuple[int, int, int, int], object] = {}
@@ -127,7 +132,12 @@ def _select_sm103_low_m_bf16_plan(
             runner = _direct_bf16_runner(dev_idx)
             if not hasattr(runner, "supports_inputs") or runner.supports_inputs(inputs):
                 valid = set(runner.get_valid_tactics(inputs, None))
-                for cand in ((64, 1, 1), (96, 4, 1), (32, 2, 1), -1):
+                cands = (
+                    ((96, 4, 1), (64, 1, 1), (32, 2, 1), -1)
+                    if k < 4096
+                    else ((64, 1, 1), (96, 4, 1), (32, 2, 1), -1)
+                )
+                for cand in cands:
                     if cand == -1 or cand in valid:
                         plan = ("direct", cand)
                         if not torch.cuda.is_current_stream_capturing():
@@ -470,6 +480,13 @@ def run_linear_into(
                 _cd_mxfp8_runner(dev_idx)(
                     inputs=[xq, w_t, x_sf_flat, lw.scale, torch.bfloat16, out, workspace],
                     tactic=tactic,
+                )
+                return
+            major, _ = torch.cuda.get_device_capability(dev_idx)
+            if major >= 10:
+                _cudnn_mxfp8_runner()(
+                    inputs=[xq, w_t, x_sf_flat, lw.scale, torch.bfloat16, out, workspace],
+                    tactic=-1,
                 )
                 return
             _cd_mxfp8_runner(dev_idx)(

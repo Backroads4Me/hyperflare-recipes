@@ -410,6 +410,8 @@ class DecoderScratch:
     gdp_verify_raw_qkv: torch.Tensor | None = None
     gdp_verify_decay: torch.Tensor | None = None
     gdp_verify_beta: torch.Tensor | None = None
+    # Contiguous [rows, 4 * H_v] BF16 decay+beta buffer when GDP in_proj is MXFP8-split
+    gdp_in_db: torch.Tensor | None = None
 
     def zeroable_tensors(self) -> tuple[torch.Tensor, ...]:
         """Return mutable scratch tensors safe for ``export_zero_ranges`` (excluding persistent constants)."""
@@ -519,6 +521,11 @@ class DecoderScratch:
             dense_mid_sf=dense_mid_sf,
             gdp_in_proj=torch.empty(
                 (rows, conv_dim + gate_dim + 4 * config.gdp_n_v_heads), dtype=torch.bfloat16, device=device
+            ),
+            gdp_in_db=(
+                torch.empty((rows, 4 * config.gdp_n_v_heads), dtype=torch.bfloat16, device=device)
+                if mxfp8
+                else None
             ),
             gdp_q=gdp_q,
             gdp_k=gdp_k,
@@ -822,7 +829,9 @@ class PreparedNemoChonkDecoder:
                 )
             conn = blk.gdp.connection if blk.gdp is not None else blk.attention.connection
             norm = blk.gdp.norm if blk.gdp is not None else blk.attention.norm
-            quant1 = blk.attention is not None and blk.attention.wqkv.is_mxfp8
+            quant1 = (blk.attention is not None and blk.attention.wqkv.is_mxfp8) or (
+                blk.gdp is not None and blk.gdp.in_proj.is_mxfp8
+            )
             reads = dict(
                 read_logit1=conn.read_logit,
                 weight1=norm,
@@ -1135,11 +1144,25 @@ class PreparedNemoChonkDecoder:
             if blk.gdp is not None:
                 gdp_w = blk.gdp
                 gstate = pool.gdp_state(blk.spec.checkpoint_index)
-                qkv_slice = scratch.gdp_in_proj[:, :conv_dim]
-                gate_slice = scratch.gdp_in_proj[:, conv_dim : conv_dim + gate_dim]
-                decay_start = conv_dim + gate_dim
-                decay_slice = scratch.gdp_in_proj[:, decay_start : decay_start + cfg.gdp_n_v_heads]
-                beta_raw = scratch.gdp_in_proj[:, decay_start + cfg.gdp_n_v_heads :]
+                split_gdp_in = gdp_w.in_proj_db is not None
+                if split_gdp_in:
+                    if scratch.gdp_in_db is None:
+                        raise ValueError("Split MXFP8 GDP in_proj requires DecoderScratch.gdp_in_db")
+                    gdp_main_cols = conv_dim + gate_dim
+                    gdp_main_buf = scratch.gdp_in_proj.reshape(-1)[: rows * gdp_main_cols].view(
+                        rows, gdp_main_cols
+                    )
+                    qkv_slice = gdp_main_buf[:, :conv_dim]
+                    gate_slice = gdp_main_buf[:, conv_dim:]
+                    decay_slice = scratch.gdp_in_db[:, : cfg.gdp_n_v_heads]
+                    beta_raw = scratch.gdp_in_db[:, cfg.gdp_n_v_heads :]
+                else:
+                    gdp_main_buf = scratch.gdp_in_proj
+                    qkv_slice = scratch.gdp_in_proj[:, :conv_dim]
+                    gate_slice = scratch.gdp_in_proj[:, conv_dim : conv_dim + gate_dim]
+                    decay_start = conv_dim + gate_dim
+                    decay_slice = scratch.gdp_in_proj[:, decay_start : decay_start + cfg.gdp_n_v_heads]
+                    beta_raw = scratch.gdp_in_proj[:, decay_start + cfg.gdp_n_v_heads :]
                 if is_prefill:
                     assert metadata.gdp_cu_seqlens is not None
                     has_lb = cfg.gdp_decay_lower_bound is not None
@@ -1190,6 +1213,7 @@ class PreparedNemoChonkDecoder:
                     mixer_op = {
                         "type": "gdp",
                         "weights": gdp_w,
+                        "gdp_main_buf": gdp_main_buf,
                         "fused_decode": None,
                         "prep": gdp_prep,
                         "core": gdp_core,
@@ -1201,7 +1225,7 @@ class PreparedNemoChonkDecoder:
                     # and writes compact raw tuples for post-verify PreparedGdpStateAdvance.
                     ro = steps_per_req > 1
                     fused_gdp = PreparedFusedGdpDecode(
-                        scratch.gdp_in_proj.view(batch_size, steps_per_req, -1),
+                        gdp_main_buf.view(batch_size, steps_per_req, -1),
                         gdp_w.conv_weight,
                         gdp_w.a_log,
                         gdp_w.dt_bias,
@@ -1210,6 +1234,11 @@ class PreparedNemoChonkDecoder:
                         gstate.recurrent,
                         metadata.gdp_init_indices,
                         scratch.gdp_norm_out,
+                        decay_beta_in=(
+                            scratch.gdp_in_db.view(batch_size, steps_per_req, -1)
+                            if split_gdp_in
+                            else None
+                        ),
                         out_indices=metadata.gdp_out_indices if not ro else None,
                         read_only_state=ro,
                         verify_raw_qkv=(
@@ -1228,6 +1257,7 @@ class PreparedNemoChonkDecoder:
                     mixer_op = {
                         "type": "gdp",
                         "weights": gdp_w,
+                        "gdp_main_buf": gdp_main_buf,
                         "fused_decode": fused_gdp,
                     }
                 else:
@@ -1271,6 +1301,7 @@ class PreparedNemoChonkDecoder:
                     mixer_op = {
                         "type": "gdp",
                         "weights": gdp_w,
+                        "gdp_main_buf": gdp_main_buf,
                         "fused_decode": None,
                         "prep": gdp_prep,
                         "core": gdp_core,
@@ -1444,7 +1475,7 @@ class PreparedNemoChonkDecoder:
                         scratch.mix_out,
                         None,
                     )
-                    if rows == 1
+                    if rows == 1 and self.side_stream is None
                     else None
                 )
                 # Mid-block step: write mixer update + read post-mixer shared expert input (with optional MXFP8 quant).
@@ -1529,7 +1560,19 @@ class PreparedNemoChonkDecoder:
         ws = s.gemm_workspace
         if op["type"] == "gdp":
             w = op["weights"]
-            run_linear_into(s.mix_in, w.in_proj, s.gdp_in_proj, workspace=ws)
+            if w.in_proj_db is not None:
+                assert s.gdp_in_db is not None
+                run_linear_into(
+                    s.mix_in,
+                    w.in_proj,
+                    op["gdp_main_buf"],
+                    x_fp8=s.mix_in_q if w.in_proj.is_mxfp8 else None,
+                    x_sf=s.mix_in_sf if w.in_proj.is_mxfp8 else None,
+                    workspace=ws,
+                )
+                run_linear_into(s.mix_in, w.in_proj_db, s.gdp_in_db, workspace=ws)
+            else:
+                run_linear_into(s.mix_in, w.in_proj, s.gdp_in_proj, workspace=ws)
             if op["fused_decode"] is not None:
                 op["fused_decode"]()
             else:

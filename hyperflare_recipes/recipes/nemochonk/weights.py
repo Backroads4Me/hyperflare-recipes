@@ -14,7 +14,7 @@ packed MXFP4 on all 512-expert routed MoE layers.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -39,6 +39,7 @@ from .config import LayerSpec, ModelConfig
 
 ScaleCompression = Literal["csf", "none"]
 EmbeddingStorage = Literal["device", "ram"]
+DenseQuantization = Literal["checkpoint", "mxfp8", "mxfp8-gdp"]
 
 
 @dataclass(frozen=True)
@@ -64,12 +65,13 @@ class WideConnectionWeights:
 class GdpWeights:
     norm: torch.Tensor
     connection: WideConnectionWeights
-    in_proj: LinearWeight  # fused [Q + K + V + Gate + Decay + Beta, dim] BF16
+    in_proj: LinearWeight  # fused [Q + K + V + Gate (+ Decay + Beta), dim] BF16 or MXFP8 [Q + K + V + Gate, dim]
     conv_weight: torch.Tensor  # stacked [CONV_DIM, 4] BF16
     a_log: torch.Tensor  # float32 [H]
     dt_bias: torch.Tensor  # float32 [H]
     o_norm: torch.Tensor  # bf16 [H * 64]
     wo: LinearWeight  # [dim, H * 64] BF16
+    in_proj_db: LinearWeight | None = None  # separate [Decay + Beta, dim] BF16 when in_proj is MXFP8
 
 
 @dataclass(frozen=True)
@@ -186,6 +188,17 @@ def _quantize_mxfp8_linear(weight_bf16: torch.Tensor, qscale_f32: torch.Tensor) 
     return LinearWeight(weight=persistent_copy(w_q), scale=persistent_copy(sf))
 
 
+def _quantize_mxfp8_rtn(weight_bf16: torch.Tensor) -> LinearWeight:
+    """Quantize BF16 ``[N, K]`` weight into persistent Blackwell 128x4 swizzled MXFP8 (RTN UE8M0)."""
+    import flashinfer
+
+    wq, wsf = flashinfer.mxfp8_quantize(weight_bf16.contiguous(), is_sf_swizzled_layout=True)
+    return LinearWeight(
+        weight=persistent_copy(wq.contiguous()),
+        scale=persistent_copy(wsf.view(torch.uint8).flatten().contiguous()),
+    )
+
+
 class _ConsolidatedReader:
     """On-demand reader over Mistral's ``consolidated.safetensors.index.json``."""
 
@@ -216,15 +229,19 @@ class _ConsolidatedReader:
     def get_persistent(self, key: str) -> torch.Tensor:
         return persistent_copy(self.get(key).contiguous())
 
-    def get_linear(self, prefix: str) -> LinearWeight:
+    def get_linear(self, prefix: str, *, quantize_mxfp8: bool = False) -> LinearWeight:
         w = self.get(f"{prefix}.weight")
         qk = f"{prefix}.qscale_weight"
         if self.has(qk):
             qs = self.get(qk)
             return _quantize_mxfp8_linear(w, qs)
+        if quantize_mxfp8:
+            return _quantize_mxfp8_rtn(w)
         return LinearWeight(weight=persistent_copy(w.contiguous()), scale=None)
 
-    def get_fused_linear(self, prefixes: tuple[str, ...]) -> LinearWeight:
+    def get_fused_linear(
+        self, prefixes: tuple[str, ...], *, quantize_mxfp8: bool = False
+    ) -> LinearWeight:
         ws = [self.get(f"{p}.weight") for p in prefixes]
         has_q = [self.has(f"{p}.qscale_weight") for p in prefixes]
         if any(has_q):
@@ -232,6 +249,8 @@ class _ConsolidatedReader:
                 raise ValueError(f"Cannot fuse mixed quantized/BF16 projections: {prefixes}")
             qss = [self.get(f"{p}.qscale_weight") for p in prefixes]
             return _quantize_mxfp8_linear(torch.cat(ws, dim=0), torch.cat(qss, dim=0))
+        if quantize_mxfp8:
+            return _quantize_mxfp8_rtn(torch.cat(ws, dim=0))
         return LinearWeight(weight=persistent_copy(torch.cat(ws, dim=0).contiguous()), scale=None)
 
     def get_connection(self, prefix: str) -> WideConnectionWeights:
@@ -343,7 +362,13 @@ def _slice_mxfp8_rows(lw: LinearWeight, start_row: int, end_row: int) -> LinearW
     return LinearWeight(weight=lw.weight[start_row:end_row], scale=lw.scale[sf_start:sf_end])
 
 
-def _load_sparse_mqa(reader: _ConsolidatedReader, prefix: str, *, is_mtp: bool) -> SparseMqaWeights:
+def _load_sparse_mqa(
+    reader: _ConsolidatedReader,
+    prefix: str,
+    *,
+    is_mtp: bool,
+    quantize_mxfp8: bool = False,
+) -> SparseMqaWeights:
     attn = f"{prefix}.attention"
     q_has_qscale = reader.has(f"{attn}.wq.qscale_weight")
     idx_has_qscale = reader.has(f"{attn}.indexer.wk.qscale_weight")
@@ -352,7 +377,7 @@ def _load_sparse_mqa(reader: _ConsolidatedReader, prefix: str, *, is_mtp: bool) 
     # - full forward runs one GEMM instead of two (eliminating 12 tiny indexer_wk GEMVs),
     # - MTP cache_only slices [K; V; idx_k] as a single contiguous zero-copy view (14x smaller),
     # - existing wqkv and indexer_wk_weights fields remain zero-copy views with 0 extra HBM.
-    if not q_has_qscale and not idx_has_qscale:
+    if not q_has_qscale and not idx_has_qscale and not quantize_mxfp8:
         wq_t = reader.get(f"{attn}.wq.weight")
         wk_t = reader.get(f"{attn}.wk.weight")
         wv_t = reader.get(f"{attn}.wv.weight")
@@ -380,7 +405,9 @@ def _load_sparse_mqa(reader: _ConsolidatedReader, prefix: str, *, is_mtp: bool) 
         wq_t = reader.get(f"{attn}.wq.weight")
         q_rows = int(wq_t.shape[0])
         del wq_t
-        wqkv = reader.get_fused_linear((f"{attn}.wq", f"{attn}.wk", f"{attn}.wv"))
+        wqkv = reader.get_fused_linear(
+            (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv"), quantize_mxfp8=quantize_mxfp8
+        )
         idx_wk_w = reader.get_fused_linear((f"{attn}.indexer.wk", f"{attn}.indexer.weights_proj"))
         wqkv_idx_wk = None
         wkv_cache_only = (
@@ -394,10 +421,10 @@ def _load_sparse_mqa(reader: _ConsolidatedReader, prefix: str, *, is_mtp: bool) 
         norm=reader.get_persistent(f"{prefix}.attention_norm.weight"),
         connection=None if is_mtp else reader.get_connection(f"{prefix}.attention_connection"),
         wqkv=wqkv,
-        wo=reader.get_linear(f"{attn}.wo"),
+        wo=reader.get_linear(f"{attn}.wo", quantize_mxfp8=quantize_mxfp8),
         indexer_q_input_norm_w=reader.get_persistent(f"{attn}.indexer.q_input_norm.weight"),
         indexer_q_input_norm_b=reader.get_persistent(f"{attn}.indexer.q_input_norm.bias"),
-        indexer_wq_b=reader.get_linear(f"{attn}.indexer.wq_b"),
+        indexer_wq_b=reader.get_linear(f"{attn}.indexer.wq_b", quantize_mxfp8=quantize_mxfp8),
         indexer_wk_weights=idx_wk_w,
         indexer_k_norm_w=reader.get_persistent(f"{attn}.indexer.k_norm.weight"),
         indexer_k_norm_b=reader.get_persistent(f"{attn}.indexer.k_norm.bias"),
@@ -415,6 +442,7 @@ def _load_moe(
     *,
     is_mtp: bool,
     has_shortcut: bool,
+    quantize_mxfp8: bool = False,
 ) -> tuple[LatentMoEWeights, int, int]:
     w1, w2, c1, c2, sf1, sf2, raw_b, comp_b = reader.load_experts(
         prefix, config.num_experts, scale_compression
@@ -438,8 +466,8 @@ def _load_moe(
         w2_scale_mma=sf2,
         routed_expert_norm=reader.get_persistent(f"{prefix}.routed_expert_norm.weight"),
         routed_expert_up_proj=reader.get_linear(f"{prefix}.routed_expert_up_proj"),
-        shared_w1=reader.get_linear(f"{prefix}.shared_experts.w1"),
-        shared_w2=reader.get_linear(f"{prefix}.shared_experts.w2"),
+        shared_w1=reader.get_linear(f"{prefix}.shared_experts.w1", quantize_mxfp8=quantize_mxfp8),
+        shared_w2=reader.get_linear(f"{prefix}.shared_experts.w2", quantize_mxfp8=quantize_mxfp8),
     )
     return moe, raw_b, comp_b
 
@@ -527,14 +555,23 @@ def load_weights(
     embedding_storage: EmbeddingStorage = "device",
     vision: bool = False,
     vision_storage: EmbeddingStorage = "device",
+    dense_quantization: DenseQuantization = "checkpoint",
     mtp: bool = True,
     draft_head_mxfp8: bool = True,
     allocate_csf_scratch: bool = True,
     core_storage=None,
 ) -> ModelWeights:
     """Load NemoChonk Nano or Flash weights onto ``device`` (with optional host-RAM embeddings)."""
+    if dense_quantization not in ("checkpoint", "mxfp8", "mxfp8-gdp"):
+        raise ValueError(
+            f"Unsupported dense_quantization {dense_quantization!r}; expected 'checkpoint', 'mxfp8', or 'mxfp8-gdp'"
+        )
+    quant_dense = dense_quantization in ("mxfp8", "mxfp8-gdp")
+    quant_gdp = dense_quantization == "mxfp8-gdp"
     snap = Path(snapshot)
     config = ModelConfig.load(snap)
+    if quant_dense and not config.has_mxfp8_dense:
+        config = replace(config, has_mxfp8_dense=True)
     reader = _ConsolidatedReader(snap, device)
     try:
         # Load tok_embeddings either on GPU or in Grace mapped-host RAM (saves 2.75 GiB on Flash).
@@ -565,8 +602,8 @@ def load_weights(
                         dense_ffn=DenseFfnWeights(
                             norm=reader.get_persistent(f"{p}.ffn_norm.weight"),
                             connection=reader.get_connection(f"{p}.ffn_connection"),
-                            w1=reader.get_linear(f"{p}.ffn.ffn.w1"),
-                            w2=reader.get_linear(f"{p}.ffn.ffn.w2"),
+                            w1=reader.get_linear(f"{p}.ffn.ffn.w1", quantize_mxfp8=quant_dense),
+                            w2=reader.get_linear(f"{p}.ffn.ffn.w2", quantize_mxfp8=quant_dense),
                         ),
                     )
                 )
@@ -584,10 +621,21 @@ def load_weights(
                     ],
                     dim=0,
                 ).contiguous()
-                gdp_w = GdpWeights(
-                    norm=reader.get_persistent(f"{p}.attention_norm.weight"),
-                    connection=reader.get_connection(f"{p}.attention_connection"),
-                    in_proj=reader.get_fused_linear(
+                if quant_gdp:
+                    gdp_in_proj = reader.get_fused_linear(
+                        (
+                            f"{attn}.wq",
+                            f"{attn}.wk",
+                            f"{attn}.wv",
+                            f"{attn}.wo_gate",
+                        ),
+                        quantize_mxfp8=True,
+                    )
+                    gdp_in_db: LinearWeight | None = reader.get_fused_linear(
+                        (f"{attn}.w_decay", f"{attn}.w_beta")
+                    )
+                else:
+                    gdp_in_proj = reader.get_fused_linear(
                         (
                             f"{attn}.wq",
                             f"{attn}.wk",
@@ -596,7 +644,13 @@ def load_weights(
                             f"{attn}.w_decay",
                             f"{attn}.w_beta",
                         )
-                    ),
+                    )
+                    gdp_in_db = None
+                gdp_w = GdpWeights(
+                    norm=reader.get_persistent(f"{p}.attention_norm.weight"),
+                    connection=reader.get_connection(f"{p}.attention_connection"),
+                    in_proj=gdp_in_proj,
+                    in_proj_db=gdp_in_db,
                     conv_weight=persistent_copy(conv_w),
                     a_log=persistent_copy(reader.get(f"{attn}.decay.A_log").float().contiguous()),
                     dt_bias=persistent_copy(reader.get(f"{attn}.decay.dt_bias").float().contiguous()),
@@ -604,12 +658,18 @@ def load_weights(
                     wo=reader.get_linear(f"{attn}.wo"),
                 )
             else:
-                attn_w = _load_sparse_mqa(reader, p, is_mtp=False)
+                attn_w = _load_sparse_mqa(reader, p, is_mtp=False, quantize_mxfp8=quant_dense)
 
             moe_w: LatentMoEWeights | None = None
             if spec.has_moe:
                 moe_w, rb, cb = _load_moe(
-                    reader, p, config, scale_compression, is_mtp=False, has_shortcut=True
+                    reader,
+                    p,
+                    config,
+                    scale_compression,
+                    is_mtp=False,
+                    has_shortcut=True,
+                    quantize_mxfp8=quant_dense,
                 )
                 raw_scale_total += rb
                 comp_scale_total += cb
@@ -627,7 +687,7 @@ def load_weights(
 
         mtp_weights: MtpWeights | None = None
         if mtp and config.mtp_n_layers > 0:
-            mtp_attn = _load_sparse_mqa(reader, "mtp_layers.0", is_mtp=True)
+            mtp_attn = _load_sparse_mqa(reader, "mtp_layers.0", is_mtp=True, quantize_mxfp8=quant_dense)
             mtp_moe, rb, cb = _load_moe(
                 reader,
                 "mtp_layers.0",
@@ -635,13 +695,14 @@ def load_weights(
                 scale_compression,
                 is_mtp=True,
                 has_shortcut=config.mtp_shortcut_moe,
+                quantize_mxfp8=quant_dense,
             )
             raw_scale_total += rb
             comp_scale_total += cb
             mtp_weights = MtpWeights(
                 norm_e=reader.get_persistent("mtp_norm_e.weight"),
                 norm_h=reader.get_persistent("mtp_norm_h.weight"),
-                linear=reader.get_linear("mtp_linear"),
+                linear=reader.get_linear("mtp_linear", quantize_mxfp8=quant_dense),
                 attention=mtp_attn,
                 moe=mtp_moe,
                 norm=reader.get_persistent("mtp_norm.weight"),

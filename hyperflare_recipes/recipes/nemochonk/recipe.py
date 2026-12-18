@@ -77,6 +77,20 @@ class NemoChonkParameters(RecipeParameters):
         help="place Pixtral vision weights on GPU device memory or Grace mapped-host RAM (saves 3.16 GiB on Flash)",
         status_label=lambda v: f"vision {v}" if v != "auto" else None,
     )
+    dense_quantization: str = param(
+        "checkpoint",
+        flag="--dense-quantization",
+        choices=("checkpoint", "mxfp8", "mxfp8-gdp"),
+        group="quantization options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="checkpoint",
+        help=(
+            "dense projection precision: checkpoint (native BF16 on Flash, MXFP8 on Nano), "
+            "mxfp8 (quantize MQA, Dense FFN, Shared, and MTP dense projections to MXFP8), or "
+            "mxfp8-gdp (also quantize GDP q/k/v/gate input projections to MXFP8 while keeping decay/beta/wo BF16)"
+        ),
+        status_label=lambda v: f"dense {v}" if v != "checkpoint" else None,
+    )
 
 
 def prepare(
