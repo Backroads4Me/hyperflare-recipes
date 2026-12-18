@@ -251,6 +251,7 @@ class NemoChonkScratchArena:
                     + _align_up(_numel(swizzled_mxfp8_scale_shape(p_rows, q_dim)))
                     + _align_up(_numel(swizzled_mxfp8_scale_shape(p_rows, inter)))
                     + _align_up(_numel(swizzled_mxfp8_scale_shape(p_rows, config.hidden_dim)))
+                    + _align_up(_numel(swizzled_mxfp8_scale_shape(p_rows, gate_dim)))
                 )
             prefill_sf_limit = arena.mark()
 
@@ -274,6 +275,14 @@ class NemoChonkScratchArena:
             )
             gdp_raw_out = arena.alloc((p_rows, config.gdp_n_v_heads, 64), torch.bfloat16)
             gdp_norm_out = arena.alloc((p_rows, gate_dim), torch.bfloat16)
+            gdp_norm_out_q = (
+                arena.alloc((p_rows, gate_dim), torch.float8_e4m3fn) if mxfp8 else None
+            )
+            gdp_norm_out_sf = (
+                arena.alloc(swizzled_mxfp8_scale_shape(p_rows, gate_dim), torch.uint8)
+                if mxfp8
+                else None
+            )
             gdp_ws_raw = arena.alloc_bytes(_gdp_prefill_workspace_bytes(p_rows, config.gdp_n_v_heads))
             gdp_ws_box: list[torch.Tensor | None] = [gdp_ws_raw if arena._backing is not None else None]
 
@@ -427,6 +436,8 @@ class NemoChonkScratchArena:
                 gdp_beta_u=gdp_beta_u,
                 gdp_raw_out=gdp_raw_out,
                 gdp_norm_out=gdp_norm_out,
+                gdp_norm_out_q=gdp_norm_out_q,
+                gdp_norm_out_sf=gdp_norm_out_sf,
                 mqa_qkv=mqa_qkv,
                 mqa_attn_out=mqa_attn_out,
                 mqa_partial=p_mqa_partial,
@@ -744,6 +755,12 @@ class NemoChonkScratchArena:
         out["gdp_beta_u"] = arena.alloc((b, s, 3, config.gdp_n_v_heads), torch.bfloat16)
         out["gdp_raw_out"] = arena.alloc((b, s, config.gdp_n_v_heads, 64), torch.bfloat16)
         out["gdp_norm_out"] = arena.alloc((rows, gate_dim), torch.bfloat16)
+        out["gdp_norm_out_q"] = (
+            arena.alloc((rows, gate_dim), torch.float8_e4m3fn) if mxfp8 else None
+        )
+        out["gdp_norm_out_sf"] = (
+            arena.alloc(swizzled_mxfp8_scale_shape(rows, gate_dim), torch.uint8) if mxfp8 else None
+        )
         mqa_packed_cols = ((q_dim + 512 + 128 + config.dsa_n_heads + 15) // 16) * 16
         out["mqa_qkv_packed"] = (
             arena.alloc((rows, mqa_packed_cols), torch.bfloat16)
@@ -822,6 +839,7 @@ class NemoChonkScratchArena:
         mqa_attn_out_sf = opt_sf(full.mqa_attn_out_sf, cfg.n_heads * cfg.head_dim)
         shared_mid_sf = opt_sf(full.shared_mid_sf, cfg.expert_hidden_dim)
         dense_mid_sf = opt_sf(full.dense_mid_sf, cfg.hidden_dim)
+        gdp_norm_out_sf = opt_sf(full.gdp_norm_out_sf, cfg.gdp_n_v_heads * cfg.gdp_v_head_dim)
 
         splits = mqa_splits_for(rows)
         if splits > 1:
@@ -867,6 +885,8 @@ class NemoChonkScratchArena:
             gdp_beta_u=full.gdp_beta_u[:rows],
             gdp_raw_out=full.gdp_raw_out[:rows],
             gdp_norm_out=full.gdp_norm_out[:rows],
+            gdp_norm_out_q=opt_slice(full.gdp_norm_out_q),
+            gdp_norm_out_sf=gdp_norm_out_sf,
             mqa_qkv=full.mqa_qkv[:rows],
             mqa_attn_out=full.mqa_attn_out[:rows],
             mqa_partial=mqa_partial,
@@ -954,6 +974,8 @@ class NemoChonkScratchArena:
             gdp_beta_u=main["gdp_beta_u"],
             gdp_raw_out=main["gdp_raw_out"],
             gdp_norm_out=main["gdp_norm_out"],
+            gdp_norm_out_q=main["gdp_norm_out_q"],
+            gdp_norm_out_sf=main["gdp_norm_out_sf"],
             mqa_qkv=main["mqa_qkv"],
             mqa_attn_out=main["mqa_attn_out"],
             mqa_partial=mqa_partial,

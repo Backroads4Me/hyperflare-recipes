@@ -412,6 +412,9 @@ class DecoderScratch:
     gdp_verify_beta: torch.Tensor | None = None
     # Contiguous [rows, 4 * H_v] BF16 decay+beta buffer when GDP in_proj is MXFP8-split
     gdp_in_db: torch.Tensor | None = None
+    # Fused inline MXFP8 output buffers for GDP gated RMSNorm -> MXFP8 wo
+    gdp_norm_out_q: torch.Tensor | None = None
+    gdp_norm_out_sf: torch.Tensor | None = None
 
     def zeroable_tensors(self) -> tuple[torch.Tensor, ...]:
         """Return mutable scratch tensors safe for ``export_zero_ranges`` (excluding persistent constants)."""
@@ -533,6 +536,16 @@ class DecoderScratch:
             gdp_beta_u=gdp_beta_u,
             gdp_raw_out=gdp_raw_out,
             gdp_norm_out=torch.empty((rows, gate_dim), dtype=torch.bfloat16, device=device),
+            gdp_norm_out_q=(
+                torch.empty((rows, gate_dim), dtype=torch.float8_e4m3fn, device=device)
+                if mxfp8
+                else None
+            ),
+            gdp_norm_out_sf=(
+                torch.empty(swizzled_mxfp8_scale_shape(rows, gate_dim), dtype=torch.uint8, device=device)
+                if mxfp8
+                else None
+            ),
             mqa_qkv=torch.empty((rows, q_dim + 512), dtype=torch.bfloat16, device=device),
             mqa_attn_out=torch.empty((rows, config.n_heads, 256), dtype=torch.bfloat16, device=device),
             mqa_partial=mqa_partial,
@@ -679,8 +692,8 @@ class _PreparedLatentMoE:
                         2
                         if use_fused_finalize
                         and (
-                            (cfg.expert_latent_dim <= 768 and rows in (1, 6))
-                            or (cfg.expert_latent_dim >= 1536 and rows in (4, 6))
+                            (cfg.expert_latent_dim <= 768 and rows in (1, 6, 8))
+                            or (cfg.expert_latent_dim >= 1536 and rows in (4, 6, 8))
                         )
                         else 1
                     )
@@ -1163,6 +1176,11 @@ class PreparedNemoChonkDecoder:
                     decay_start = conv_dim + gate_dim
                     decay_slice = scratch.gdp_in_proj[:, decay_start : decay_start + cfg.gdp_n_v_heads]
                     beta_raw = scratch.gdp_in_proj[:, decay_start + cfg.gdp_n_v_heads :]
+                gdp_wo_mxfp8 = (
+                    gdp_w.wo.is_mxfp8
+                    and scratch.gdp_norm_out_q is not None
+                    and scratch.gdp_norm_out_sf is not None
+                )
                 if is_prefill:
                     assert metadata.gdp_cu_seqlens is not None
                     has_lb = cfg.gdp_decay_lower_bound is not None
@@ -1209,11 +1227,15 @@ class PreparedNemoChonkDecoder:
                         group_size=cfg.gdp_v_head_dim,
                         eps=cfg.norm_eps,
                         norm_before_gate=False,
+                        q_out=scratch.gdp_norm_out_q if gdp_wo_mxfp8 else None,
+                        scale_out=scratch.gdp_norm_out_sf if gdp_wo_mxfp8 else None,
+                        store_bf16=not gdp_wo_mxfp8,
                     )
                     mixer_op = {
                         "type": "gdp",
                         "weights": gdp_w,
                         "gdp_main_buf": gdp_main_buf,
+                        "wo_mxfp8": gdp_wo_mxfp8,
                         "fused_decode": None,
                         "prep": gdp_prep,
                         "core": gdp_core,
@@ -1253,11 +1275,15 @@ class PreparedNemoChonkDecoder:
                         lower_bound=cfg.gdp_decay_lower_bound,
                         eps=cfg.norm_eps,
                         norm_before_gate=False,
+                        q_out=scratch.gdp_norm_out_q if gdp_wo_mxfp8 else None,
+                        scale_out=scratch.gdp_norm_out_sf if gdp_wo_mxfp8 else None,
+                        store_bf16=not gdp_wo_mxfp8,
                     )
                     mixer_op = {
                         "type": "gdp",
                         "weights": gdp_w,
                         "gdp_main_buf": gdp_main_buf,
+                        "wo_mxfp8": gdp_wo_mxfp8,
                         "fused_decode": fused_gdp,
                     }
                 else:
@@ -1297,11 +1323,15 @@ class PreparedNemoChonkDecoder:
                         group_size=cfg.gdp_v_head_dim,
                         eps=cfg.norm_eps,
                         norm_before_gate=False,
+                        q_out=scratch.gdp_norm_out_q if gdp_wo_mxfp8 else None,
+                        scale_out=scratch.gdp_norm_out_sf if gdp_wo_mxfp8 else None,
+                        store_bf16=not gdp_wo_mxfp8,
                     )
                     mixer_op = {
                         "type": "gdp",
                         "weights": gdp_w,
                         "gdp_main_buf": gdp_main_buf,
+                        "wo_mxfp8": gdp_wo_mxfp8,
                         "fused_decode": None,
                         "prep": gdp_prep,
                         "core": gdp_core,
@@ -1582,7 +1612,14 @@ class PreparedNemoChonkDecoder:
             if fused_wo_step is not None:
                 fused_wo_step()
             else:
-                run_linear_into(s.gdp_norm_out, w.wo, s.mix_out, workspace=ws)
+                run_linear_into(
+                    s.gdp_norm_out,
+                    w.wo,
+                    s.mix_out,
+                    x_fp8=s.gdp_norm_out_q if op["wo_mxfp8"] else None,
+                    x_sf=s.gdp_norm_out_sf if op["wo_mxfp8"] else None,
+                    workspace=ws,
+                )
         else:
             w = op["weights"]
             if op["use_packed_qkv"]:

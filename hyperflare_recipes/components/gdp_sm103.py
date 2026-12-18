@@ -29,14 +29,16 @@ On SM103 (GB300):
 - Prefill recurrence (``Sm103GdpPrefill``) executes cuDNN's native Frost GDP engine
   (``cudnn.linear_attention.ops.gdp``) directly inside CUDA graphs.
 - Per-head gated RMSNorm (``PreparedGatedRmsNorm``) runs a packed 128-bit vectorized
-  CUDA C++ kernel with quarter-warp butterfly reductions.
+  CUDA C++ kernel with quarter-warp butterfly reductions and optional inline
+  Blackwell 128x4 swizzled MXFP8 quantization (``q_out``, ``scale_out``).
 - Single-step and speculative decode provide a 4-in-1 warp-specialized per-head
   CUDA C++ kernel (``PreparedFusedGdpDecode``) performing conv1d + SiLU, in-register
-  L2 normalization, beta/decay extraction, ``T_STEPS`` Householder recurrence, and
-  gated RMSNorm directly from ``in_proj`` to ``output``. With ``read_only_state=True``,
-  speculative verification reads ``conv_state`` and ``state_pool`` strictly read-only
-  and records compact raw inputs for single-launch multi-layer in-place commit via
-  ``PreparedGdpStateAdvance``.
+  L2 normalization, beta/decay extraction, ``T_STEPS`` Householder recurrence,
+  gated RMSNorm, and optional inline Blackwell 128x4 swizzled MXFP8 quantization
+  directly from ``in_proj`` to ``output`` / ``(q_out, scale_out)``. With
+  ``read_only_state=True``, speculative verification reads ``conv_state`` and
+  ``state_pool`` strictly read-only and records compact raw inputs for
+  single-launch multi-layer in-place commit via ``PreparedGdpStateAdvance``.
 """
 
 from __future__ import annotations
@@ -124,10 +126,10 @@ __device__ __forceinline__ uint2 pack_bf16x4(const float (&in)[4]) {
     return v;
 }
 
-__device__ __forceinline__ float warp8_reduce_sum(float val) {
-    val += __shfl_xor_sync(0xffffffffu, val, 4);
-    val += __shfl_xor_sync(0xffffffffu, val, 2);
-    val += __shfl_xor_sync(0xffffffffu, val, 1);
+__device__ __forceinline__ float warp8_reduce_sum(float val, unsigned mask = 0xffffffffu) {
+    val += __shfl_xor_sync(mask, val, 4);
+    val += __shfl_xor_sync(mask, val, 2);
+    val += __shfl_xor_sync(mask, val, 1);
     return val;
 }
 
@@ -138,6 +140,136 @@ __device__ __forceinline__ float warp32_reduce_sum(float val) {
     val += __shfl_xor_sync(0xffffffffu, val, 2);
     val += __shfl_xor_sync(0xffffffffu, val, 1);
     return val;
+}
+
+__device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint16_t out;
+    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(hi), "f"(lo));
+    return out;
+#else
+    return 0;
+#endif
+}
+
+__device__ __forceinline__ int64_t mxfp8_sf_offset(int64_t row, int64_t group, int64_t scale_cols) {
+    return (group & 3)
+        + (group >> 2) * 512
+        + (row & 31) * 16
+        + ((row & 127) >> 5) * 4
+        + (row >> 7) * 128 * scale_cols;
+}
+
+__device__ __forceinline__ int amax_to_ue8m0(float amax) {
+    int bits = __float_as_int(amax * (1.0f / 448.0f));
+    int exponent = (bits >> 23) & 0xFF;
+    int mantissa = bits & 0x7FFFFF;
+    int round_up = (mantissa != 0) && ((exponent != 0) || (mantissa > 0x400000));
+    return min(exponent + round_up, 254);
+}
+
+__device__ __forceinline__ void quantize_mxfp8_vec8(
+    const float (&y)[8],
+    uint8_t* __restrict__ q_ptr,
+    uint8_t* __restrict__ scale_ptr,
+    int64_t row,
+    int col0,
+    int width,
+    int scale_cols,
+    unsigned mask
+) {
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        amax = fmaxf(amax, fabsf(y[i]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+
+    int e8m0 = amax_to_ue8m0(amax);
+    float inv_scale = (e8m0 == 0) ? 0.0f : __int_as_float((254 - e8m0) << 23);
+
+    float qf[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qf[i] = fmaxf(fminf(y[i] * inv_scale, 448.0f), -448.0f);
+    }
+    uint16_t p0 = f32x2_to_e4m3x2(qf[0], qf[1]);
+    uint16_t p1 = f32x2_to_e4m3x2(qf[2], qf[3]);
+    uint16_t p2 = f32x2_to_e4m3x2(qf[4], qf[5]);
+    uint16_t p3 = f32x2_to_e4m3x2(qf[6], qf[7]);
+    uint2 packed;
+    packed.x = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    packed.y = static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16);
+    *reinterpret_cast<uint2*>(q_ptr + row * static_cast<int64_t>(width) + col0) = packed;
+
+    if ((threadIdx.x & 3) == 0) {
+        int64_t group = col0 >> 5;
+        scale_ptr[mxfp8_sf_offset(row, group, static_cast<int64_t>(scale_cols))] = static_cast<uint8_t>(e8m0);
+    }
+}
+
+__device__ __forceinline__ void quantize_mxfp8_halfwarp_vec2(
+    float y0,
+    float y1,
+    uint8_t* __restrict__ q_ptr,
+    uint8_t* __restrict__ scale_ptr,
+    int64_t row,
+    int64_t h,
+    int lane,
+    int num_heads,
+    int scale_cols
+) {
+    float amax = fmaxf(fabsf(y0), fabsf(y1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+
+    int e8m0 = amax_to_ue8m0(amax);
+    float inv_scale = (e8m0 == 0) ? 0.0f : __int_as_float((254 - e8m0) << 23);
+
+    float q0 = fmaxf(fminf(y0 * inv_scale, 448.0f), -448.0f);
+    float q1 = fmaxf(fminf(y1 * inv_scale, 448.0f), -448.0f);
+    uint16_t packed = f32x2_to_e4m3x2(q0, q1);
+    const int64_t width = static_cast<int64_t>(num_heads) * 64;
+    *reinterpret_cast<uint16_t*>(q_ptr + row * width + h * 64 + lane * 2) = packed;
+
+    if ((lane & 15) == 0) {
+        const int64_t sc = static_cast<int64_t>(scale_cols);
+        int64_t group = h * 2 + (lane >> 4);
+        scale_ptr[mxfp8_sf_offset(row, group, sc)] = static_cast<uint8_t>(e8m0);
+        if ((num_heads & 1) && h == num_heads - 1 && lane == 16) {
+            const int64_t gp = static_cast<int64_t>(num_heads) * 2;
+            scale_ptr[mxfp8_sf_offset(row, gp, sc)] = 0;
+            scale_ptr[mxfp8_sf_offset(row, gp + 1, sc)] = 0;
+        }
+    }
+}
+
+__device__ __forceinline__ void zero_padded_mxfp8_scales_head(
+    uint8_t* __restrict__ scale_ptr,
+    int64_t total_rows,
+    int64_t pad_rows,
+    int64_t h,
+    int lane,
+    int num_heads,
+    int scale_cols
+) {
+    const int64_t g0 = h * 2;
+    const int64_t g1 = g0 + 1;
+    const int64_t sc = static_cast<int64_t>(scale_cols);
+    const bool odd_tail = ((num_heads & 1) != 0) && (h == num_heads - 1);
+    const int64_t gp = static_cast<int64_t>(num_heads) * 2;
+    #pragma unroll 1
+    for (int64_t r = total_rows + lane; r < pad_rows; r += 32) {
+        scale_ptr[mxfp8_sf_offset(r, g0, sc)] = 0;
+        scale_ptr[mxfp8_sf_offset(r, g1, sc)] = 0;
+        if (odd_tail) {
+            scale_ptr[mxfp8_sf_offset(r, gp, sc)] = 0;
+            scale_ptr[mxfp8_sf_offset(r, gp + 1, sc)] = 0;
+        }
+    }
 }
 
 __device__ __forceinline__ int find_seq_idx(const int32_t* cu_seqlens, int num_seqs, int64_t tok) {
@@ -498,19 +630,26 @@ gdp_prefill_save_conv_state_bf16_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 2: CTA-packed per-head Mamba-2 gated RMSNorm (group_size = 64).
+// Kernel 2: CTA-packed per-head Mamba-2 gated RMSNorm (group_size = 64)
+// with optional inline Blackwell 128x4 swizzled MXFP8 quantization.
+// Each 64-element group is owned by 8 lanes (lane8 = 0..7, 8 elems/lane),
+// so lanes 0..3 form MXFP8 block 2*group and lanes 4..7 form block 2*group+1.
 // ---------------------------------------------------------------------------
-template <bool NORM_BEFORE_GATE>
+template <bool NORM_BEFORE_GATE, bool STORE_BF16, bool QUANT_OUT>
 __global__ void gated_rms_norm_64_bf16_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,
     const __nv_bfloat16* __restrict__ gate_ptr,
     const __nv_bfloat16* __restrict__ weight_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
+    uint8_t* __restrict__ q_out_ptr,
+    uint8_t* __restrict__ scale_out_ptr,
     int64_t x_row_stride,
     int64_t gate_row_stride,
     int64_t out_row_stride,
     int64_t rows,
+    int64_t grid_rows,
     int n_groups,
+    int scale_cols,
     int rows_per_cta,
     float eps
 ) {
@@ -518,9 +657,12 @@ __global__ void gated_rms_norm_64_bf16_kernel(
     const int lane8 = threadIdx.x & 7;
     const bool active = (group < n_groups);
     const int ch0 = (group << 6) + (lane8 << 3);
+    const int width = n_groups << 6;
+    const int64_t r_start = static_cast<int64_t>(blockIdx.x) * rows_per_cta;
+    const int64_t r_end = min(r_start + rows_per_cta, grid_rows);
 
     float w[8];
-    if (active) {
+    if (active && r_start < rows) {
         uint4 wv = __ldg(reinterpret_cast<const uint4*>(weight_ptr + ch0));
         unpack_bf16x8(wv, w);
     }
@@ -530,9 +672,24 @@ __global__ void gated_rms_norm_64_bf16_kernel(
 #endif
 
     if (active) {
-        const int64_t r_start = static_cast<int64_t>(blockIdx.x) * rows_per_cta;
-        const int64_t r_end = min(r_start + rows_per_cta, rows);
+        const unsigned active_mask = __activemask();
+        const bool odd_tail = ((n_groups & 1) != 0) && (group == n_groups - 1) && (lane8 == 4);
+        const int64_t gp = static_cast<int64_t>(n_groups) * 2;
+        const int64_t sc = static_cast<int64_t>(scale_cols);
         for (int64_t r = r_start; r < r_end; ++r) {
+            if constexpr (QUANT_OUT) {
+                if (r >= rows) {
+                    if ((lane8 & 3) == 0) {
+                        int64_t mxfp8_group = ch0 >> 5;
+                        scale_out_ptr[mxfp8_sf_offset(r, mxfp8_group, sc)] = 0;
+                        if (odd_tail) {
+                            scale_out_ptr[mxfp8_sf_offset(r, gp, sc)] = 0;
+                            scale_out_ptr[mxfp8_sf_offset(r, gp + 1, sc)] = 0;
+                        }
+                    }
+                    continue;
+                }
+            }
             float x[8], g[8];
             load_bf16x8(x_ptr + r * x_row_stride + ch0, x);
             load_bf16x8(gate_ptr + r * gate_row_stride + ch0, g);
@@ -541,7 +698,7 @@ __global__ void gated_rms_norm_64_bf16_kernel(
                 float sq = 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) sq = fmaf(x[i], x[i], sq);
-                float inv_rms = rsqrtf(warp8_reduce_sum(sq) * (1.0f / 64.0f) + eps);
+                float inv_rms = rsqrtf(warp8_reduce_sum(sq, active_mask) * (1.0f / 64.0f) + eps);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     out[i] = x[i] * inv_rms * w[i] * (g[i] * fast_sigmoid(g[i]));
@@ -555,13 +712,35 @@ __global__ void gated_rms_norm_64_bf16_kernel(
                     gx[i] = v;
                     sq = fmaf(v, v, sq);
                 }
-                float inv_rms = rsqrtf(warp8_reduce_sum(sq) * (1.0f / 64.0f) + eps);
+                float inv_rms = rsqrtf(warp8_reduce_sum(sq, active_mask) * (1.0f / 64.0f) + eps);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     out[i] = gx[i] * inv_rms * w[i];
                 }
             }
-            store_bf16x8(out_ptr + r * out_row_stride + ch0, out);
+            if constexpr (QUANT_OUT) {
+                uint4 packed;
+                __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&packed);
+                float q_in[8];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __nv_bfloat162 b2 = __floats2bfloat162_rn(out[2 * i + 0], out[2 * i + 1]);
+                    p[i] = b2;
+                    float2 f2 = __bfloat1622float2(b2);
+                    q_in[2 * i + 0] = f2.x;
+                    q_in[2 * i + 1] = f2.y;
+                }
+                if constexpr (STORE_BF16) {
+                    *reinterpret_cast<uint4*>(out_ptr + r * out_row_stride + ch0) = packed;
+                }
+                quantize_mxfp8_vec8(q_in, q_out_ptr, scale_out_ptr, r, ch0, width, scale_cols, active_mask);
+                if (odd_tail) {
+                    scale_out_ptr[mxfp8_sf_offset(r, gp, sc)] = 0;
+                    scale_out_ptr[mxfp8_sf_offset(r, gp + 1, sc)] = 0;
+                }
+            } else if constexpr (STORE_BF16) {
+                store_bf16x8(out_ptr + r * out_row_stride + ch0, out);
+            }
         }
     }
 
@@ -579,7 +758,7 @@ __global__ void gated_rms_norm_64_bf16_kernel(
 // Warp  0:    Single-warp gated RMSNorm across V=64 (0 extra barriers).
 // ---------------------------------------------------------------------------
 template <int BLOCK_THREADS, int V_PER_THREAD, bool READ_ONLY_STATE, bool SAVE_VERIFY,
-          bool HAS_LOWER_BOUND, bool NORM_BEFORE_GATE, bool USE_QK_L2NORM>
+          bool HAS_LOWER_BOUND, bool NORM_BEFORE_GATE, bool USE_QK_L2NORM, bool QUANT_OUT>
 __global__ void __launch_bounds__(BLOCK_THREADS)
 fused_gdp_decode_bf16_kernel(
     const __nv_bfloat16* __restrict__ in_proj_ptr,
@@ -593,6 +772,8 @@ fused_gdp_decode_bf16_kernel(
     const int32_t* __restrict__ init_idx_ptr,
     const int32_t* __restrict__ out_idx_ptr,
     __nv_bfloat16* __restrict__ output_ptr,
+    uint8_t* __restrict__ q_out_ptr,
+    uint8_t* __restrict__ scale_out_ptr,
     __nv_bfloat16* __restrict__ verify_qkv_ptr,
     __nv_bfloat16* __restrict__ verify_decay_ptr,
     __nv_bfloat16* __restrict__ verify_beta_ptr,
@@ -614,9 +795,11 @@ fused_gdp_decode_bf16_kernel(
     int64_t vbet_t_stride,
     int t_steps,
     int num_heads,
+    int scale_cols,
     float scale,
     float lower_bound,
-    float eps
+    float eps,
+    bool store_bf16
 ) {
     const int64_t h = static_cast<int64_t>(blockIdx.x);
     const int64_t b = static_cast<int64_t>(blockIdx.y);
@@ -683,8 +866,35 @@ fused_gdp_decode_bf16_kernel(
     if (init_slot < 0) {
         if (warp == 0) {
             __nv_bfloat162 z2 = __floats2bfloat162_rn(0.0f, 0.0f);
+            const int64_t width = static_cast<int64_t>(num_heads) * 64;
+            const int64_t sc = static_cast<int64_t>(scale_cols);
             for (int t = 0; t < t_steps; ++t) {
-                *reinterpret_cast<__nv_bfloat162*>(output_ptr + b * out_b_stride + t * out_t_stride + h * 64 + lane * 2) = z2;
+                if (store_bf16) {
+                    *reinterpret_cast<__nv_bfloat162*>(
+                        output_ptr + b * out_b_stride + t * out_t_stride + h * 64 + lane * 2
+                    ) = z2;
+                }
+                if constexpr (QUANT_OUT) {
+                    int64_t row = b * static_cast<int64_t>(t_steps) + t;
+                    *reinterpret_cast<uint16_t*>(q_out_ptr + row * width + h * 64 + lane * 2) = 0u;
+                    if ((lane & 15) == 0) {
+                        int64_t group = h * 2 + (lane >> 4);
+                        scale_out_ptr[mxfp8_sf_offset(row, group, sc)] = 0;
+                        if ((num_heads & 1) && h == num_heads - 1 && lane == 16) {
+                            const int64_t gp = static_cast<int64_t>(num_heads) * 2;
+                            scale_out_ptr[mxfp8_sf_offset(row, gp, sc)] = 0;
+                            scale_out_ptr[mxfp8_sf_offset(row, gp + 1, sc)] = 0;
+                        }
+                    }
+                }
+            }
+        } else if constexpr (QUANT_OUT) {
+            if (b == 0 && warp == 1) {
+                const int64_t total_rows = static_cast<int64_t>(gridDim.y) * t_steps;
+                const int64_t pad_rows = ((total_rows + 127) / 128) * 128;
+                zero_padded_mxfp8_scales_head(
+                    scale_out_ptr, total_rows, pad_rows, h, lane, num_heads, scale_cols
+                );
             }
         }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -889,9 +1099,19 @@ fused_gdp_decode_bf16_kernel(
                 y0 *= sg2.x;
                 y1 *= sg2.y;
             }
-            *reinterpret_cast<__nv_bfloat162*>(
-                output_ptr + b * out_b_stride + t * out_t_stride + h * 64 + lane * 2
-            ) = __floats2bfloat162_rn(y0, y1);
+            __nv_bfloat162 b2 = __floats2bfloat162_rn(y0, y1);
+            if (store_bf16) {
+                *reinterpret_cast<__nv_bfloat162*>(
+                    output_ptr + b * out_b_stride + t * out_t_stride + h * 64 + lane * 2
+                ) = b2;
+            }
+            if constexpr (QUANT_OUT) {
+                float2 bf = __bfloat1622float2(b2);
+                int64_t row = b * static_cast<int64_t>(t_steps) + t;
+                quantize_mxfp8_halfwarp_vec2(
+                    bf.x, bf.y, q_out_ptr, scale_out_ptr, row, h, lane, num_heads, scale_cols
+                );
+            }
         }
     }
 
@@ -920,6 +1140,16 @@ fused_gdp_decode_bf16_kernel(
         }
     }
 
+    if constexpr (QUANT_OUT) {
+        if (b == 0 && warp == 7) {
+            const int64_t total_rows = static_cast<int64_t>(gridDim.y) * t_steps;
+            const int64_t pad_rows = ((total_rows + 127) / 128) * 128;
+            zero_padded_mxfp8_scales_head(
+                scale_out_ptr, total_rows, pad_rows, h, lane, num_heads, scale_cols
+            );
+        }
+    }
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -933,8 +1163,8 @@ fused_gdp_decode_bf16_kernel(
 // runs T parallel gated RMSNorm warps after barrier #2 (2 barriers total
 // instead of 2*T).
 // ---------------------------------------------------------------------------
-template <int T_MAX, bool HAS_LOWER_BOUND, bool NORM_BEFORE_GATE, bool USE_QK_L2NORM>
-__global__ void __launch_bounds__(512)
+template <int T_MAX, bool HAS_LOWER_BOUND, bool NORM_BEFORE_GATE, bool USE_QK_L2NORM, bool QUANT_OUT>
+__global__ void __launch_bounds__(512, 1)
 fused_gdp_decode_v2_ro_bf16_kernel(
     const __nv_bfloat16* __restrict__ in_proj_ptr,
     const __nv_bfloat16* __restrict__ db_ptr,
@@ -946,6 +1176,8 @@ fused_gdp_decode_v2_ro_bf16_kernel(
     const float* __restrict__ state_pool_ptr,
     const int32_t* __restrict__ init_idx_ptr,
     __nv_bfloat16* __restrict__ output_ptr,
+    uint8_t* __restrict__ q_out_ptr,
+    uint8_t* __restrict__ scale_out_ptr,
     __nv_bfloat16* __restrict__ verify_qkv_ptr,
     __nv_bfloat16* __restrict__ verify_decay_ptr,
     __nv_bfloat16* __restrict__ verify_beta_ptr,
@@ -957,7 +1189,8 @@ fused_gdp_decode_v2_ro_bf16_kernel(
     int64_t vqkv_b_stride, int64_t vqkv_t_stride,
     int64_t vdec_b_stride, int64_t vdec_t_stride,
     int64_t vbet_b_stride, int64_t vbet_t_stride,
-    int t_steps, int num_heads, float scale, float lower_bound, float eps
+    int t_steps, int num_heads, int scale_cols, float scale, float lower_bound, float eps,
+    bool store_bf16
 ) {
     const int64_t h = static_cast<int64_t>(blockIdx.x);
     const int64_t b = static_cast<int64_t>(blockIdx.y);
@@ -1023,9 +1256,34 @@ fused_gdp_decode_v2_ro_bf16_kernel(
     const int64_t init_slot = static_cast<int64_t>(init_idx_ptr[b]);
     if (init_slot < 0) {
         if (warp < t_steps) {
-            *reinterpret_cast<__nv_bfloat162*>(
-                output_ptr + b * out_b_stride + warp * out_t_stride + h * 64 + lane * 2
-            ) = __floats2bfloat162_rn(0.0f, 0.0f);
+            if (store_bf16) {
+                *reinterpret_cast<__nv_bfloat162*>(
+                    output_ptr + b * out_b_stride + warp * out_t_stride + h * 64 + lane * 2
+                ) = __floats2bfloat162_rn(0.0f, 0.0f);
+            }
+            if constexpr (QUANT_OUT) {
+                const int64_t width = static_cast<int64_t>(num_heads) * 64;
+                const int64_t sc = static_cast<int64_t>(scale_cols);
+                int64_t row = b * static_cast<int64_t>(t_steps) + warp;
+                *reinterpret_cast<uint16_t*>(q_out_ptr + row * width + h * 64 + lane * 2) = 0u;
+                if ((lane & 15) == 0) {
+                    int64_t group = h * 2 + (lane >> 4);
+                    scale_out_ptr[mxfp8_sf_offset(row, group, sc)] = 0;
+                    if ((num_heads & 1) && h == num_heads - 1 && lane == 16) {
+                        const int64_t gp = static_cast<int64_t>(num_heads) * 2;
+                        scale_out_ptr[mxfp8_sf_offset(row, gp, sc)] = 0;
+                        scale_out_ptr[mxfp8_sf_offset(row, gp + 1, sc)] = 0;
+                    }
+                }
+            }
+        } else if constexpr (QUANT_OUT) {
+            if (b == 0 && warp == 8) {
+                const int64_t total_rows = static_cast<int64_t>(gridDim.y) * t_steps;
+                const int64_t pad_rows = ((total_rows + 127) / 128) * 128;
+                zero_padded_mxfp8_scales_head(
+                    scale_out_ptr, total_rows, pad_rows, h, lane, num_heads, scale_cols
+                );
+            }
         }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
         cudaTriggerProgrammaticLaunchCompletion();
@@ -1196,9 +1454,27 @@ fused_gdp_decode_v2_ro_bf16_kernel(
             y0 *= sg2.x;
             y1 *= sg2.y;
         }
-        *reinterpret_cast<__nv_bfloat162*>(
-            output_ptr + b * out_b_stride + t * out_t_stride + h * 64 + lane * 2
-        ) = __floats2bfloat162_rn(y0, y1);
+        __nv_bfloat162 b2 = __floats2bfloat162_rn(y0, y1);
+        if (store_bf16) {
+            *reinterpret_cast<__nv_bfloat162*>(
+                output_ptr + b * out_b_stride + t * out_t_stride + h * 64 + lane * 2
+            ) = b2;
+        }
+        if constexpr (QUANT_OUT) {
+            float2 bf = __bfloat1622float2(b2);
+            int64_t row = b * static_cast<int64_t>(t_steps) + t;
+            quantize_mxfp8_halfwarp_vec2(
+                bf.x, bf.y, q_out_ptr, scale_out_ptr, row, h, lane, num_heads, scale_cols
+            );
+        }
+    } else if constexpr (QUANT_OUT) {
+        if (b == 0 && warp == 8) {
+            const int64_t total_rows = static_cast<int64_t>(gridDim.y) * t_steps;
+            const int64_t pad_rows = ((total_rows + 127) / 128) * 128;
+            zero_padded_mxfp8_scales_head(
+                scale_out_ptr, total_rows, pad_rows, h, lane, num_heads, scale_cols
+            );
+        }
     }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -1571,12 +1847,16 @@ void launch_gdp_prefill_prep_bf16(
 
 void launch_gated_rms_norm_64_bf16(
     int64_t x_ptr, int64_t gate_ptr, int64_t weight_ptr, int64_t out_ptr,
+    int64_t q_out_ptr, int64_t scale_out_ptr,
     int64_t x_row_stride, int64_t gate_row_stride, int64_t out_row_stride,
-    int64_t rows, int n_groups, double eps, bool norm_before_gate
+    int64_t rows, int n_groups, int scale_cols, double eps,
+    bool norm_before_gate, bool store_bf16, bool quant_out
 ) {
+    if (rows <= 0) return;
     int block_threads = ((n_groups * 8 + 31) / 32) * 32;
-    int rows_per_cta = (rows >= 256) ? 4 : 1;
-    int64_t grid_x = (rows + rows_per_cta - 1) / rows_per_cta;
+    int64_t grid_rows = quant_out ? (((rows + 127) / 128) * 128) : rows;
+    int rows_per_cta = (grid_rows >= 256) ? 4 : 1;
+    int64_t grid_x = (grid_rows + rows_per_cta - 1) / rows_per_cta;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
 
     cudaLaunchAttribute attr[1];
@@ -1591,29 +1871,32 @@ void launch_gated_rms_norm_64_bf16(
     cfg.attrs = attr;
     cfg.numAttrs = 1;
 
-    cudaError_t err;
-    if (norm_before_gate) {
-        err = cudaLaunchKernelEx(
-            &cfg, gated_rms_norm_64_bf16_kernel<true>,
+    auto dispatch = [&](auto nbg_tag, auto sb_tag, auto q_tag) {
+        constexpr bool NBG = decltype(nbg_tag)::value;
+        constexpr bool SB = decltype(sb_tag)::value;
+        constexpr bool Q = decltype(q_tag)::value;
+        cudaError_t err = cudaLaunchKernelEx(
+            &cfg, gated_rms_norm_64_bf16_kernel<NBG, SB, Q>,
             reinterpret_cast<const __nv_bfloat16*>(x_ptr),
             reinterpret_cast<const __nv_bfloat16*>(gate_ptr),
             reinterpret_cast<const __nv_bfloat16*>(weight_ptr),
             reinterpret_cast<__nv_bfloat16*>(out_ptr),
+            reinterpret_cast<uint8_t*>(q_out_ptr),
+            reinterpret_cast<uint8_t*>(scale_out_ptr),
             x_row_stride, gate_row_stride, out_row_stride,
-            rows, n_groups, rows_per_cta, static_cast<float>(eps)
+            rows, grid_rows, n_groups, scale_cols, rows_per_cta, static_cast<float>(eps)
         );
-    } else {
-        err = cudaLaunchKernelEx(
-            &cfg, gated_rms_norm_64_bf16_kernel<false>,
-            reinterpret_cast<const __nv_bfloat16*>(x_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(gate_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(weight_ptr),
-            reinterpret_cast<__nv_bfloat16*>(out_ptr),
-            x_row_stride, gate_row_stride, out_row_stride,
-            rows, n_groups, rows_per_cta, static_cast<float>(eps)
-        );
-    }
-    TORCH_CHECK(err == cudaSuccess, "gated_rms_norm_64_bf16_kernel launch failed: ", cudaGetErrorString(err));
+        TORCH_CHECK(err == cudaSuccess, "gated_rms_norm_64_bf16_kernel launch failed: ", cudaGetErrorString(err));
+    };
+
+    auto d_mode = [&](auto nbg_tag) {
+        if (store_bf16 && !quant_out) dispatch(nbg_tag, std::true_type{}, std::false_type{});
+        else if (store_bf16 && quant_out) dispatch(nbg_tag, std::true_type{}, std::true_type{});
+        else dispatch(nbg_tag, std::false_type{}, std::true_type{});
+    };
+
+    if (norm_before_gate) d_mode(std::true_type{});
+    else d_mode(std::false_type{});
 }
 
 void launch_fused_gdp_decode_bf16(
@@ -1621,6 +1904,7 @@ void launch_fused_gdp_decode_bf16(
     int64_t a_log_ptr, int64_t dt_bias_ptr, int64_t o_norm_ptr,
     int64_t conv_state_ptr, int64_t state_pool_ptr,
     int64_t init_idx_ptr, int64_t out_idx_ptr, int64_t output_ptr,
+    int64_t q_out_ptr, int64_t scale_out_ptr,
     int64_t verify_qkv_ptr, int64_t verify_decay_ptr, int64_t verify_beta_ptr,
     int64_t in_proj_b_stride, int64_t in_proj_t_stride,
     int64_t db_b_stride, int64_t db_t_stride,
@@ -1630,11 +1914,13 @@ void launch_fused_gdp_decode_bf16(
     int64_t vqkv_b_stride, int64_t vqkv_t_stride,
     int64_t vdec_b_stride, int64_t vdec_t_stride,
     int64_t vbet_b_stride, int64_t vbet_t_stride,
-    int batch, int t_steps, int num_heads,
+    int batch, int t_steps, int num_heads, int scale_cols,
     double scale, double lower_bound, double eps,
     bool read_only_state, bool save_verify, bool has_lower_bound,
-    bool norm_before_gate, bool use_qk_l2norm
+    bool norm_before_gate, bool use_qk_l2norm,
+    bool store_bf16, bool quant_out
 ) {
+    if (batch <= 0 || t_steps <= 0 || num_heads <= 0) return;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
 
     // Small grids (<= 152 CTAs, e.g. B=1..3) use 512 threads (V_PER_THREAD=1) for minimum
@@ -1654,14 +1940,15 @@ void launch_fused_gdp_decode_bf16(
 
     // Fast 2-barrier multi-step read-only speculative verify path (2 <= t_steps <= 8, 512 threads).
     if (use_512 && read_only_state && save_verify && t_steps >= 2 && t_steps <= 8) {
-        auto dispatch_v2 = [&](auto tmax_tag, auto lb_tag, auto nbg_tag, auto l2_tag) {
+        auto dispatch_v2 = [&](auto tmax_tag, auto lb_tag, auto nbg_tag, auto l2_tag, auto q_tag) {
             constexpr int TMAX = decltype(tmax_tag)::value;
             constexpr bool LB = decltype(lb_tag)::value;
             constexpr bool NBG = decltype(nbg_tag)::value;
             constexpr bool L2 = decltype(l2_tag)::value;
+            constexpr bool Q = decltype(q_tag)::value;
             cudaError_t err = cudaLaunchKernelEx(
                 &cfg,
-                fused_gdp_decode_v2_ro_bf16_kernel<TMAX, LB, NBG, L2>,
+                fused_gdp_decode_v2_ro_bf16_kernel<TMAX, LB, NBG, L2, Q>,
                 reinterpret_cast<const __nv_bfloat16*>(in_proj_ptr),
                 reinterpret_cast<const __nv_bfloat16*>(db_ptr),
                 reinterpret_cast<const __nv_bfloat16*>(conv_weight_ptr),
@@ -1672,6 +1959,8 @@ void launch_fused_gdp_decode_bf16(
                 reinterpret_cast<const float*>(state_pool_ptr),
                 reinterpret_cast<const int32_t*>(init_idx_ptr),
                 reinterpret_cast<__nv_bfloat16*>(output_ptr),
+                reinterpret_cast<uint8_t*>(q_out_ptr),
+                reinterpret_cast<uint8_t*>(scale_out_ptr),
                 reinterpret_cast<__nv_bfloat16*>(verify_qkv_ptr),
                 reinterpret_cast<__nv_bfloat16*>(verify_decay_ptr),
                 reinterpret_cast<__nv_bfloat16*>(verify_beta_ptr),
@@ -1683,14 +1972,19 @@ void launch_fused_gdp_decode_bf16(
                 vqkv_b_stride, vqkv_t_stride,
                 vdec_b_stride, vdec_t_stride,
                 vbet_b_stride, vbet_t_stride,
-                t_steps, num_heads,
-                static_cast<float>(scale), static_cast<float>(lower_bound), static_cast<float>(eps)
+                t_steps, num_heads, scale_cols,
+                static_cast<float>(scale), static_cast<float>(lower_bound), static_cast<float>(eps),
+                store_bf16
             );
             TORCH_CHECK(err == cudaSuccess, "fused_gdp_decode_v2_ro_bf16_kernel launch failed: ", cudaGetErrorString(err));
         };
+        auto d_v2_q = [&](auto tmax_tag, auto lb_tag, auto nbg_tag, auto l2_tag) {
+            if (quant_out) dispatch_v2(tmax_tag, lb_tag, nbg_tag, l2_tag, std::true_type{});
+            else dispatch_v2(tmax_tag, lb_tag, nbg_tag, l2_tag, std::false_type{});
+        };
         auto d_v2_tmax = [&](auto lb_tag, auto nbg_tag, auto l2_tag) {
-            if (t_steps <= 5) dispatch_v2(std::integral_constant<int, 5>{}, lb_tag, nbg_tag, l2_tag);
-            else dispatch_v2(std::integral_constant<int, 8>{}, lb_tag, nbg_tag, l2_tag);
+            if (t_steps <= 5) d_v2_q(std::integral_constant<int, 5>{}, lb_tag, nbg_tag, l2_tag);
+            else d_v2_q(std::integral_constant<int, 8>{}, lb_tag, nbg_tag, l2_tag);
         };
         auto d_v2_lb = [&](auto nbg_tag, auto l2_tag) {
             if (has_lower_bound) d_v2_tmax(std::true_type{}, nbg_tag, l2_tag);
@@ -1703,7 +1997,7 @@ void launch_fused_gdp_decode_bf16(
         return;
     }
 
-    auto dispatch = [&](auto bt_tag, auto vp_tag, auto ro_tag, auto sv_tag, auto lb_tag, auto nbg_tag, auto l2_tag) {
+    auto dispatch = [&](auto bt_tag, auto vp_tag, auto ro_tag, auto sv_tag, auto lb_tag, auto nbg_tag, auto l2_tag, auto q_tag) {
         constexpr int BT = decltype(bt_tag)::value;
         constexpr int VP = decltype(vp_tag)::value;
         constexpr bool RO = decltype(ro_tag)::value;
@@ -1711,9 +2005,10 @@ void launch_fused_gdp_decode_bf16(
         constexpr bool LB = decltype(lb_tag)::value;
         constexpr bool NBG = decltype(nbg_tag)::value;
         constexpr bool L2 = decltype(l2_tag)::value;
+        constexpr bool Q = decltype(q_tag)::value;
         cudaError_t err = cudaLaunchKernelEx(
             &cfg,
-            fused_gdp_decode_bf16_kernel<BT, VP, RO, SV, LB, NBG, L2>,
+            fused_gdp_decode_bf16_kernel<BT, VP, RO, SV, LB, NBG, L2, Q>,
             reinterpret_cast<const __nv_bfloat16*>(in_proj_ptr),
             reinterpret_cast<const __nv_bfloat16*>(db_ptr),
             reinterpret_cast<const __nv_bfloat16*>(conv_weight_ptr),
@@ -1725,6 +2020,8 @@ void launch_fused_gdp_decode_bf16(
             reinterpret_cast<const int32_t*>(init_idx_ptr),
             reinterpret_cast<const int32_t*>(out_idx_ptr),
             reinterpret_cast<__nv_bfloat16*>(output_ptr),
+            reinterpret_cast<uint8_t*>(q_out_ptr),
+            reinterpret_cast<uint8_t*>(scale_out_ptr),
             reinterpret_cast<__nv_bfloat16*>(verify_qkv_ptr),
             reinterpret_cast<__nv_bfloat16*>(verify_decay_ptr),
             reinterpret_cast<__nv_bfloat16*>(verify_beta_ptr),
@@ -1736,16 +2033,21 @@ void launch_fused_gdp_decode_bf16(
             vqkv_b_stride, vqkv_t_stride,
             vdec_b_stride, vdec_t_stride,
             vbet_b_stride, vbet_t_stride,
-            t_steps, num_heads,
-            static_cast<float>(scale), static_cast<float>(lower_bound), static_cast<float>(eps)
+            t_steps, num_heads, scale_cols,
+            static_cast<float>(scale), static_cast<float>(lower_bound), static_cast<float>(eps),
+            store_bf16
         );
         TORCH_CHECK(err == cudaSuccess, "fused_gdp_decode_bf16_kernel launch failed: ", cudaGetErrorString(err));
     };
 
     auto d_inner = [&](auto bt_tag, auto vp_tag, auto nbg_tag, auto l2_tag) {
+        auto d_q = [&](auto ro_tag, auto sv_tag, auto lb_tag) {
+            if (quant_out) dispatch(bt_tag, vp_tag, ro_tag, sv_tag, lb_tag, nbg_tag, l2_tag, std::true_type{});
+            else dispatch(bt_tag, vp_tag, ro_tag, sv_tag, lb_tag, nbg_tag, l2_tag, std::false_type{});
+        };
         auto d_lb = [&](auto ro_tag, auto sv_tag) {
-            if (has_lower_bound) dispatch(bt_tag, vp_tag, ro_tag, sv_tag, std::true_type{}, nbg_tag, l2_tag);
-            else dispatch(bt_tag, vp_tag, ro_tag, sv_tag, std::false_type{}, nbg_tag, l2_tag);
+            if (has_lower_bound) d_q(ro_tag, sv_tag, std::true_type{});
+            else d_q(ro_tag, sv_tag, std::false_type{});
         };
         if (!read_only_state && !save_verify) d_lb(std::false_type{}, std::false_type{});
         else if (!read_only_state && save_verify) d_lb(std::false_type{}, std::true_type{});
@@ -1846,13 +2148,16 @@ void launch_gdp_prefill_prep_bf16(
     double lower_bound, int64_t flags_i64);
 void launch_gated_rms_norm_64_bf16(
     int64_t x_ptr, int64_t gate_ptr, int64_t weight_ptr, int64_t out_ptr,
+    int64_t q_out_ptr, int64_t scale_out_ptr,
     int64_t x_row_stride, int64_t gate_row_stride, int64_t out_row_stride,
-    int64_t rows, int n_groups, double eps, bool norm_before_gate);
+    int64_t rows, int n_groups, int scale_cols, double eps,
+    bool norm_before_gate, bool store_bf16, bool quant_out);
 void launch_fused_gdp_decode_bf16(
     int64_t in_proj_ptr, int64_t db_ptr, int64_t conv_weight_ptr,
     int64_t a_log_ptr, int64_t dt_bias_ptr, int64_t o_norm_ptr,
     int64_t conv_state_ptr, int64_t state_pool_ptr,
     int64_t init_idx_ptr, int64_t out_idx_ptr, int64_t output_ptr,
+    int64_t q_out_ptr, int64_t scale_out_ptr,
     int64_t verify_qkv_ptr, int64_t verify_decay_ptr, int64_t verify_beta_ptr,
     int64_t in_proj_b_stride, int64_t in_proj_t_stride,
     int64_t db_b_stride, int64_t db_t_stride,
@@ -1862,10 +2167,11 @@ void launch_fused_gdp_decode_bf16(
     int64_t vqkv_b_stride, int64_t vqkv_t_stride,
     int64_t vdec_b_stride, int64_t vdec_t_stride,
     int64_t vbet_b_stride, int64_t vbet_t_stride,
-    int batch, int t_steps, int num_heads,
+    int batch, int t_steps, int num_heads, int scale_cols,
     double scale, double lower_bound, double eps,
     bool read_only_state, bool save_verify, bool has_lower_bound,
-    bool norm_before_gate, bool use_qk_l2norm);
+    bool norm_before_gate, bool use_qk_l2norm,
+    bool store_bf16, bool quant_out);
 void launch_gdp_state_advance_multilayer(
     int64_t conv_state_ptrs, int64_t conv_slot_strides, int64_t conv_tap_strides,
     int64_t ssm_state_ptrs, int64_t ssm_slot_strides, int64_t ssm_h_strides,
@@ -2704,58 +3010,127 @@ class PreparedGdpPrefillPrep:
             )
 
 
+def _swizzled_mxfp8_scale_shape(rows: int, cols: int) -> tuple[int, int]:
+    """Return padded ``(padded_rows, padded_scale_cols)`` for Blackwell 128x4 MMA scales."""
+    if cols % 32 != 0:
+        raise ValueError(f"MXFP8 block quantization requires cols divisible by 32, got {cols}")
+    padded_rows = ((rows + 127) // 128) * 128
+    scale_cols = ((cols // 32 + 3) // 4) * 4
+    return padded_rows, scale_cols
+
+
 class PreparedGatedRmsNorm:
-    """Prepared per-head Mamba-2 gated RMSNorm (``group_size=64``, SiLU gate, ``norm_before_gate=False``)."""
+    """Prepared per-head Mamba-2 gated RMSNorm (``group_size=64``, SiLU gate, ``norm_before_gate=False``).
+
+    On CUDA BF16 tensors with ``group_size=64`` and ``n_groups <= 128``, executes a
+    128-bit vectorized CUDA C++ kernel and optionally fuses Blackwell 128x4 swizzled
+    MXFP8 quantization into ``(q_out, scale_out)``. When ``q_out`` and ``scale_out``
+    are supplied, ``store_bf16=False`` skips writing ``output`` while zero-filling
+    padded scale rows and columns deterministically.
+    """
 
     def __init__(
         self,
         x: torch.Tensor,
         gate: torch.Tensor,
         weight: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | None = None,
         *,
         group_size: int = 64,
         eps: float = 1e-5,
         norm_before_gate: bool = False,
+        q_out: torch.Tensor | None = None,
+        scale_out: torch.Tensor | None = None,
+        store_bf16: bool = True,
     ) -> None:
-        if x.ndim != 2 or gate.shape != x.shape or output.shape != x.shape:
+        if x.ndim != 2 or gate.shape != x.shape:
             raise ValueError("Expected matching 2D tensors [rows, H_V * V_DIM]")
         rows, width = x.shape
         if width % group_size != 0 or weight.shape != (width,):
             raise ValueError(f"Expected width divisible by {group_size} and weight [{width}]")
         n_groups = width // group_size
 
+        quant_out = q_out is not None or scale_out is not None
+        if not store_bf16 and not quant_out:
+            raise ValueError("At least one of store_bf16=True or (q_out, scale_out) must be enabled")
+        if store_bf16:
+            if output is None or output.shape != x.shape:
+                raise ValueError("Expected matching 2D output tensor [rows, H_V * V_DIM] when store_bf16=True")
+
+        scale_cols = 0
+        if quant_out:
+            if q_out is None or scale_out is None:
+                raise ValueError("q_out and scale_out must both be provided when enabling inline MXFP8 quantization")
+            if width % 32 != 0:
+                raise ValueError(f"Inline MXFP8 quantization requires width divisible by 32, got {width}")
+            if (
+                q_out.device != x.device
+                or q_out.dtype != torch.float8_e4m3fn
+                or q_out.shape != (rows, width)
+                or not q_out.is_contiguous()
+            ):
+                raise ValueError(
+                    f"Expected contiguous float8_e4m3fn q_out [{rows}, {width}] on {x.device}, "
+                    f"got {tuple(q_out.shape)} ({q_out.dtype})"
+                )
+            padded_rows, scale_cols = _swizzled_mxfp8_scale_shape(rows, width)
+            if (
+                scale_out.device != x.device
+                or scale_out.dtype != torch.uint8
+                or not scale_out.is_contiguous()
+                or scale_out.shape not in ((padded_rows, scale_cols), (padded_rows * scale_cols,))
+            ):
+                raise ValueError(
+                    f"Expected contiguous uint8 scale_out [{padded_rows}, {scale_cols}] on {x.device}, "
+                    f"got {tuple(scale_out.shape)} ({scale_out.dtype})"
+                )
+
+        sm_ok = True
+        if quant_out and x.device.type == "cuda":
+            sm_ok = torch.cuda.get_device_capability(x.device) >= (8, 9)
+
         self._use_cuda_ext = (
             x.device.type == "cuda"
+            and sm_ok
             and group_size == 64
             and n_groups <= 128
             and x.dtype == torch.bfloat16
             and gate.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
-            and output.dtype == torch.bfloat16
             and x.stride(1) == 1
             and gate.stride(1) == 1
             and weight.is_contiguous()
-            and output.stride(1) == 1
+            and (not store_bf16 or (output is not None and output.dtype == torch.bfloat16 and output.stride(1) == 1))
         )
         if self._use_cuda_ext:
             major, minor = torch.cuda.get_device_capability(x.device)
             self._ext = _load_gdp_cuda_ext(major, minor)
-            self._keepalive = (x, gate, weight, output)
+            self._keepalive = (x, gate, weight, output, q_out, scale_out)
             self._cuda_args = (
                 x.data_ptr(),
                 gate.data_ptr(),
                 weight.data_ptr(),
-                output.data_ptr(),
+                0 if not store_bf16 else output.data_ptr(),
+                0 if not quant_out else q_out.data_ptr(),
+                0 if not quant_out else scale_out.data_ptr(),
                 x.stride(0),
                 gate.stride(0),
-                output.stride(0),
+                0 if not store_bf16 else output.stride(0),
                 rows,
                 n_groups,
+                scale_cols,
                 float(eps),
                 bool(norm_before_gate),
+                bool(store_bf16),
+                bool(quant_out),
             )
             return
+
+        if quant_out or not store_bf16:
+            raise ValueError(
+                "Inline MXFP8 quantization (q_out/scale_out) and store_bf16=False in PreparedGatedRmsNorm "
+                "require BF16 CUDA tensors on SM >= 8.9 with group_size == 64 and n_groups <= 128"
+            )
 
         self.grid = (rows, n_groups, 1)
         self.num_warps = 2
@@ -2801,9 +3176,14 @@ class PreparedFusedGdpDecode:
 
     Fuses causal conv1d (k=4) + SiLU, in-register L2 normalization, beta/decay
     extraction, ``T_STEPS`` Householder recurrence (``U=3, K=128, V=64, H_QK == H_V``),
-    and per-head gated RMSNorm into one CUDA C++ + PDL launch reading directly from
+    per-head gated RMSNorm, and optional inline Blackwell 128x4 swizzled MXFP8
+    quantization into one CUDA C++ + PDL launch reading directly from
     ``in_proj [B, T, conv_dim + gate_dim + H + 3*H]`` and writing directly to
-    ``output [B, T, H*64]`` (or ``[B*T, H*64]``).
+    ``output [B, T, H*64]`` (or ``[B*T, H*64]``) and/or ``(q_out, scale_out)``.
+
+    When ``q_out`` and ``scale_out`` are supplied, ``store_bf16=False`` skips
+    writing BF16 ``output`` while zero-filling inactive batch rows
+    (``init_indices < 0``) and padded scale rows/columns deterministically.
 
     When ``read_only_state=False``, updates ``conv_state[out_slot]`` and
     ``state_pool[out_slot]`` in-place in the same launch. When ``read_only_state=True``,
@@ -2822,7 +3202,7 @@ class PreparedFusedGdpDecode:
         conv_state: torch.Tensor,
         state_pool: torch.Tensor,
         init_indices: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | None = None,
         *,
         decay_beta_in: torch.Tensor | None = None,
         out_indices: torch.Tensor | None = None,
@@ -2835,6 +3215,9 @@ class PreparedFusedGdpDecode:
         norm_before_gate: bool = False,
         use_qk_l2norm: bool = True,
         scale: float | None = None,
+        q_out: torch.Tensor | None = None,
+        scale_out: torch.Tensor | None = None,
+        store_bf16: bool = True,
     ) -> None:
         if in_proj.ndim != 3 or in_proj.dtype != torch.bfloat16 or in_proj.stride(2) != 1:
             raise ValueError(
@@ -2888,18 +3271,56 @@ class PreparedFusedGdpDecode:
         if out_idx.shape != (batch,) or out_idx.dtype != torch.int32:
             raise ValueError(f"Expected int32 out_indices [{batch}]")
 
-        if output.ndim == 2:
-            if output.shape != (batch * t_steps, gate_dim) or output.dtype != torch.bfloat16 or output.stride(1) != 1:
-                raise ValueError(f"Expected BF16 output [{batch * t_steps}, {gate_dim}]")
-            out_b_stride = t_steps * output.stride(0)
-            out_t_stride = output.stride(0)
-        elif output.ndim == 3:
-            if output.shape != (batch, t_steps, gate_dim) or output.dtype != torch.bfloat16 or output.stride(2) != 1:
-                raise ValueError(f"Expected BF16 output [{batch}, {t_steps}, {gate_dim}]")
-            out_b_stride = output.stride(0)
-            out_t_stride = output.stride(1)
+        quant_out = q_out is not None or scale_out is not None
+        if not store_bf16 and not quant_out:
+            raise ValueError("At least one of store_bf16=True or (q_out, scale_out) must be enabled")
+
+        if store_bf16:
+            if output is None:
+                raise ValueError("output must be provided when store_bf16=True")
+            if output.ndim == 2:
+                if output.shape != (batch * t_steps, gate_dim) or output.dtype != torch.bfloat16 or output.stride(1) != 1:
+                    raise ValueError(f"Expected BF16 output [{batch * t_steps}, {gate_dim}]")
+                out_b_stride = t_steps * output.stride(0)
+                out_t_stride = output.stride(0)
+            elif output.ndim == 3:
+                if output.shape != (batch, t_steps, gate_dim) or output.dtype != torch.bfloat16 or output.stride(2) != 1:
+                    raise ValueError(f"Expected BF16 output [{batch}, {t_steps}, {gate_dim}]")
+                out_b_stride = output.stride(0)
+                out_t_stride = output.stride(1)
+            else:
+                raise ValueError(f"Expected 2D or 3D output tensor, got {output.ndim}D")
+            output_ptr = output.data_ptr()
         else:
-            raise ValueError(f"Expected 2D or 3D output tensor, got {output.ndim}D")
+            output_ptr = 0
+            out_b_stride = 0
+            out_t_stride = 0
+
+        scale_cols = 0
+        if quant_out:
+            if q_out is None or scale_out is None:
+                raise ValueError("q_out and scale_out must both be provided when enabling inline MXFP8 quantization")
+            if (
+                q_out.device != in_proj.device
+                or q_out.dtype != torch.float8_e4m3fn
+                or q_out.shape not in ((batch * t_steps, gate_dim), (batch, t_steps, gate_dim))
+                or not q_out.is_contiguous()
+            ):
+                raise ValueError(
+                    f"Expected contiguous float8_e4m3fn q_out [{batch * t_steps}, {gate_dim}] or "
+                    f"[{batch}, {t_steps}, {gate_dim}] on {in_proj.device}, got {tuple(q_out.shape)} ({q_out.dtype})"
+                )
+            padded_rows, scale_cols = _swizzled_mxfp8_scale_shape(batch * t_steps, gate_dim)
+            if (
+                scale_out.device != in_proj.device
+                or scale_out.dtype != torch.uint8
+                or not scale_out.is_contiguous()
+                or scale_out.shape not in ((padded_rows, scale_cols), (padded_rows * scale_cols,))
+            ):
+                raise ValueError(
+                    f"Expected contiguous uint8 scale_out [{padded_rows}, {scale_cols}] on {in_proj.device}, "
+                    f"got {tuple(scale_out.shape)} ({scale_out.dtype})"
+                )
 
         save_verify = verify_raw_qkv is not None or verify_decay is not None or verify_beta is not None
         if save_verify:
@@ -2915,10 +3336,14 @@ class PreparedFusedGdpDecode:
         a_log_f32 = a_log.float().contiguous() if a_log.dtype != torch.float32 else a_log.contiguous()
         dt_bias_f32 = dt_bias.float().contiguous() if dt_bias.dtype != torch.float32 else dt_bias.contiguous()
         major, minor = torch.cuda.get_device_capability(in_proj.device)
+        if quant_out and (major, minor) < (8, 9):
+            raise ValueError(
+                f"Inline MXFP8 quantization in PreparedFusedGdpDecode requires SM >= 8.9, got SM {major}.{minor}"
+            )
         self._ext = _load_gdp_cuda_ext(major, minor)
         self._keepalive = (
             in_proj, decay_beta_in, conv_weight, a_log_f32, dt_bias_f32, o_norm, conv_state, state_pool,
-            init_indices, out_idx, output, verify_raw_qkv, verify_decay, verify_beta,
+            init_indices, out_idx, output, q_out, scale_out, verify_raw_qkv, verify_decay, verify_beta,
         )
         self._cuda_args = (
             in_proj.data_ptr(),
@@ -2931,7 +3356,9 @@ class PreparedFusedGdpDecode:
             state_pool.data_ptr(),
             init_indices.data_ptr(),
             out_idx.data_ptr(),
-            output.data_ptr(),
+            output_ptr,
+            0 if not quant_out else q_out.data_ptr(),
+            0 if not quant_out else scale_out.data_ptr(),
             0 if not save_verify else verify_raw_qkv.data_ptr(),
             0 if not save_verify else verify_decay.data_ptr(),
             0 if not save_verify else verify_beta.data_ptr(),
@@ -2954,6 +3381,7 @@ class PreparedFusedGdpDecode:
             batch,
             t_steps,
             num_heads,
+            scale_cols,
             (1.0 / math.sqrt(k_dim)) if scale is None else float(scale),
             0.0 if lower_bound is None else float(lower_bound),
             float(eps),
@@ -2962,6 +3390,8 @@ class PreparedFusedGdpDecode:
             lower_bound is not None,
             bool(norm_before_gate),
             bool(use_qk_l2norm),
+            bool(store_bf16),
+            bool(quant_out),
         )
 
     def __call__(self) -> None:

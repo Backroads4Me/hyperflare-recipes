@@ -78,18 +78,19 @@ class NemoChonkParameters(RecipeParameters):
         status_label=lambda v: f"vision {v}" if v != "auto" else None,
     )
     dense_quantization: str = param(
-        "checkpoint",
+        "mxfp8-gdp",
         flag="--dense-quantization",
         choices=("checkpoint", "mxfp8", "mxfp8-gdp"),
         group="quantization options",
         scope=ParameterScope.DEPLOYMENT,
-        default_label="checkpoint",
+        default_label="mxfp8-gdp",
         help=(
-            "dense projection precision: checkpoint (native BF16 on Flash, MXFP8 on Nano), "
+            "dense projection precision: mxfp8-gdp (default; quantize MQA, Dense FFN, Shared, MTP, "
+            "and GDP q/k/v/gate input and wo output projections to MXFP8 while keeping decay/beta BF16), "
             "mxfp8 (quantize MQA, Dense FFN, Shared, and MTP dense projections to MXFP8), or "
-            "mxfp8-gdp (also quantize GDP q/k/v/gate input projections to MXFP8 while keeping decay/beta/wo BF16)"
+            "checkpoint (native BF16 on Flash, MXFP8 on Nano)"
         ),
-        status_label=lambda v: f"dense {v}" if v != "checkpoint" else None,
+        status_label=lambda v: f"dense {v}" if v != "mxfp8-gdp" else None,
     )
 
 
@@ -141,12 +142,11 @@ _NANO_CHECKPOINT = Checkpoint(
     architecture="MistralLarge5ForCausalLM",
     served_model_name="NemoChonk-Nano-95B-A7B-Preview",
     stored_bytes=63_290_582_542,
-    # Text + MTP with MXFP8 quantized dense projections and uncompressed scales: ~54.7 GiB.
-    # With 6.00x lossless 1-bit CSF scales (2.919 GB -> 0.487 GB): measured 52.26 GiB on GB300;
-    # resident Pixtral vision tower (+3.34 GB) is accounted via RankCosts.vision_bytes.
+    # Text + MTP with MXFP8 dense + GDP projections and 6.00x lossless 1-bit CSF scales:
+    # measured ~55.6 GB device weights on GB300; resident Pixtral vision (+3.34 GB) is via RankCosts.vision_bytes.
     device_bytes=58_546_000_000,
     draft_bytes=1_878_470_656,
-    scale_compressed_device_bytes={"csf": 56_114_000_000},
+    scale_compressed_device_bytes={"csf": 55_600_000_000},
     ranks={
         1: RankCosts(
             28_838_656,
@@ -175,12 +175,12 @@ _FLASH_CHECKPOINT = Checkpoint(
     served_model_name="NemoChonk-Flash-422B-A24B-Preview",
     stored_bytes=258_266_030_870,
     # Text + MTP raw BF16+MXFP4 = 254.86 GB; with 5.29x lossless CSF (-10.57 GB),
-    # Grace mapped-host tok_embeddings (-2.95 GB), and Grace mapped-host vision weights
-    # (3.39 GB in host RAM, ~0.30 GB GPU staging/scratch via RankCosts.vision_bytes),
-    # device weights stay ~241.34 GB (224.8 GiB).
+    # default mxfp8-gdp dense+GDP quantization (-12.4 GB), Grace mapped-host tok_embeddings (-2.95 GB),
+    # and Grace mapped-host vision weights (3.39 GB in host RAM, ~0.30 GB GPU staging/scratch),
+    # device weights stay ~228.5 GB (~212.8 GiB, ~218.1 GiB total GPU loaded).
     device_bytes=254_863_154_774,
     draft_bytes=6_521_661_952,
-    scale_compressed_device_bytes={"csf": 241_340_000_000},
+    scale_compressed_device_bytes={"csf": 230_000_000_000},
     ranks={
         1: RankCosts(
             59_790_080,
@@ -243,15 +243,15 @@ RECIPE = Recipe(
     page_tokens=64,
     verification_rows=0,
     parameters=NemoChonkParameters(
-        max_concurrency=32,
-        max_concurrency_limit=32,
+        max_concurrency=64,
+        max_concurrency_limit=64,
         prefill_chunk=8192,
         speculation=SpeculationParameters(
-            draft_tokens=5,
+            draft_tokens=7,
             max_draft_tokens=7,
-            token_capacity=128,
+            token_capacity=256,
             packed_verification=False,
-            graph_budget=32,
+            graph_budget=64,
         ),
         prompt_logprobs=PromptLogprobsParameters(),
         vision=VisionParameters(),

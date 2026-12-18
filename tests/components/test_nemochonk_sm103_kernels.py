@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from hyperflare_recipes.components.gdp_sm103 import (
+    PreparedFusedGdpDecode,
     PreparedGatedRmsNorm,
     PreparedGdpDecodePrep,
     PreparedGdpPrefillPrep,
@@ -858,3 +859,288 @@ def test_gdp_prep_fused_beta_transpose_cuda_graph() -> None:
     ref_p = beta_in_p[:5].view(5, heads, num_u).transpose(1, 2).float().contiguous()
     assert torch.equal(beta_out_p[:5], ref_p)
     assert (beta_out_p[5:] == 0).all()
+
+
+@pytest.mark.parametrize(
+    "rows,heads,norm_before_gate",
+    [
+        (7, 40, False),
+        (48, 40, False),
+        (129, 40, False),
+        (8192, 40, False),
+        (129, 24, True),
+        (7, 3, False),
+    ],
+)
+def test_gated_rms_norm_inline_mxfp8_cuda_graph_and_mm_parity(
+    rows: int, heads: int, norm_before_gate: bool
+) -> None:
+    """Verify PreparedGatedRmsNorm inline 128x4 swizzled MXFP8 matches FlashInfer bit-for-bit."""
+    import flashinfer
+    from flashinfer.gemm import mm_mxfp8
+
+    device = _require_sm103()
+    torch.manual_seed(51 + rows + heads)
+    width = heads * 64
+    x = torch.randn(rows, width, dtype=torch.bfloat16, device=device)
+    gate = torch.randn(rows, width, dtype=torch.bfloat16, device=device)
+    weight = torch.randn(width, dtype=torch.bfloat16, device=device)
+
+    out_ref_only = torch.empty(rows, width, dtype=torch.bfloat16, device=device)
+    PreparedGatedRmsNorm(
+        x, gate, weight, out_ref_only, group_size=64, norm_before_gate=norm_before_gate
+    )()
+    torch.cuda.synchronize()
+    ref_q, ref_sf = flashinfer.mxfp8_quantize(out_ref_only, is_sf_swizzled_layout=True)
+
+    # 1. Dual output (store_bf16=True + inline MXFP8) under CUDA graph with 0xFF-poisoned scales.
+    out_dual = torch.empty(rows, width, dtype=torch.bfloat16, device=device)
+    q_dual = torch.empty(rows, width, dtype=torch.float8_e4m3fn, device=device)
+    sf_dual = torch.full(swizzled_mxfp8_scale_shape(rows, width), 0xFF, dtype=torch.uint8, device=device)
+    op_dual = PreparedGatedRmsNorm(
+        x,
+        gate,
+        weight,
+        out_dual,
+        group_size=64,
+        norm_before_gate=norm_before_gate,
+        q_out=q_dual,
+        scale_out=sf_dual,
+        store_bf16=True,
+    )
+    g_dual = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_dual):
+        op_dual()
+    out_dual.zero_()
+    q_dual.view(torch.uint8).fill_(0x55)
+    sf_dual.fill_(0xFF)
+    alloc_before = torch.cuda.memory_allocated(device)
+    g_dual.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated(device) == alloc_before
+    assert torch.equal(out_dual, out_ref_only)
+    assert torch.equal(q_dual.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(sf_dual.view(-1), ref_sf.view(torch.uint8).view(-1))
+
+    # 2. FP8-only output (store_bf16=False) skips BF16 writes and produces identical MXFP8 outputs.
+    sentinel_bf16 = torch.full((rows, width), 7.0, dtype=torch.bfloat16, device=device)
+    q_only = torch.empty(rows, width, dtype=torch.float8_e4m3fn, device=device)
+    sf_only = torch.full(swizzled_mxfp8_scale_shape(rows, width), 0xFF, dtype=torch.uint8, device=device)
+    op_fp8 = PreparedGatedRmsNorm(
+        x,
+        gate,
+        weight,
+        sentinel_bf16,
+        group_size=64,
+        norm_before_gate=norm_before_gate,
+        q_out=q_only,
+        scale_out=sf_only,
+        store_bf16=False,
+    )
+    op_fp8()
+    torch.cuda.synchronize()
+    assert (sentinel_bf16 == 7.0).all()
+    assert torch.equal(q_only.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(sf_only.view(-1), ref_sf.view(torch.uint8).view(-1))
+
+    # 3. Verify downstream mm_mxfp8 parity on 128-aligned K (H in {24, 40}).
+    if width % 128 == 0:
+        out_features = 256
+        w_bf16 = torch.randn(out_features, width, dtype=torch.bfloat16, device=device) * 0.25
+        w_q, w_sf = flashinfer.mxfp8_quantize(w_bf16, is_sf_swizzled_layout=True)
+        mm_inline = torch.empty(rows, out_features, dtype=torch.bfloat16, device=device)
+        mm_ref = torch.empty(rows, out_features, dtype=torch.bfloat16, device=device)
+        mm_mxfp8(q_only, w_q.T, sf_only.view(-1), w_sf.view(-1), out=mm_inline, out_dtype=torch.bfloat16)
+        mm_mxfp8(ref_q, w_q.T, ref_sf.view(-1), w_sf.view(-1), out=mm_ref, out_dtype=torch.bfloat16)
+        torch.cuda.synchronize()
+        assert torch.equal(mm_inline, mm_ref)
+
+
+def test_gated_rms_norm_inline_mxfp8_rejects_unsupported_fallback() -> None:
+    device = _require_sm103()
+    x = torch.randn(4, 128, dtype=torch.bfloat16, device=device)
+    gate = torch.randn_like(x)
+    weight = torch.randn(128, dtype=torch.bfloat16, device=device)
+    q_out = torch.empty(4, 128, dtype=torch.float8_e4m3fn, device=device)
+    sf_out = torch.empty(swizzled_mxfp8_scale_shape(4, 128), dtype=torch.uint8, device=device)
+    with pytest.raises(ValueError, match="group_size == 64"):
+        PreparedGatedRmsNorm(
+            x, gate, weight, group_size=32, q_out=q_out, scale_out=sf_out, store_bf16=False
+        )
+
+
+@pytest.mark.parametrize(
+    "heads,lower_bound,batch,t_steps,read_only,pad_first_row",
+    [
+        (40, -20.0, 3, 1, False, False),   # Flash regular decode (512T), trailing pad row
+        (40, -20.0, 6, 1, False, True),    # Flash regular decode (256T), leading b=0 pad row
+        (24, None, 3, 1, False, False),    # Nano regular decode (512T)
+        (40, -20.0, 2, 6, True, False),    # Flash v2_ro speculative verify (T=6)
+        (40, -20.0, 2, 8, True, True),     # Flash v2_ro speculative verify (T=8, b=0 pad)
+        (24, None, 2, 6, True, False),     # Nano v2_ro speculative verify (T=6)
+    ],
+)
+def test_fused_gdp_decode_inline_mxfp8_cuda_graph_and_mm_parity(
+    heads: int,
+    lower_bound: float | None,
+    batch: int,
+    t_steps: int,
+    read_only: bool,
+    pad_first_row: bool,
+) -> None:
+    """Verify PreparedFusedGdpDecode inline MXFP8 across decode and v2_ro verify paths."""
+    import flashinfer
+    from flashinfer.gemm import mm_mxfp8
+
+    device = _require_sm103()
+    torch.manual_seed(73 + heads + batch * 7 + t_steps * 13)
+    num_u, k_dim, v_dim = 3, 128, 64
+    conv_dim = heads * (k_dim + num_u * k_dim + num_u * v_dim)
+    gate_dim = heads * v_dim
+    in_proj_dim = conv_dim + gate_dim + heads + num_u * heads
+    total_rows = batch * t_steps
+
+    in_proj = torch.randn(batch, t_steps, in_proj_dim, dtype=torch.bfloat16, device=device) * 0.5
+    conv_w = torch.randn(conv_dim, 4, dtype=torch.bfloat16, device=device) * 0.25
+    a_log = torch.randn(heads, dtype=torch.float32, device=device) * 0.3
+    dt_bias = torch.randn(heads, dtype=torch.float32, device=device) * 0.3
+    o_norm = torch.randn(gate_dim, dtype=torch.bfloat16, device=device)
+
+    pool_slots = batch + 2
+    conv_init = torch.randn(pool_slots, 3, conv_dim, dtype=torch.bfloat16, device=device) * 0.5
+    ssm_init = torch.randn(pool_slots, heads, v_dim, k_dim, dtype=torch.float32, device=device) * 0.1
+
+    init_list = list(range(batch))
+    pad_row = 0 if pad_first_row else (batch - 1)
+    init_list[pad_row] = -1
+    init_idx = torch.tensor(init_list, dtype=torch.int32, device=device)
+
+    vqkv = torch.empty(batch, t_steps, conv_dim, dtype=torch.bfloat16, device=device) if read_only else None
+    vdec = torch.empty(batch, t_steps, heads, dtype=torch.bfloat16, device=device) if read_only else None
+    vbet = torch.empty(batch, t_steps, num_u * heads, dtype=torch.bfloat16, device=device) if read_only else None
+
+    # Reference BF16-only PreparedFusedGdpDecode + FlashInfer mxfp8_quantize.
+    conv_ref = conv_init.clone()
+    ssm_ref = ssm_init.clone()
+    bf16_ref = torch.empty(total_rows, gate_dim, dtype=torch.bfloat16, device=device)
+    PreparedFusedGdpDecode(
+        in_proj,
+        conv_w,
+        a_log,
+        dt_bias,
+        o_norm,
+        conv_ref,
+        ssm_ref,
+        init_idx,
+        bf16_ref,
+        out_indices=init_idx if not read_only else None,
+        read_only_state=read_only,
+        verify_raw_qkv=vqkv,
+        verify_decay=vdec,
+        verify_beta=vbet,
+        lower_bound=lower_bound,
+    )()
+    torch.cuda.synchronize()
+    ref_q, ref_sf = flashinfer.mxfp8_quantize(bf16_ref, is_sf_swizzled_layout=True)
+
+    # 1. Dual output (store_bf16=True + inline MXFP8) under CUDA graph with 0xFF-poisoned scales.
+    conv_dual = conv_init.clone()
+    ssm_dual = ssm_init.clone()
+    out_dual = torch.empty(total_rows, gate_dim, dtype=torch.bfloat16, device=device)
+    q_dual = torch.empty(total_rows, gate_dim, dtype=torch.float8_e4m3fn, device=device)
+    sf_dual = torch.full(swizzled_mxfp8_scale_shape(total_rows, gate_dim), 0xFF, dtype=torch.uint8, device=device)
+    op_dual = PreparedFusedGdpDecode(
+        in_proj,
+        conv_w,
+        a_log,
+        dt_bias,
+        o_norm,
+        conv_dual,
+        ssm_dual,
+        init_idx,
+        out_dual,
+        out_indices=init_idx if not read_only else None,
+        read_only_state=read_only,
+        verify_raw_qkv=vqkv,
+        verify_decay=vdec,
+        verify_beta=vbet,
+        lower_bound=lower_bound,
+        q_out=q_dual,
+        scale_out=sf_dual,
+        store_bf16=True,
+    )
+    g_dual = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_dual):
+        op_dual()
+    conv_dual.copy_(conv_init)
+    ssm_dual.copy_(ssm_init)
+    out_dual.zero_()
+    q_dual.view(torch.uint8).fill_(0x55)
+    sf_dual.fill_(0xFF)
+    alloc_before = torch.cuda.memory_allocated(device)
+    g_dual.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated(device) == alloc_before
+
+    assert torch.equal(out_dual, bf16_ref)
+    assert torch.equal(q_dual.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(sf_dual.view(-1), ref_sf.view(torch.uint8).view(-1))
+    assert (q_dual.view(batch, t_steps, gate_dim)[pad_row].view(torch.uint8) == 0).all()
+    if read_only:
+        assert torch.equal(conv_dual, conv_init)
+        assert torch.equal(ssm_dual, ssm_init)
+    else:
+        assert torch.equal(conv_dual, conv_ref)
+        assert torch.equal(ssm_dual, ssm_ref)
+
+    # 2. FP8-only output (store_bf16=False, 3D q_out) leaves BF16 sentinel untouched.
+    conv_fp8 = conv_init.clone()
+    ssm_fp8 = ssm_init.clone()
+    sentinel_bf16 = torch.full((total_rows, gate_dim), 7.0, dtype=torch.bfloat16, device=device)
+    q_only = torch.empty(batch, t_steps, gate_dim, dtype=torch.float8_e4m3fn, device=device)
+    sf_only = torch.full(swizzled_mxfp8_scale_shape(total_rows, gate_dim), 0xFF, dtype=torch.uint8, device=device)
+    op_fp8 = PreparedFusedGdpDecode(
+        in_proj,
+        conv_w,
+        a_log,
+        dt_bias,
+        o_norm,
+        conv_fp8,
+        ssm_fp8,
+        init_idx,
+        sentinel_bf16,
+        out_indices=init_idx if not read_only else None,
+        read_only_state=read_only,
+        verify_raw_qkv=vqkv,
+        verify_decay=vdec,
+        verify_beta=vbet,
+        lower_bound=lower_bound,
+        q_out=q_only,
+        scale_out=sf_only,
+        store_bf16=False,
+    )
+    q_only.view(torch.uint8).fill_(0x55)
+    sf_only.fill_(0xFF)
+    op_fp8()
+    torch.cuda.synchronize()
+    assert (sentinel_bf16 == 7.0).all()
+    assert torch.equal(q_only.view(total_rows, gate_dim).view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(sf_only.view(-1), ref_sf.view(torch.uint8).view(-1))
+
+    # 3. Verify downstream mm_mxfp8 parity.
+    out_features = 256
+    w_bf16 = torch.randn(out_features, gate_dim, dtype=torch.bfloat16, device=device) * 0.25
+    w_q, w_sf = flashinfer.mxfp8_quantize(w_bf16, is_sf_swizzled_layout=True)
+    mm_inline = torch.empty(total_rows, out_features, dtype=torch.bfloat16, device=device)
+    mm_ref = torch.empty(total_rows, out_features, dtype=torch.bfloat16, device=device)
+    mm_mxfp8(
+        q_only.view(total_rows, gate_dim),
+        w_q.T,
+        sf_only.view(-1),
+        w_sf.view(-1),
+        out=mm_inline,
+        out_dtype=torch.bfloat16,
+    )
+    mm_mxfp8(ref_q, w_q.T, ref_sf.view(-1), w_sf.view(-1), out=mm_ref, out_dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+    assert torch.equal(mm_inline, mm_ref)

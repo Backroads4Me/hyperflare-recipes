@@ -198,13 +198,13 @@ def test_recipe_discovery_resolution_and_gb300_planning():
         plan_mtp = planning.fit(model.recipe, model.checkpoint, gb300, parameters=RECIPE.parameters)
         assert plan_mtp.fits
         assert plan_mtp.world_size == 1
-        assert plan_mtp.live_rows == 1 + 32
+        assert plan_mtp.live_rows == 1 + 64
         assert plan_mtp.pages * PAGE_TOKENS >= 1_048_576
 
         plain_params = replace(RECIPE.parameters, speculation=None)
         plan_plain = planning.fit(model.recipe, model.checkpoint, gb300, parameters=plain_params)
         assert plan_plain.fits
-        assert plan_plain.live_rows == 1 + 32
+        assert plan_plain.live_rows == 1 + 64
 
 
 def test_preparation_config_validation_and_embedding_storage_resolution():
@@ -213,12 +213,12 @@ def test_preparation_config_validation_and_embedding_storage_resolution():
     assert default_cfg.context == 1048576
     assert default_cfg.prefill_chunk_size == 8192
     assert default_cfg.mtp is True
-    assert default_cfg.speculative_widths == (1, 2, 4, 6)
+    assert default_cfg.speculative_widths == (1, 2, 4, 8)
     assert default_cfg.expert_scale_compression == "csf"
     assert default_cfg.embedding_storage == "auto"
     assert default_cfg.stream_overlap is True
-    assert default_cfg.completion_token_capacity == 6
-    assert (1, 6) in default_cfg.speculative_shapes
+    assert default_cfg.completion_token_capacity == 8
+    assert (1, 8) in default_cfg.speculative_shapes
     assert (1, 4) in default_cfg.speculative_shapes
     assert (32, 4) in default_cfg.speculative_shapes
 
@@ -373,7 +373,7 @@ def test_contract_and_model_index_protobuf_round_trip(mtp: bool, prompt_logprobs
         pool,
         page_tokens=PAGE_TOKENS,
         draft_lag=1 if mtp else None,
-        rows=None if mtp else 1,
+        rows=1,
         regions=regions,
     )
 
@@ -391,12 +391,11 @@ def test_contract_and_model_index_protobuf_round_trip(mtp: bool, prompt_logprobs
     assert set(graph_map) == set(signatures)
     for name, sig in signatures.items():
         entry = graph_map[name]
+        assert entry["state_rows_per_request"] == 1
         if sig.kind == "speculative":
-            assert entry["state_rows_per_request"] == sig.token_capacity
             assert entry["draft_cursor"] is not None
             assert entry["draft_cursor"]["lag_tokens"] == 1
         else:
-            assert entry["state_rows_per_request"] == 1
             assert entry["draft_cursor"] is None
         if sig.kind == "scored_prefill":
             input_buffers = {inp["buffer"] for inp in entry["inputs"]}
@@ -436,12 +435,11 @@ def test_contract_and_model_index_protobuf_round_trip(mtp: bool, prompt_logprobs
     for name, sig in signatures.items():
         rg = restored_graphs[name]
         assert rg.kind == contract_proto.GraphOperation.Value(sig.kind.upper())
+        assert rg.state_rows_per_request == 1
         if sig.kind == "speculative":
-            assert rg.state_rows_per_request == sig.token_capacity
             assert rg.HasField("draft_cursor")
             assert rg.draft_cursor.lag_tokens == 1
         else:
-            assert rg.state_rows_per_request == 1
             assert not rg.HasField("draft_cursor")
 
 
@@ -735,9 +733,10 @@ def test_multimodal_pixtral_contract_and_protobuf_round_trip() -> None:
 
 
 def test_dense_quantization_parameter_validation_and_identity(tmp_path: Path) -> None:
-    """NemoChonk dense_quantization parameter validates choices and alters preparation identity."""
+    """NemoChonk dense_quantization parameter defaults to mxfp8-gdp, validates choices, and alters identity."""
     from hyperflare_recipes.recipes.nemochonk.bootstrap import _preparation_identity
 
+    assert RECIPE.parameters.dense_quantization == "mxfp8-gdp"
     for choice in ("checkpoint", "mxfp8", "mxfp8-gdp"):
         params = replace(RECIPE.parameters, prefill_chunk=512, dense_quantization=choice)
         cfg = PreparationConfig(parameters=params, context=4096)
@@ -763,6 +762,87 @@ def test_dense_quantization_parameter_validation_and_identity(tmp_path: Path) ->
         for choice in ("checkpoint", "mxfp8", "mxfp8-gdp")
     }
     assert len(set(ids.values())) == 3
+
+
+def test_record_model_weights_numeric_covers_non_float_and_host_tensors() -> None:
+    """record_model_weights_numeric marks uint8/int32/uint16/BF16 weights numeric and skips scratch."""
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    from hyperflare_recipes.components.sm103_mxfp4_csf import Sm103Mxfp4CsfPlane
+    from hyperflare_recipes.recipes.nemochonk.config import LayerSpec
+    from hyperflare_recipes.recipes.nemochonk.weights import (
+        BlockWeights,
+        LatentMoEWeights,
+        LinearWeight,
+        ModelWeights,
+        record_model_weights_numeric,
+    )
+
+    emb = torch.zeros((4, 8), dtype=torch.bfloat16)
+    readout = torch.zeros((2,), dtype=torch.bfloat16)
+    final_norm = torch.zeros((8,), dtype=torch.bfloat16)
+    output_w = torch.zeros((4, 8), dtype=torch.bfloat16)
+    w1_u8 = torch.zeros((2, 4, 4), dtype=torch.uint8)
+    w2_u8 = torch.zeros((2, 4, 4), dtype=torch.uint8)
+    csf_offsets = torch.zeros((4,), dtype=torch.int32)
+    csf_exc = torch.zeros((4,), dtype=torch.uint16)
+    csf_plane = Sm103Mxfp4CsfPlane(
+        bases=torch.zeros((4,), dtype=torch.uint8),
+        codes=torch.zeros((8,), dtype=torch.uint8),
+        tile_exc_offsets=csf_offsets,
+        exc_u16=csf_exc,
+        tile_far_offsets=torch.zeros((4,), dtype=torch.int32),
+        exc_far=torch.zeros((4,), dtype=torch.uint8),
+        num_experts=2,
+        rows=4,
+        scale_cols=2,
+    )
+    scale_u8 = torch.zeros((16,), dtype=torch.uint8)
+    shared_w = LinearWeight(weight=torch.zeros((4, 8), dtype=torch.uint8), scale=scale_u8)
+    moe = LatentMoEWeights(
+        ffn_norm=torch.zeros((8,), dtype=torch.bfloat16),
+        ffn_connection=None,
+        shortcut_read_logit=None,
+        shortcut_pre_norm=None,
+        down_gate=LinearWeight(weight=torch.zeros((4, 8), dtype=torch.bfloat16)),
+        router_biases=torch.zeros((2,), dtype=torch.float32),
+        w1_weight=w1_u8,
+        w2_weight=w2_u8,
+        w1_csf=csf_plane,
+        w2_csf=None,
+        w1_scale_mma=None,
+        w2_scale_mma=None,
+        routed_expert_norm=torch.zeros((4,), dtype=torch.bfloat16),
+        routed_expert_up_proj=LinearWeight(weight=torch.zeros((8, 4), dtype=torch.bfloat16)),
+        shared_w1=shared_w,
+        shared_w2=LinearWeight(weight=torch.zeros((8, 4), dtype=torch.bfloat16)),
+    )
+    scratch_phys = torch.zeros((32,), dtype=torch.uint8)
+    mw = ModelWeights(
+        config=_synthetic_model_config(variant="nano"),
+        tok_embeddings=emb,
+        blocks=(BlockWeights(spec=LayerSpec(checkpoint_index=0, block_index=0, kind="GE"), moe=moe),),
+        readout_logit=readout,
+        final_norm=final_norm,
+        output_weight=output_w,
+        mtp=None,
+        scale_compression="csf",
+        shared_w1_scale_phys=scratch_phys,
+    )
+    ns = NumericStorage()
+    with ns:
+        count = record_model_weights_numeric(mw)
+    ranges = ns.ranges()
+    assert count >= 15
+
+    def _covered(t: torch.Tensor) -> bool:
+        lo = t.data_ptr()
+        hi = lo + t.numel() * t.element_size()
+        return any(s <= lo and hi <= e for s, e in ranges)
+
+    for must_cover in (emb, w1_u8, w2_u8, csf_offsets, csf_exc, scale_u8, output_w):
+        assert _covered(must_cover), f"expected {must_cover.dtype} weight tensor to be marked numeric"
+    assert not _covered(scratch_phys), "scratch buffer must not be marked numeric"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

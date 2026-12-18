@@ -328,7 +328,7 @@ def test_flash_mxfp8_scratch_arena_layout():
         context=1048576,
         prefill_chunk_size=8192,
         max_active=32,
-        max_spec_width=6,
+        max_spec_width=8,
         max_spec_rows=128,
         mtp=True,
         use_inline_csf=True,
@@ -340,11 +340,14 @@ def test_flash_mxfp8_scratch_arena_layout():
     ps = arena.prefill_scratch
     assert ps.mix_in_q is not None and ps.mix_in_sf is not None
     assert ps.gdp_in_db is not None and ps.gdp_in_db.shape == (8192, 4 * cfg.gdp_n_v_heads)
+    assert ps.gdp_norm_out_q is not None and ps.gdp_norm_out_sf is not None
     assert ps.mqa_qkv_packed is None
     ps512 = arena.prefill_scratch_for(512, None)
     assert ps512.gdp_in_db is not None and ps512.gdp_in_db.shape == (512, 4 * cfg.gdp_n_v_heads)
-    ds = arena.decode_scratch_for(4, 6)
-    assert ds.gdp_in_db is not None and ds.gdp_in_db.shape == (24, 4 * cfg.gdp_n_v_heads)
+    assert ps512.gdp_norm_out_q is not None and ps512.gdp_norm_out_sf is not None
+    ds = arena.decode_scratch_for(4, 8)
+    assert ds.gdp_in_db is not None and ds.gdp_in_db.shape == (32, 4 * cfg.gdp_n_v_heads)
+    assert ds.gdp_norm_out_q is not None and ds.gdp_norm_out_sf is not None
     assert ds.mix_in_q is not None and ds.mix_in_sf is not None
     # Verify total arena remains ~2.90 GiB (only +57 MiB over BF16 Flash).
     assert arena.nbytes < 3_100_000_000

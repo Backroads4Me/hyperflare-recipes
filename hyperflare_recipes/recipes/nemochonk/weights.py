@@ -14,7 +14,7 @@ packed MXFP4 on all 512-expert routed MoE layers.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -34,6 +34,7 @@ from hyperflare_recipes.components.sm103_mxfp4_csf import (
 from hyperflare_recipes.components.sm103_mxfp4_moe import pack_mxfp4_scales_to_mma
 from hyperflare_recipes.components.wide_residual import swizzled_mxfp8_scale_shape
 from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import LayerSpec, ModelConfig
 
@@ -70,7 +71,7 @@ class GdpWeights:
     a_log: torch.Tensor  # float32 [H]
     dt_bias: torch.Tensor  # float32 [H]
     o_norm: torch.Tensor  # bf16 [H * 64]
-    wo: LinearWeight  # [dim, H * 64] BF16
+    wo: LinearWeight  # [dim, H * 64] BF16 or MXFP8
     in_proj_db: LinearWeight | None = None  # separate [Decay + Beta, dim] BF16 when in_proj is MXFP8
 
 
@@ -547,6 +548,56 @@ def _load_vision_weights(
     )
 
 
+_SCRATCH_WEIGHT_FIELDS = frozenset(
+    {
+        "shared_w1_scale_phys",
+        "shared_w1_scale_view",
+        "shared_w2_scale_phys",
+        "shared_w2_scale_view",
+    }
+)
+
+
+def record_model_weights_numeric(weights: ModelWeights) -> int:
+    """Register every retained weight tensor in ``weights`` with Ignition's ``NumericStorage``.
+
+    Persistent-arena and mapped-host weight allocations bypass ``PackedWeights``, so
+    non-floating-point tensors (uint8 MXFP4/CSF weights, int32/uint16 CSF offset tables,
+    uint8 UE8M0 scales) and mapped-host BF16 tensors must be explicitly marked numeric to
+    prevent export reachability from scanning quantized weight bytes as pointers.
+    """
+    recorded = 0
+    seen: set[int] = set()
+
+    def _visit(obj: object) -> None:
+        nonlocal recorded
+        if obj is None:
+            return
+        if isinstance(obj, torch.Tensor):
+            oid = id(obj)
+            if oid not in seen:
+                seen.add(oid)
+                record_numeric_tensor(obj)
+                recorded += 1
+            return
+        if is_dataclass(obj) and not isinstance(obj, type):
+            for f in fields(obj):
+                if isinstance(obj, ModelWeights) and f.name in _SCRATCH_WEIGHT_FIELDS:
+                    continue
+                _visit(getattr(obj, f.name))
+            return
+        if isinstance(obj, (tuple, list)):
+            for item in obj:
+                _visit(item)
+            return
+        if isinstance(obj, dict):
+            for val in obj.values():
+                _visit(val)
+
+    _visit(weights)
+    return recorded
+
+
 def load_weights(
     snapshot: str | Path,
     device: torch.device,
@@ -555,7 +606,7 @@ def load_weights(
     embedding_storage: EmbeddingStorage = "device",
     vision: bool = False,
     vision_storage: EmbeddingStorage = "device",
-    dense_quantization: DenseQuantization = "checkpoint",
+    dense_quantization: DenseQuantization = "mxfp8-gdp",
     mtp: bool = True,
     draft_head_mxfp8: bool = True,
     allocate_csf_scratch: bool = True,
@@ -655,7 +706,7 @@ def load_weights(
                     a_log=persistent_copy(reader.get(f"{attn}.decay.A_log").float().contiguous()),
                     dt_bias=persistent_copy(reader.get(f"{attn}.decay.dt_bias").float().contiguous()),
                     o_norm=reader.get_persistent(f"{attn}.o_norm.weight"),
-                    wo=reader.get_linear(f"{attn}.wo"),
+                    wo=reader.get_linear(f"{attn}.wo", quantize_mxfp8=quant_gdp),
                 )
             else:
                 attn_w = _load_sparse_mqa(reader, p, is_mtp=False, quantize_mxfp8=quant_dense)
@@ -732,7 +783,7 @@ def load_weights(
                 core_storage=core_storage,
             )
 
-        return ModelWeights(
+        model_weights = ModelWeights(
             config=config,
             tok_embeddings=tok_embeddings,
             blocks=tuple(blocks),
@@ -750,5 +801,7 @@ def load_weights(
             csf_raw_scale_bytes=raw_scale_total,
             csf_compressed_scale_bytes=comp_scale_total,
         )
+        record_model_weights_numeric(model_weights)
+        return model_weights
     finally:
         reader.close()
