@@ -860,6 +860,38 @@ def _pack_prefill_absorb_kernel(
     tl.store(OutHidden + row * out_hid_stride + cols, hid_val, mask=mask)
 
 
+@triton.jit
+def _inject_vision_embeddings_kernel(
+    Embedding,
+    Arena,
+    TokenIndices,
+    FeatureSlot,
+    emb_row_stride,
+    arena_slot_stride,
+    arena_feat_stride,
+    n_slots,
+    n_feats,
+    DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """In-place zero-allocation injection of staged vision features into prefill embeddings."""
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.load(FeatureSlot).to(tl.int64)
+    if (slot < 0) | (slot >= n_slots):
+        return
+    idx = tl.load(TokenIndices + row).to(tl.int64)
+    if (idx < 0) | (idx >= n_feats):
+        return
+    src_base = Arena + slot * arena_slot_stride + idx * arena_feat_stride
+    dst_base = Embedding + row * emb_row_stride
+    offs_base = tl.arange(0, BLOCK_D)
+    for base in range(0, DIM, BLOCK_D):
+        offs = base + offs_base
+        mask = offs < DIM
+        vals = tl.load(src_base + offs, mask=mask)
+        tl.store(dst_base + offs, vals, mask=mask)
+
+
 def _lookup_embeddings(
     tok_embeddings: torch.Tensor,
     token_ids: torch.Tensor,
@@ -1109,6 +1141,36 @@ class PreparedNemoChonkGeneration:
         self.sample = bool(sample)
         self.absorb = absorb
         self.vision_state = vision_state
+        self._vision_inject_compiled = None
+        self._vision_inject_grid = None
+        self._vision_inject_block = 1024
+        if vision_state is not None and self.is_prefill:
+            emb_rows = int(decoder.scratch.streams_a.shape[0])
+            dim = int(weights.config.dim)
+            dummy_emb = (
+                embeddings_buf
+                if embeddings_buf is not None
+                else torch.empty((emb_rows, dim), dtype=torch.bfloat16, device=pool.backing.device)
+            )
+            self._vision_inject_grid = (emb_rows, 1, 1)
+            self._vision_inject_compiled = prepare_triton(
+                _inject_vision_embeddings_kernel,
+                (
+                    dummy_emb,
+                    vision_state.arena,
+                    vision_state.prefill.vision_token_indices[:emb_rows],
+                    vision_state.feature_slot,
+                    dummy_emb.stride(0),
+                    vision_state.arena.stride(0),
+                    vision_state.arena.stride(1),
+                    int(vision_state.arena.shape[0]),
+                    int(vision_state.arena.shape[1]),
+                    dim,
+                    self._vision_inject_block,
+                ),
+                self._vision_inject_grid,
+                num_warps=4,
+            ).compiled
 
         device = pool.backing.device
         vocab = weights.config.vocab_size
@@ -1217,7 +1279,28 @@ class PreparedNemoChonkGeneration:
             self.weights.tok_embeddings, metadata.token_ids, out=self._embeddings_buf
         )
         if self.vision_state is not None and self.is_prefill:
-            self.vision_state.inject(metadata, embeddings)
+            assert self._vision_inject_compiled is not None and self._vision_inject_grid is not None
+            vs = self.vision_state
+            emb_rows = int(embeddings.shape[0])
+            launch_triton(
+                _inject_vision_embeddings_kernel,
+                self._vision_inject_compiled,
+                (
+                    embeddings,
+                    vs.arena,
+                    vs.prefill.vision_token_indices[:emb_rows],
+                    vs.feature_slot,
+                    embeddings.stride(0),
+                    vs.arena.stride(0),
+                    vs.arena.stride(1),
+                    int(vs.arena.shape[0]),
+                    int(vs.arena.shape[1]),
+                    int(self.weights.config.dim),
+                    self._vision_inject_block,
+                ),
+                self._vision_inject_grid,
+                num_warps=4,
+            )
         final_hidden = self.decoder.forward_embeddings(embeddings)
 
         if self.scoring is not None:
@@ -1237,7 +1320,9 @@ class PreparedNemoChonkGeneration:
 
         if self.sample:
             assert self.head is not None
-            logits = self.head.run_into(sample_hidden, self._sample_logits_buf)
+            logits = self.head.run_into(
+                sample_hidden, self._sample_logits_buf, workspace=self.decoder.scratch.gemm_workspace
+            )
             self.completion.run(logits)
         else:
             self.completion.record_completion()
@@ -1263,6 +1348,7 @@ class SpeculativePreparation:
         sequence: torch.Tensor,
         max_seq_len: int,
         stream_overlap: bool = True,
+        side_stream: torch.cuda.Stream | None = None,
         use_inline_csf: bool = True,
         use_fused_finalize: bool = True,
         gemm_workspace: torch.Tensor | None = None,
@@ -1283,6 +1369,11 @@ class SpeculativePreparation:
         self.sequence = sequence
         self.max_seq_len = max_seq_len
         self.stream_overlap = stream_overlap
+        self.side_stream = (
+            (side_stream if side_stream is not None else torch.cuda.Stream(device=device))
+            if stream_overlap
+            else None
+        )
         self.use_inline_csf = use_inline_csf
         self.use_fused_finalize = use_fused_finalize
         self._gemm_workspace = gemm_workspace
@@ -1409,6 +1500,7 @@ class PreparedNemoChonkRound:
             steps_per_req=width,
             max_seq_len=o.max_seq_len,
             stream_overlap=o.stream_overlap,
+            side_stream=o.side_stream,
             use_inline_csf=o.use_inline_csf,
             use_fused_finalize=o.use_fused_finalize,
             entry_embeddings=self._target_emb,
@@ -2046,7 +2138,9 @@ class PreparedNemoChonkRound:
             logits = self._target_logits_buf.view(b, w, vocab)
         else:
             assert self.target_head is not None
-            logits_flat = self.target_head.run_into(hidden_flat, self._target_logits_buf)
+            logits_flat = self.target_head.run_into(
+                hidden_flat, self._target_logits_buf, workspace=self._target_gemm_ws
+            )
             logits = logits_flat.view(b, w, vocab)
 
         target_probs, target_valid, _ = target_dist.run(

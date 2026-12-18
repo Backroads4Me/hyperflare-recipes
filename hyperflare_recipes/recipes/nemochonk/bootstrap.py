@@ -602,18 +602,23 @@ def _seed_decoder_side_streams(
         del ws, a_fp8, b_fp8, sf, out, a512, out512
 
     seen: set[int] = set()
-    graph_pool = getattr(core_storage, "graph_pool", None)
+    side_streams: list[torch.cuda.Stream] = []
     for decoder in decoders:
         aux = getattr(decoder, "side_stream", None)
         if aux is None or aux.cuda_stream in seen:
             continue
         seen.add(aux.cuda_stream)
-        pool_ctx = nullcontext() if graph_pool is None else torch.cuda.use_mem_pool(graph_pool)
-        with torch.cuda.device(device), torch.cuda.stream(aux), pool_ctx:
-            operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
-            out = torch.empty_like(operand)
-            torch.mm(operand, operand, out=out)
-        aux.synchronize()
+        side_streams.append(aux)
+    # When exporting with CoreStorage, let capture_forwards() seed the shared side stream via
+    # session._extra_auxiliary_streams inside warmup_pool / cublas_workspace_pool so graph_pool
+    # stays clean and _clear_warmup_cublas_workspaces() can reclaim warmup blocks.
+    if core_storage is None:
+        for aux in side_streams:
+            with torch.cuda.device(device), torch.cuda.stream(aux):
+                operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
+                out = torch.empty_like(operand)
+                torch.mm(operand, operand, out=out)
+            aux.synchronize()
 
 
 def _attach_grammar_delivery(requests, config, completion, *, frame, shard):
@@ -902,6 +907,10 @@ def prepare_rank(
         if vision_state is not None:
             all_scratches.extend((vision_state.arena, vision_state.generation, vision_state.count))
 
+        shared_side_stream = torch.cuda.Stream(device=device) if config.stream_overlap else None
+        if shared_side_stream is not None:
+            session._extra_auxiliary_streams = (shared_side_stream,)
+
         speculation: SpeculativePreparation | None = None
         if config.mtp:
             speculation = SpeculativePreparation(
@@ -915,6 +924,7 @@ def prepare_rank(
                 sequence=sequence,
                 max_seq_len=config.context,
                 stream_overlap=config.stream_overlap,
+                side_stream=shared_side_stream,
                 use_inline_csf=config.use_inline_csf,
                 use_fused_finalize=config.use_fused_finalize,
                 gemm_workspace=scratch_arena.decode_gemm_workspace,
@@ -990,6 +1000,7 @@ def prepare_rank(
                     name=vis_name,
                     staging=vision_staging,
                     rope_tables=vision_rope_tables,
+                    gemm_workspace=scratch_arena.prefill_scratch.gemm_workspace,
                 )
                 vis_forward = PreparedNemoChonkVisionGeneration(
                     encoder, vision_inputs, vision_state, completion, frame, sequence
@@ -1046,6 +1057,7 @@ def prepare_rank(
                             # Prefill runs sequentially so MoE scratch aliases mixer/indexer arenas;
                             # decode/speculative keep side-stream overlap over disjoint regions.
                             stream_overlap=False if is_prefill else config.stream_overlap,
+                            side_stream=None if is_prefill else shared_side_stream,
                             use_inline_csf=config.use_inline_csf,
                             use_fused_finalize=config.use_fused_finalize,
                             entry_embeddings=emb_buf,

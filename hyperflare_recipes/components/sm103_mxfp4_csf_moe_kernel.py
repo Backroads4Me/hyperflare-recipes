@@ -6251,14 +6251,11 @@ class Sm103InlineCsfMxfp4Experts:
         self.post_norm_weight = post_norm_weight
         self.post_norm_eps = float(post_norm_eps)
         if low_m_threshold is None:
-            # Auto-dispatch the zero-permute low-M kernel only where cold-DRAM
-            # GB300 benchmarks beat the CuTe-DSL grouped GEMM (M=1 on Flash,
-            # M<=2 on Nano) and when the caller did not pin an explicit tactic
-            # or request deterministic unfused CuTe-DSL parity.
-            if use_fused_finalize and default_tactic is None and tile_size is None:
-                self.low_m_threshold = 1 if hidden_size >= 1536 else 2
-            else:
-                self.low_m_threshold = 0
+            # SM103 tcgen05 inline-CSF grouped GEMM (tile_size=16) outperforms
+            # the scalar FP32-accumulating direct low-M kernel at all M >= 1 on
+            # GB300 for both Nano and Flash shapes; keep low-M opt-in via
+            # explicit low_m_threshold.
+            self.low_m_threshold = 0
         else:
             self.low_m_threshold = int(low_m_threshold)
             if not (0 <= self.low_m_threshold <= 8):

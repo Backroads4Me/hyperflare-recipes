@@ -639,6 +639,7 @@ class PreparedPixtralVisionEncoder:
         name: str = "vision",
         staging: _PixtralStagingBuffers | None = None,
         rope_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        gemm_workspace: torch.Tensor | None = None,
     ) -> None:
         cfg = weights.config
         device = scratch.hidden.device
@@ -663,6 +664,7 @@ class PreparedPixtralVisionEncoder:
         self.rope_tables = (
             rope_tables if rope_tables is not None else build_pixtral_rope2d_tables(cfg, device)
         )
+        self.gemm_workspace = gemm_workspace
 
         # Prepared BF16 projections (SM103 dense FlashInfer GEMMs via UnquantizedProjection).
         if self.staged:
@@ -744,6 +746,7 @@ class PreparedPixtralVisionEncoder:
             )
 
         # Shared bidirectional varlen FlashAttention across all 30 layers for this bucket.
+        # Bound directly to scratch.attn_out (no .functional()) so graph capture allocates zero bytes.
         self.attention = PreparedVarlenAttention(
             scratch.query,
             scratch.key,
@@ -754,7 +757,7 @@ class PreparedPixtralVisionEncoder:
             workspace=workspace,
             name=f"{name}.attn",
             softmax_scale=cfg.head_dim ** -0.5,
-        ).functional(session=session)
+        )
 
         # Pre-compile all fused Triton kernels for zero-overhead CUDA graph replay.
         h = cfg.hidden_size
@@ -889,7 +892,7 @@ class PreparedPixtralVisionEncoder:
         else:
             ln_pre_w = w.ln_pre
 
-        self.patch_proj(s.patch_input)
+        self.patch_proj(s.patch_input, workspace=self.gemm_workspace)
         launch_triton(
             _pixtral_rmsnorm_kernel,
             self._norm_compiled,
@@ -941,7 +944,7 @@ class PreparedPixtralVisionEncoder:
                     num_warps=4,
                 )
 
-            wqkv_p(s.normed)
+            wqkv_p(s.normed, workspace=self.gemm_workspace)
             launch_triton(
                 _pixtral_qkv_rope2d_split_kernel,
                 self._qkv_compiled,
@@ -964,8 +967,8 @@ class PreparedPixtralVisionEncoder:
                 self._qkv_grid,
                 num_warps=2,
             )
-            attended = self.attention(s.query, s.key, s.value, m.cu_seqlens)
-            wo_p(attended.view(self.capacity, h))
+            self.attention()
+            wo_p(s.attn_out, workspace=self.gemm_workspace)
 
             # Fused attention residual add + pre-FFN RMSNorm
             launch_triton(
@@ -976,7 +979,7 @@ class PreparedPixtralVisionEncoder:
                 num_warps=4,
             )
 
-            w13_p(s.normed)
+            w13_p(s.normed, workspace=self.gemm_workspace)
             launch_triton(
                 _pixtral_swiglu_silu_kernel,
                 self._swiglu_compiled,
@@ -984,7 +987,7 @@ class PreparedPixtralVisionEncoder:
                 self._swiglu_grid,
                 num_warps=4,
             )
-            w2_p(s.ffn_act)
+            w2_p(s.ffn_act, workspace=self.gemm_workspace)
 
         # 3. Final FFN residual add fused with pre_mm_projector_norm
         if self.staged:
@@ -1014,8 +1017,8 @@ class PreparedPixtralVisionEncoder:
             self._merge_grid,
             num_warps=4,
         )
-        self.merger_proj(s.merged_in)
-        self.adapter_in_proj(s.merged_out)
+        self.merger_proj(s.merged_in, workspace=self.gemm_workspace)
+        self.adapter_in_proj(s.merged_out, workspace=self.gemm_workspace)
         launch_triton(
             _pixtral_gelu_tanh_inplace_kernel,
             self._gelu_compiled,
@@ -1029,7 +1032,7 @@ class PreparedPixtralVisionEncoder:
             self._gelu_grid,
             num_warps=4,
         )
-        self.adapter_out_proj(s.adapter_mid)
+        self.adapter_out_proj(s.adapter_mid, workspace=self.gemm_workspace)
         launch_triton(
             _mask_features_rows_kernel,
             self._mask_out_compiled,

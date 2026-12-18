@@ -37,9 +37,9 @@ _INDEX_DIM = 128
 _DECODE_BLOCK_N = 32
 _PREFILL_BLOCK_N = 64
 _SPLIT_ROWS = 128
-_PREFILL_WIN_COLS = 65536
+_PREFILL_WIN_COLS = 262144
 _LONG_CAND_CAP = 4096
-_LONG_PROBE_PAGES = 32
+_LONG_PROBE_PAGES = 64
 
 
 def mqa_splits_for(rows: int) -> int:
@@ -1289,11 +1289,13 @@ def _prefill_long_filter_chunk_kernel(
     TOPK: tl.constexpr,
     WIN_COLS: tl.constexpr,
     BLOCK_Q: tl.constexpr,
+    SPLIT_K: tl.constexpr,
     CAND_CAP: tl.constexpr,
 ):
     if tl.load(HasLong) == 0:
         return
     q_tile = tl.program_id(0)
+    split = tl.program_id(1)
     local_q = q_tile * BLOCK_Q
     q_start = q_chunk_start + local_q
     q_offs = tl.arange(0, BLOCK_Q)
@@ -1307,53 +1309,169 @@ def _prefill_long_filter_chunk_kernel(
     if max_len <= WIN_COLS:
         return
 
+    total_pages = tl.cdiv(max_len, PAGE_SIZE)
+    pps = tl.cdiv(total_pages, SPLIT_K)
+    p_beg = split * pps
+    p_end = tl.minimum(p_beg + pps, total_pages)
+    if p_beg >= p_end:
+        return
+
     tau_u = tl.load(RowTau + q_rows, mask=q_valid, other=0)
     q_base = Q_fp8 + q_rows[:, None].to(tl.int64) * (N_HEADS_PAD * 128) + d_offs[None, :]
     w_base = W_fp32 + q_rows.to(tl.int64) * N_HEADS_PAD
     local_rows = local_q + q_offs
-    buf_len = tl.zeros((BLOCK_Q,), dtype=tl.int32)
     gt_total = tl.zeros((BLOCK_Q,), dtype=tl.int32)
-    total_pages = tl.cdiv(max_len, PAGE_SIZE)
 
-    for lp in range(0, total_pages):
-        k_pos = lp * PAGE_SIZE + k_offs
-        page = tl.maximum(tl.load(BlockTable + tl.minimum(lp, TABLE_WIDTH - 1)).to(tl.int64), 0)
-        page_base = KvFused + page * kv_page_stride
-        k_t = tl.trans(
-            tl.load(page_base + k_offs[:, None] * 128 + d_offs[None, :]).to(
-                tl.float8e4nv, bitcast=True
+    if N_HEADS == 4:
+        q0 = tl.load(q_base + 0 * 128, mask=q_valid[:, None], other=0.0)
+        q1 = tl.load(q_base + 1 * 128, mask=q_valid[:, None], other=0.0)
+        q2 = tl.load(q_base + 2 * 128, mask=q_valid[:, None], other=0.0)
+        q3 = tl.load(q_base + 3 * 128, mask=q_valid[:, None], other=0.0)
+        w0 = tl.load(w_base + 0, mask=q_valid, other=0.0)[:, None]
+        w1 = tl.load(w_base + 1, mask=q_valid, other=0.0)[:, None]
+        w2 = tl.load(w_base + 2, mask=q_valid, other=0.0)[:, None]
+        w3 = tl.load(w_base + 3, mask=q_valid, other=0.0)[:, None]
+        for lp in range(p_beg, p_end):
+            k_pos = lp * PAGE_SIZE + k_offs
+            page = tl.maximum(tl.load(BlockTable + tl.minimum(lp, TABLE_WIDTH - 1)).to(tl.int64), 0)
+            page_base = KvFused + page * kv_page_stride
+            k_t = tl.trans(
+                tl.load(
+                    page_base + k_offs[:, None] * 128 + d_offs[None, :],
+                    eviction_policy="evict_last",
+                ).to(tl.float8e4nv, bitcast=True)
             )
-        )
-        k_sc = tl.load((page_base + PAGE_SIZE * 128).to(tl.pointer_type(tl.float32)) + k_offs)
-        scores = tl.zeros((BLOCK_Q, PAGE_SIZE), dtype=tl.float32)
-        for h in tl.static_range(N_HEADS):
-            q_h = tl.load(q_base + h * 128, mask=q_valid[:, None], other=0.0)
-            w_h = tl.load(w_base + h, mask=q_valid, other=0.0)[:, None]
-            scores += tl.maximum(tl.dot(q_h, k_t, out_dtype=tl.float32), 0.0) * w_h
-        scores = scores * k_sc[None, :]
-        s_clean = tl.where(scores == 0.0, 0.0, scores)
-        bits = s_clean.to(tl.uint32, bitcast=True)
-        u = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
+            k_sc = tl.load((page_base + PAGE_SIZE * 128).to(tl.pointer_type(tl.float32)) + k_offs)
+            scores = (
+                tl.maximum(tl.dot(q0, k_t, out_dtype=tl.float32), 0.0) * w0
+                + tl.maximum(tl.dot(q1, k_t, out_dtype=tl.float32), 0.0) * w1
+                + tl.maximum(tl.dot(q2, k_t, out_dtype=tl.float32), 0.0) * w2
+                + tl.maximum(tl.dot(q3, k_t, out_dtype=tl.float32), 0.0) * w3
+            ) * k_sc[None, :]
+            s_clean = tl.where(scores == 0.0, 0.0, scores)
+            bits = s_clean.to(tl.uint32, bitcast=True)
+            u = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
 
-        valid_k = (k_pos[None, :] < row_lens[:, None]) & (row_lens[:, None] > WIN_COLS)
-        gt_mask = valid_k & (u > tau_u[:, None])
-        accept = gt_mask | (valid_k & (u == tau_u[:, None]) & (buf_len[:, None] < TOPK))
-        gt_total += tl.sum(gt_mask.to(tl.int32), axis=1)
-        acc_cnt = tl.sum(accept.to(tl.int32), axis=1)
-        if tl.max(acc_cnt, axis=0) > 0:
-            lpos = tl.cumsum(accept.to(tl.int32), axis=1) - 1
-            wpos = buf_len[:, None] + lpos
-            smask = accept & (wpos < CAND_CAP)
-            packed = (u.to(tl.uint64) << 32) | k_pos[None, :].to(tl.uint64)
-            tl.store(
-                CandBuf + local_rows[:, None].to(tl.int64) * CAND_CAP + wpos.to(tl.int64),
-                packed,
-                mask=smask,
+            valid_k = (k_pos[None, :] < row_lens[:, None]) & (row_lens[:, None] > WIN_COLS)
+            gt_mask = valid_k & (u > tau_u[:, None])
+            accept = valid_k & (u >= tau_u[:, None])
+            gt_total += tl.sum(gt_mask.to(tl.int32), axis=1)
+            acc_cnt = tl.sum(accept.to(tl.int32), axis=1)
+            if tl.max(acc_cnt, axis=0) > 0:
+                base_pos = tl.atomic_add(
+                    RowBufLen + local_rows, acc_cnt, mask=q_valid & (acc_cnt > 0)
+                )
+                lpos = tl.cumsum(accept.to(tl.int32), axis=1) - 1
+                wpos = base_pos[:, None] + lpos
+                smask = accept & (wpos < CAND_CAP)
+                packed = (u.to(tl.uint64) << 32) | k_pos[None, :].to(tl.uint64)
+                tl.store(
+                    CandBuf + local_rows[:, None].to(tl.int64) * CAND_CAP + wpos.to(tl.int64),
+                    packed,
+                    mask=smask,
+                )
+    elif N_HEADS == 8:
+        q0 = tl.load(q_base + 0 * 128, mask=q_valid[:, None], other=0.0)
+        q1 = tl.load(q_base + 1 * 128, mask=q_valid[:, None], other=0.0)
+        q2 = tl.load(q_base + 2 * 128, mask=q_valid[:, None], other=0.0)
+        q3 = tl.load(q_base + 3 * 128, mask=q_valid[:, None], other=0.0)
+        q4 = tl.load(q_base + 4 * 128, mask=q_valid[:, None], other=0.0)
+        q5 = tl.load(q_base + 5 * 128, mask=q_valid[:, None], other=0.0)
+        q6 = tl.load(q_base + 6 * 128, mask=q_valid[:, None], other=0.0)
+        q7 = tl.load(q_base + 7 * 128, mask=q_valid[:, None], other=0.0)
+        w0 = tl.load(w_base + 0, mask=q_valid, other=0.0)[:, None]
+        w1 = tl.load(w_base + 1, mask=q_valid, other=0.0)[:, None]
+        w2 = tl.load(w_base + 2, mask=q_valid, other=0.0)[:, None]
+        w3 = tl.load(w_base + 3, mask=q_valid, other=0.0)[:, None]
+        w4 = tl.load(w_base + 4, mask=q_valid, other=0.0)[:, None]
+        w5 = tl.load(w_base + 5, mask=q_valid, other=0.0)[:, None]
+        w6 = tl.load(w_base + 6, mask=q_valid, other=0.0)[:, None]
+        w7 = tl.load(w_base + 7, mask=q_valid, other=0.0)[:, None]
+        for lp in range(p_beg, p_end):
+            k_pos = lp * PAGE_SIZE + k_offs
+            page = tl.maximum(tl.load(BlockTable + tl.minimum(lp, TABLE_WIDTH - 1)).to(tl.int64), 0)
+            page_base = KvFused + page * kv_page_stride
+            k_t = tl.trans(
+                tl.load(
+                    page_base + k_offs[:, None] * 128 + d_offs[None, :],
+                    eviction_policy="evict_last",
+                ).to(tl.float8e4nv, bitcast=True)
             )
-            buf_len += acc_cnt
+            k_sc = tl.load((page_base + PAGE_SIZE * 128).to(tl.pointer_type(tl.float32)) + k_offs)
+            scores = (
+                tl.maximum(tl.dot(q0, k_t, out_dtype=tl.float32), 0.0) * w0
+                + tl.maximum(tl.dot(q1, k_t, out_dtype=tl.float32), 0.0) * w1
+                + tl.maximum(tl.dot(q2, k_t, out_dtype=tl.float32), 0.0) * w2
+                + tl.maximum(tl.dot(q3, k_t, out_dtype=tl.float32), 0.0) * w3
+                + tl.maximum(tl.dot(q4, k_t, out_dtype=tl.float32), 0.0) * w4
+                + tl.maximum(tl.dot(q5, k_t, out_dtype=tl.float32), 0.0) * w5
+                + tl.maximum(tl.dot(q6, k_t, out_dtype=tl.float32), 0.0) * w6
+                + tl.maximum(tl.dot(q7, k_t, out_dtype=tl.float32), 0.0) * w7
+            ) * k_sc[None, :]
+            s_clean = tl.where(scores == 0.0, 0.0, scores)
+            bits = s_clean.to(tl.uint32, bitcast=True)
+            u = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
 
-    tl.store(RowBufLen + local_rows, buf_len, mask=q_valid)
-    tl.store(RowGtCnt + local_rows, gt_total, mask=q_valid)
+            valid_k = (k_pos[None, :] < row_lens[:, None]) & (row_lens[:, None] > WIN_COLS)
+            gt_mask = valid_k & (u > tau_u[:, None])
+            accept = valid_k & (u >= tau_u[:, None])
+            gt_total += tl.sum(gt_mask.to(tl.int32), axis=1)
+            acc_cnt = tl.sum(accept.to(tl.int32), axis=1)
+            if tl.max(acc_cnt, axis=0) > 0:
+                base_pos = tl.atomic_add(
+                    RowBufLen + local_rows, acc_cnt, mask=q_valid & (acc_cnt > 0)
+                )
+                lpos = tl.cumsum(accept.to(tl.int32), axis=1) - 1
+                wpos = base_pos[:, None] + lpos
+                smask = accept & (wpos < CAND_CAP)
+                packed = (u.to(tl.uint64) << 32) | k_pos[None, :].to(tl.uint64)
+                tl.store(
+                    CandBuf + local_rows[:, None].to(tl.int64) * CAND_CAP + wpos.to(tl.int64),
+                    packed,
+                    mask=smask,
+                )
+    else:
+        for lp in range(p_beg, p_end):
+            k_pos = lp * PAGE_SIZE + k_offs
+            page = tl.maximum(tl.load(BlockTable + tl.minimum(lp, TABLE_WIDTH - 1)).to(tl.int64), 0)
+            page_base = KvFused + page * kv_page_stride
+            k_t = tl.trans(
+                tl.load(
+                    page_base + k_offs[:, None] * 128 + d_offs[None, :],
+                    eviction_policy="evict_last",
+                ).to(tl.float8e4nv, bitcast=True)
+            )
+            k_sc = tl.load((page_base + PAGE_SIZE * 128).to(tl.pointer_type(tl.float32)) + k_offs)
+            scores = tl.zeros((BLOCK_Q, PAGE_SIZE), dtype=tl.float32)
+            for h in tl.static_range(N_HEADS):
+                q_h = tl.load(q_base + h * 128, mask=q_valid[:, None], other=0.0)
+                w_h = tl.load(w_base + h, mask=q_valid, other=0.0)[:, None]
+                scores += tl.maximum(tl.dot(q_h, k_t, out_dtype=tl.float32), 0.0) * w_h
+            scores = scores * k_sc[None, :]
+            s_clean = tl.where(scores == 0.0, 0.0, scores)
+            bits = s_clean.to(tl.uint32, bitcast=True)
+            u = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
+
+            valid_k = (k_pos[None, :] < row_lens[:, None]) & (row_lens[:, None] > WIN_COLS)
+            gt_mask = valid_k & (u > tau_u[:, None])
+            accept = valid_k & (u >= tau_u[:, None])
+            gt_total += tl.sum(gt_mask.to(tl.int32), axis=1)
+            acc_cnt = tl.sum(accept.to(tl.int32), axis=1)
+            if tl.max(acc_cnt, axis=0) > 0:
+                base_pos = tl.atomic_add(
+                    RowBufLen + local_rows, acc_cnt, mask=q_valid & (acc_cnt > 0)
+                )
+                lpos = tl.cumsum(accept.to(tl.int32), axis=1) - 1
+                wpos = base_pos[:, None] + lpos
+                smask = accept & (wpos < CAND_CAP)
+                packed = (u.to(tl.uint64) << 32) | k_pos[None, :].to(tl.uint64)
+                tl.store(
+                    CandBuf + local_rows[:, None].to(tl.int64) * CAND_CAP + wpos.to(tl.int64),
+                    packed,
+                    mask=smask,
+                )
+
+    tl.atomic_add(RowGtCnt + local_rows, gt_total, mask=q_valid & (gt_total > 0))
 
 
 @triton.jit
@@ -1396,7 +1514,7 @@ def _prefill_long_finalize_chunk_kernel(
     cand_offs = tl.arange(0, CAND_CAP)
     row_cand = CandBuf + local_r.to(tl.int64) * CAND_CAP
 
-    if (gt_cnt <= CAND_CAP) & (buf_len >= TOPK):
+    if (buf_len <= CAND_CAP) & (buf_len >= TOPK):
         n_valid = tl.minimum(buf_len, CAND_CAP)
         vals = tl.load(row_cand + cand_offs, mask=cand_offs < n_valid, other=0)
         sorted_vals = tl.sort(vals, descending=True)
@@ -2435,7 +2553,9 @@ class Sm103NemochonkIndexer:
                 **self._long_tau_opts,
             )
 
-            filt_bq = 32 if long_chunk_q >= 32 else max(16, triton.next_power_of_2(long_chunk_q))
+            filt_bq = 64 if long_chunk_q >= 64 else (32 if long_chunk_q >= 32 else max(16, triton.next_power_of_2(long_chunk_q)))
+            filt_q_tiles = triton.cdiv(long_chunk_q, filt_bq)
+            filt_split_k = max(1, min(16, sm_count // max(1, filt_q_tiles)))
             self._long_filter_opts = {
                 "TABLE_WIDTH": table_width,
                 "PAGE_SIZE": self.page_size,
@@ -2444,6 +2564,7 @@ class Sm103NemochonkIndexer:
                 "TOPK": self.topk,
                 "WIN_COLS": win_cols,
                 "BLOCK_Q": filt_bq,
+                "SPLIT_K": filt_split_k,
                 "CAND_CAP": cand_cap,
             }
             self._long_fin_opts = {
@@ -2458,7 +2579,7 @@ class Sm103NemochonkIndexer:
             self._long_chunks: list[tuple[tuple, tuple, tuple, tuple]] = []
             for c0 in range(0, self.rows, long_chunk_q):
                 c_rows = min(long_chunk_q, self.rows - c0)
-                f_grid = (triton.cdiv(c_rows, filt_bq), 1, 1)
+                f_grid = (triton.cdiv(c_rows, filt_bq), filt_split_k, 1)
                 f_args = (
                     self.q_fp8,
                     self.weights_fp32,
@@ -2572,6 +2693,8 @@ class Sm103NemochonkIndexer:
                     **self._long_tau_opts,
                 )
                 for f_grid, f_args, fin_grid, fin_args in self._long_chunks:
+                    self._long_row_buf_len.zero_()
+                    self._long_row_gt_cnt.zero_()
                     launch_triton(
                         _prefill_long_filter_chunk_kernel,
                         self._long_filter_compiled,

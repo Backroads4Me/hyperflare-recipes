@@ -323,6 +323,12 @@ class NemoChonkScratchArena:
                     1, p_rows, config.mtp_dsa_n_heads, context
                 )
                 p_tile_n = max(p_tile_n, mtp_tile_n)
+            # Size prefill_idx_logits to hold 512 MiB (Nano) / 1024 MiB (Flash) for 256K-wide
+            # Tensor-Core indexer windows (chunk_q=512/1024) while remaining under Sub-phase U5
+            # (MoE) peak so zero additional HBM is added to the shared scratch arena.
+            if context >= 262144:
+                target_rows = 256 if dim >= 6144 else 128
+                p_tile_n = max(p_tile_n, max(1, (target_rows * 1048576) // context))
             prefill_idx_logits = arena.alloc((p_tile_n, context), torch.float32)
 
             # Sub-phase U3: Dense FFN (mutually exclusive with GDP / MQA / MoE)

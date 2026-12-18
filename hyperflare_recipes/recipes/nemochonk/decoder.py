@@ -760,6 +760,7 @@ class PreparedNemoChonkDecoder:
         steps_per_req: int = 1,
         max_seq_len: int = 8192,
         stream_overlap: bool = True,
+        side_stream: torch.cuda.Stream | None = None,
         use_inline_csf: bool = True,
         use_fused_finalize: bool = True,
         entry_embeddings: torch.Tensor | None = None,
@@ -773,7 +774,11 @@ class PreparedNemoChonkDecoder:
         self.batch_size = batch_size
         self.steps_per_req = steps_per_req
         self.stream_overlap = stream_overlap
-        self.side_stream = torch.cuda.Stream(device=scratch.streams_a.device) if stream_overlap else None
+        self.side_stream = (
+            (side_stream if side_stream is not None else torch.cuda.Stream(device=scratch.streams_a.device))
+            if stream_overlap
+            else None
+        )
         self.fork_event = torch.cuda.Event() if stream_overlap else None
         self.join_event = torch.cuda.Event() if stream_overlap else None
         self._entry_embeddings = entry_embeddings
