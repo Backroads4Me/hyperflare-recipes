@@ -135,8 +135,8 @@ _NANO_CHECKPOINT = Checkpoint(
     scale_compressed_device_bytes={"csf": 56_114_000_000},
     ranks={
         1: RankCosts(
-            28_902_144,
-            411_904,
+            28_838_656,
+            380_160,
             _NANO_GRAPH_BYTES,
             vision_bytes=_NANO_VISION_BYTES,
             vision_slot_bytes=_NANO_VISION_SLOT_BYTES,
@@ -169,8 +169,8 @@ _FLASH_CHECKPOINT = Checkpoint(
     scale_compressed_device_bytes={"csf": 241_340_000_000},
     ranks={
         1: RankCosts(
-            59_853_568,
-            580_864,
+            59_790_080,
+            549_120,
             _FLASH_GRAPH_BYTES,
             vision_bytes=_FLASH_VISION_BYTES,
             vision_slot_bytes=_FLASH_VISION_SLOT_BYTES,
@@ -213,7 +213,6 @@ RECIPE = Recipe(
     served_model_name="NemoChonk-Nano-95B-A7B-Preview",
     prepare=prepare,
     usage=usage,
-    match_metadata=_match_nemochonk_metadata,
     # Verified against both Nano and Flash model cards (README.md: "Recommended sampling:
     # temperature=1.0, top_p=1.0 and min_p=0.005").
     sampling_defaults=SamplingDefaults(
@@ -228,14 +227,14 @@ RECIPE = Recipe(
     checkpoints=(_NANO_CHECKPOINT, _FLASH_CHECKPOINT),
     context=1048576,
     page_tokens=64,
-    verification_rows=None,
+    verification_rows=0,
     parameters=NemoChonkParameters(
         max_concurrency=32,
         max_concurrency_limit=32,
         prefill_chunk=8192,
         speculation=SpeculationParameters(
-            draft_tokens=3,
-            max_draft_tokens=3,
+            draft_tokens=5,
+            max_draft_tokens=7,
             token_capacity=128,
             packed_verification=False,
             graph_budget=32,
@@ -247,8 +246,8 @@ RECIPE = Recipe(
     ranks=MappingProxyType(
         {
             1: RankCosts(
-                28_902_144,
-                411_904,
+                28_838_656,
+                380_160,
                 _NANO_GRAPH_BYTES,
                 vision_bytes=_NANO_VISION_BYTES,
                 vision_slot_bytes=_NANO_VISION_SLOT_BYTES,

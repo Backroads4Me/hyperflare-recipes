@@ -84,6 +84,11 @@ class SparseMqaWeights:
     indexer_wk_weights: LinearWeight  # fused [128 + idx_heads, dim] BF16
     indexer_k_norm_w: torch.Tensor
     indexer_k_norm_b: torch.Tensor
+    # Optional zero-copy packed views eliminating separate indexer_wk_weights GEMM (BF16 Flash)
+    # and avoiding wasted Q projection during MTP cache_only absorption.
+    wqkv_idx_wk: LinearWeight | None = None  # [Q + K + V + 128 + idx_heads, dim] BF16 when packed
+    wkv_cache_only: LinearWeight | None = None  # [K + V (+ 128 if BF16 packed), dim] zero-copy slice
+    wkv_includes_idx_k: bool = False
 
 
 @dataclass(frozen=True)
@@ -143,6 +148,7 @@ class ModelWeights:
     output_weight: torch.Tensor  # BF16 [vocab, dim]
     mtp: MtpWeights | None
     scale_compression: ScaleCompression
+    draft_head_mxfp8: LinearWeight | None = None
     vision: PixtralVisionWeights | None = None
     # Shared CuTe MMA scale scratch when using external CSF expansion (None with inline CSF).
     shared_w1_scale_phys: torch.Tensor | None = None
@@ -305,19 +311,93 @@ class _ConsolidatedReader:
         self._handles.clear()
 
 
+def _quantize_draft_head_mxfp8(output_weight: torch.Tensor) -> LinearWeight:
+    """Quantize BF16 ``output.weight [V, K]`` into persistent MXFP8 for fast MTP draft heads.
+
+    Speculative verification evaluates exact BF16 ``output_weight`` so an MXFP8
+    proposal head (cos=0.9991, E[accept]=0.968+ even under 6.5x weight outliers)
+    preserves the exact target distribution while cutting draft head HBM reads 2x.
+    """
+    import flashinfer
+
+    wq, wsf = flashinfer.mxfp8_quantize(output_weight.contiguous(), is_sf_swizzled_layout=True)
+    return LinearWeight(
+        weight=persistent_copy(wq.contiguous()),
+        scale=persistent_copy(wsf.contiguous()),
+    )
+
+
+def _slice_mxfp8_rows(lw: LinearWeight, start_row: int, end_row: int) -> LinearWeight | None:
+    """Zero-copy row slice of an MXFP8 ``LinearWeight`` when bounds are 128-row aligned."""
+    if not lw.is_mxfp8 or lw.scale is None:
+        return None
+    if start_row % 128 != 0 or end_row % 128 != 0:
+        return None
+    n, k = lw.weight.shape
+    pad_n, pad_c = swizzled_mxfp8_scale_shape(n, k)
+    tile_stride = (pad_c // 4) * 512
+    sf_start = (start_row // 128) * tile_stride
+    sf_end = (end_row // 128) * tile_stride
+    if sf_end > lw.scale.numel():
+        return None
+    return LinearWeight(weight=lw.weight[start_row:end_row], scale=lw.scale[sf_start:sf_end])
+
+
 def _load_sparse_mqa(reader: _ConsolidatedReader, prefix: str, *, is_mtp: bool) -> SparseMqaWeights:
     attn = f"{prefix}.attention"
+    q_has_qscale = reader.has(f"{attn}.wq.qscale_weight")
+    idx_has_qscale = reader.has(f"{attn}.indexer.wk.qscale_weight")
+    # When both attention QKV and indexer WK/weights are unquantized BF16 (Flash), pack all five
+    # projections into one persistent tensor [Q; K; V; idx_k; idx_w] so:
+    # - full forward runs one GEMM instead of two (eliminating 12 tiny indexer_wk GEMVs),
+    # - MTP cache_only slices [K; V; idx_k] as a single contiguous zero-copy view (14x smaller),
+    # - existing wqkv and indexer_wk_weights fields remain zero-copy views with 0 extra HBM.
+    if not q_has_qscale and not idx_has_qscale:
+        wq_t = reader.get(f"{attn}.wq.weight")
+        wk_t = reader.get(f"{attn}.wk.weight")
+        wv_t = reader.get(f"{attn}.wv.weight")
+        idx_wk_t = reader.get(f"{attn}.indexer.wk.weight")
+        idx_w_t = reader.get(f"{attn}.indexer.weights_proj.weight")
+        q_rows = int(wq_t.shape[0])
+        kv_rows = int(wk_t.shape[0] + wv_t.shape[0])
+        idx_k_rows = int(idx_wk_t.shape[0])
+        packed = persistent_copy(
+            torch.cat((wq_t, wk_t, wv_t, idx_wk_t, idx_w_t), dim=0).contiguous()
+        )
+        qkv_end = q_rows + kv_rows
+        wqkv = LinearWeight(weight=packed[:qkv_end], scale=None)
+        idx_wk_w = LinearWeight(weight=packed[qkv_end:], scale=None)
+        wqkv_idx_wk = LinearWeight(weight=packed, scale=None)
+        wkv_cache_only = LinearWeight(weight=packed[q_rows : qkv_end + idx_k_rows], scale=None)
+        wkv_includes_idx_k = True
+    else:
+        wq_t = reader.get(f"{attn}.wq.weight")
+        q_rows = int(wq_t.shape[0])
+        del wq_t
+        wqkv = reader.get_fused_linear((f"{attn}.wq", f"{attn}.wk", f"{attn}.wv"))
+        idx_wk_w = reader.get_fused_linear((f"{attn}.indexer.wk", f"{attn}.indexer.weights_proj"))
+        wqkv_idx_wk = None
+        wkv_cache_only = (
+            _slice_mxfp8_rows(wqkv, q_rows, int(wqkv.weight.shape[0]))
+            if wqkv.is_mxfp8
+            else LinearWeight(weight=wqkv.weight[q_rows:], scale=None)
+        )
+        wkv_includes_idx_k = False
+
     return SparseMqaWeights(
         norm=reader.get_persistent(f"{prefix}.attention_norm.weight"),
         connection=None if is_mtp else reader.get_connection(f"{prefix}.attention_connection"),
-        wqkv=reader.get_fused_linear((f"{attn}.wq", f"{attn}.wk", f"{attn}.wv")),
+        wqkv=wqkv,
         wo=reader.get_linear(f"{attn}.wo"),
         indexer_q_input_norm_w=reader.get_persistent(f"{attn}.indexer.q_input_norm.weight"),
         indexer_q_input_norm_b=reader.get_persistent(f"{attn}.indexer.q_input_norm.bias"),
         indexer_wq_b=reader.get_linear(f"{attn}.indexer.wq_b"),
-        indexer_wk_weights=reader.get_fused_linear((f"{attn}.indexer.wk", f"{attn}.indexer.weights_proj")),
+        indexer_wk_weights=idx_wk_w,
         indexer_k_norm_w=reader.get_persistent(f"{attn}.indexer.k_norm.weight"),
         indexer_k_norm_b=reader.get_persistent(f"{attn}.indexer.k_norm.bias"),
+        wqkv_idx_wk=wqkv_idx_wk,
+        wkv_cache_only=wkv_cache_only,
+        wkv_includes_idx_k=wkv_includes_idx_k,
     )
 
 
@@ -442,6 +522,7 @@ def load_weights(
     vision: bool = False,
     vision_storage: EmbeddingStorage = "device",
     mtp: bool = True,
+    draft_head_mxfp8: bool = True,
     allocate_csf_scratch: bool = True,
     core_storage=None,
 ) -> ModelWeights:
@@ -532,6 +613,11 @@ def load_weights(
         readout_logit = reader.get_persistent("wide_residual_readout.read_logit")
         final_norm = reader.get_persistent("norm.weight")
         output_weight = reader.get_persistent("output.weight")
+        mxfp8_draft = (
+            _quantize_draft_head_mxfp8(output_weight)
+            if mtp and draft_head_mxfp8 and config.mtp_n_layers > 0 and config.dim % 128 == 0
+            else None
+        )
 
         mtp_weights: MtpWeights | None = None
         if mtp and config.mtp_n_layers > 0:
@@ -588,6 +674,7 @@ def load_weights(
             output_weight=output_weight,
             mtp=mtp_weights,
             scale_compression=scale_compression,
+            draft_head_mxfp8=mxfp8_draft,
             vision=vision_weights,
             shared_w1_scale_phys=w1_phys,
             shared_w1_scale_view=w1_view,

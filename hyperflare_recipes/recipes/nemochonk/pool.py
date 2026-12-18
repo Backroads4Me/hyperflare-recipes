@@ -23,10 +23,8 @@ def page_specs(config: ModelConfig, *, mtp: bool = False):
         yield f"layer{layer.checkpoint_index}.kv", (kv_page_bytes,)
         yield f"layer{layer.checkpoint_index}.index", (idx_page_bytes,)
     if mtp:
-        # MTP uses BF16 MQA KV (1 head x 256 dim x 2 B = 512 B/tok -> 32,768 B/page) + FP8 indexer.
-        mtp_kv_bytes = PAGE_TOKENS * config.head_dim * 2
-        yield "draft.key", (mtp_kv_bytes,)
-        yield "draft.value", (mtp_kv_bytes,)
+        # MTP uses the same 528 B/tok FP8 MQA KV page + 132 B/tok FP8 indexer as trunk attention.
+        yield "draft.kv", (kv_page_bytes,)
         yield "draft.index", (idx_page_bytes,)
 
 
@@ -61,9 +59,7 @@ def continuation_layout(config: ModelConfig, *, mtp: bool = False) -> StateLayou
         regions.append((f"layer{idx}.index_page", (idx_page_bytes,), torch.uint8))
 
     if mtp:
-        mtp_kv_bytes = PAGE_TOKENS * config.head_dim * 2
-        regions.append(("draft.key_page", (2, mtp_kv_bytes), torch.uint8))
-        regions.append(("draft.value_page", (2, mtp_kv_bytes), torch.uint8))
+        regions.append(("draft.kv_page", (2, kv_page_bytes), torch.uint8))
         regions.append(("draft.index_page", (2, idx_page_bytes), torch.uint8))
 
     regions.append(("last_hidden", (config.dim,), torch.bfloat16))
@@ -80,7 +76,7 @@ class GdpLayerState:
 
 
 class ContinuationPool(PagedStateStorage):
-    """Unified Helios continuation pool + paged FP8 MQA, planar FP8 indexer, and BF16 MTP caches."""
+    """Unified Helios continuation pool + paged FP8 MQA, planar FP8 indexer, and FP8 MTP caches."""
 
     @classmethod
     def for_model(
@@ -117,12 +113,11 @@ class ContinuationPool(PagedStateStorage):
         idx = self.pages[f"layer{checkpoint_index}.index"]
         return kv, idx
 
-    def draft_cache(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(k_bf16 [pages, 64, 1, 256], v_bf16 [pages, 64, 1, 256], index_u8 [pages, 8448])``."""
-        k = self.pages["draft.key"].view(torch.bfloat16).view(-1, PAGE_TOKENS, 1, self.config.head_dim)
-        v = self.pages["draft.value"].view(torch.bfloat16).view(-1, PAGE_TOKENS, 1, self.config.head_dim)
+    def draft_cache(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(kv_u8 [pages, 64, 528], index_u8 [pages, 8448])`` for the MTP drafter."""
+        kv = self.pages["draft.kv"].view(-1, PAGE_TOKENS, FP8_MQA_ROW_BYTES)
         idx = self.pages["draft.index"]
-        return k, v, idx
+        return kv, idx
 
     def partial_pages(self):
         for layer in self.config.attention_layers:
@@ -133,6 +128,5 @@ class ContinuationPool(PagedStateStorage):
     def draft_pages(self):
         if not self.has_mtp:
             return
-        yield "draft.key_page", self.pages["draft.key"]
-        yield "draft.value_page", self.pages["draft.value"]
+        yield "draft.kv_page", self.pages["draft.kv"]
         yield "draft.index_page", self.pages["draft.index"]

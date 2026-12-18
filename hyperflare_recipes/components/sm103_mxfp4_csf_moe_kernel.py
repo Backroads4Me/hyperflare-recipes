@@ -127,6 +127,12 @@ from flashinfer.tllm_enums import (
 from flashinfer.utils import get_compute_capability
 
 from hyperflare_recipes.components.sm103_mxfp4_csf import Sm103Mxfp4CsfPlane
+from hyperflare_recipes.components.sm103_mxfp4_csf_lowm import (
+    load_lowm_csf_ext,
+    moe_unpermute_rmsnorm,
+    rmsnorm_bf16_inplace,
+    run_lowm_mxfp4_csf_moe,
+)
 from hyperflare_recipes.components.sm103_mxfp4_moe import default_sm103_mxfp4_tactic
 
 
@@ -2201,9 +2207,11 @@ class Sm103InlineCsfGroupedGemmKernel:
             )
         self.a_layout, self.b_layout, self.sfa_layout, self.sfb_layout = layouts
 
-        # Allocate 2-slot double-buffered per-tile CSF SMEM staging from existing
-        # free SMEM headroom (zero loss of operand pipeline stages) so tile t+1's
-        # Shot #1 and Shot #2 bulk transfers overlap completely with tile t's K-loop.
+        # Allocate 2-slot double-buffered per-tile CSF SMEM staging so tile t+1's
+        # Shot #1 and Shot #2 bulk transfers overlap with tile t's K-loop. When the
+        # maximum operand pipeline stage count leaves insufficient headroom for
+        # 2-slot staging, trade one operand stage (keeping at least 2 stages) to
+        # avoid uncoalesced global CSF loads inside the K-loop.
         free_smem = available - scratch_bytes
         tiles_c = int(reduction_size) // 128
         slice_tc = (tiles_c + self.split_k - 1) // self.split_k
@@ -2215,6 +2223,37 @@ class Sm103InlineCsfGroupedGemmKernel:
             (free_smem - 256) // (2 * self.channel_tiles) - base_need_ch
         ) & ~15
         exc_cap_1slot = ((free_smem - 256) // self.channel_tiles - base_need_ch) & ~15
+        if (
+            self.requested_num_stages is None
+            and exc_cap_2slot < 512
+            and self.num_stages > 2
+        ):
+            self.num_stages -= 1
+            layouts = self._operand_layouts(tiled_mma, self.num_stages)
+            available = (
+                capacity
+                - self._operand_bytes(layouts)
+                - self._pipeline_metadata_bytes(
+                    self.num_stages,
+                    self.acc_stages,
+                    self.use_clc_scheduler,
+                    self.num_tile_info_stages,
+                    self.operand_alignment,
+                    self.gather_input,
+                )
+            )
+            (self.epilogue.bulk_tokens, self.epilogue.bulk_stages, scratch_bytes) = (
+                self._epilogue_storage(available, self.bulk_output_bytes)
+            )
+            self.epilogue_scratch_floats = scratch_bytes // 4
+            self.a_layout, self.b_layout, self.sfa_layout, self.sfb_layout = layouts
+            free_smem = available - scratch_bytes
+            exc_cap_2slot = (
+                (free_smem - 256) // (2 * self.channel_tiles) - base_need_ch
+            ) & ~15
+            exc_cap_1slot = (
+                (free_smem - 256) // self.channel_tiles - base_need_ch
+            ) & ~15
         if exc_cap_2slot >= 512:
             exc_cap = min(4128, exc_cap_2slot)
             self.csf_smem_staged = True
@@ -5896,6 +5935,90 @@ class InlineCsfMoeScratch:
     and shared async-memset synchronization handles.
     """
 
+    @staticmethod
+    def _layout_specs(
+        *,
+        num_experts: int,
+        num_local_experts: int,
+        top_k: int,
+        hidden_size: int,
+        intermediate_size: int,
+        max_num_tokens: int,
+        use_fused_finalize: bool = True,
+        allocate_output: bool = True,
+    ) -> tuple[int, int, list[tuple[str, tuple[int, ...], torch.dtype]]]:
+        from flashinfer.fused_moe.cute_dsl.moe_utils import (
+            get_max_num_permuted_tokens,
+            get_max_num_tiles,
+        )
+
+        tile_candidates = (8, 16, 32, 64, 128)
+        max_num_tiles = max(
+            get_max_num_tiles(max_num_tokens, top_k, num_local_experts, ts)
+            for ts in tile_candidates
+        )
+        max_num_permuted = max(
+            get_max_num_permuted_tokens(max_num_tokens, top_k, num_local_experts, ts)
+            for ts in tile_candidates
+        )
+        scale_rest_n = intermediate_size // 128
+        max_scale_rest_m = max(
+            ((get_max_num_permuted_tokens(max_num_tokens, top_k, num_local_experts, ts) + ts - 1) // ts)
+            * ((ts + 127) // 128)
+            for ts in tile_candidates
+        )
+        specs: list[tuple[str, tuple[int, ...], torch.dtype]] = [
+            ("tile_idx_to_expert_idx", (max_num_tiles,), torch.int32),
+            ("tile_idx_to_mn_limit", (max_num_tiles,), torch.int32),
+            ("expanded_idx_to_permuted_idx", (max_num_tokens, top_k), torch.int32),
+            ("permuted_idx_to_expanded_idx", (max_num_permuted,), torch.int32),
+            ("total_num_padded_tokens", (1,), torch.int32),
+            ("num_non_exiting_tiles", (1,), torch.int32),
+            ("expert_counts", (2 * num_experts,), torch.int32),
+            ("gemm1_out", (max_num_permuted, intermediate_size), torch.float8_e4m3fn),
+            ("gemm1_out_scale_flat", (max_scale_rest_m * scale_rest_n * 512,), torch.uint8),
+            ("lowm_fc2_acc", (min(max_num_tokens, 8), hidden_size), torch.float32),
+        ]
+        if not use_fused_finalize:
+            specs.append(("gemm2_unfused", (max_num_permuted, hidden_size), torch.bfloat16))
+        if allocate_output:
+            specs.append(("moe_output", (max_num_tokens, hidden_size), torch.bfloat16))
+        return max_num_tiles, max_num_permuted, specs
+
+    @classmethod
+    def required_bytes(
+        cls,
+        *,
+        num_experts: int,
+        num_local_experts: int,
+        top_k: int,
+        hidden_size: int,
+        intermediate_size: int,
+        max_num_tokens: int,
+        use_fused_finalize: bool = True,
+        allocate_output: bool = True,
+        alignment: int = 256,
+    ) -> int:
+        """Return total aligned bytes required when carving mutable scratch from a shared arena."""
+        _, _, specs = cls._layout_specs(
+            num_experts=num_experts,
+            num_local_experts=num_local_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            max_num_tokens=max_num_tokens,
+            use_fused_finalize=use_fused_finalize,
+            allocate_output=allocate_output,
+        )
+        offset = 0
+        for _, shape, dtype in specs:
+            offset = (offset + alignment - 1) & ~(alignment - 1)
+            numel = 1
+            for d in shape:
+                numel *= d
+            offset += numel * torch.empty((), dtype=dtype).element_size()
+        return (offset + alignment - 1) & ~(alignment - 1)
+
     def __init__(
         self,
         *,
@@ -5908,11 +6031,9 @@ class InlineCsfMoeScratch:
         clamp_scale: float,
         device: torch.device,
         use_fused_finalize: bool = True,
+        backing: torch.Tensor | None = None,
+        allocate_output: bool = True,
     ) -> None:
-        from flashinfer.fused_moe.cute_dsl.moe_utils import (
-            get_max_num_permuted_tokens,
-            get_max_num_tiles,
-        )
         from ignition.preparation.persistent import persistent_copy
 
         self.device = device
@@ -5925,20 +6046,15 @@ class InlineCsfMoeScratch:
         self.clamp_scale = float(clamp_scale)
         self.use_fused_finalize = use_fused_finalize
 
-        tile_candidates = (8, 16, 32, 64, 128)
-        self.max_num_tiles = max(
-            get_max_num_tiles(max_num_tokens, top_k, num_local_experts, ts)
-            for ts in tile_candidates
-        )
-        self.max_num_permuted = max(
-            get_max_num_permuted_tokens(max_num_tokens, top_k, num_local_experts, ts)
-            for ts in tile_candidates
-        )
-        scale_rest_n = intermediate_size // 128
-        max_scale_rest_m = max(
-            ((get_max_num_permuted_tokens(max_num_tokens, top_k, num_local_experts, ts) + ts - 1) // ts)
-            * ((ts + 127) // 128)
-            for ts in tile_candidates
+        self.max_num_tiles, self.max_num_permuted, specs = self._layout_specs(
+            num_experts=num_experts,
+            num_local_experts=num_local_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            max_num_tokens=max_num_tokens,
+            use_fused_finalize=use_fused_finalize,
+            allocate_output=allocate_output,
         )
 
         # Constant read-only tensors (must NOT be placed in export_zero_ranges).
@@ -5953,41 +6069,27 @@ class InlineCsfMoeScratch:
         )
 
         # Mutable scratch tensors (safe for export_zero_ranges).
-        self.tile_idx_to_expert_idx = torch.empty(
-            (self.max_num_tiles,), dtype=torch.int32, device=device
-        )
-        self.tile_idx_to_mn_limit = torch.empty(
-            (self.max_num_tiles,), dtype=torch.int32, device=device
-        )
-        self.expanded_idx_to_permuted_idx = torch.empty(
-            (max_num_tokens, top_k), dtype=torch.int32, device=device
-        )
-        self.permuted_idx_to_expanded_idx = torch.empty(
-            (self.max_num_permuted,), dtype=torch.int32, device=device
-        )
-        self.total_num_padded_tokens = torch.empty((1,), dtype=torch.int32, device=device)
-        self.num_non_exiting_tiles = torch.empty((1,), dtype=torch.int32, device=device)
-        self.expert_counts = torch.empty((2 * num_experts,), dtype=torch.int32, device=device)
-        self.gemm1_out = torch.empty(
-            (self.max_num_permuted, intermediate_size),
-            dtype=torch.float8_e4m3fn,
-            device=device,
-        )
-        self.gemm1_out_scale_flat = torch.empty(
-            (max_scale_rest_m * scale_rest_n * 512,),
-            dtype=torch.uint8,
-            device=device,
-        )
-        self.gemm2_unfused = (
-            None
-            if use_fused_finalize
-            else torch.empty(
-                (self.max_num_permuted, hidden_size), dtype=torch.bfloat16, device=device
-            )
-        )
-        self.moe_output = torch.empty(
-            (max_num_tokens, hidden_size), dtype=torch.bfloat16, device=device
-        )
+        self.gemm2_unfused: torch.Tensor | None = None
+        self.moe_output: torch.Tensor | None = None
+        if backing is not None:
+            if backing.dtype != torch.uint8 or backing.ndim != 1 or not backing.is_contiguous():
+                raise ValueError("InlineCsfMoeScratch backing must be a contiguous 1-D uint8 tensor")
+            offset = 0
+            for name, shape, dtype in specs:
+                offset = (offset + 255) & ~255
+                numel = 1
+                for d in shape:
+                    numel *= d
+                nbytes = numel * torch.empty((), dtype=dtype).element_size()
+                if offset + nbytes > backing.numel():
+                    raise ValueError(
+                        f"InlineCsfMoeScratch backing too small: need {offset + nbytes}, got {backing.numel()}"
+                    )
+                setattr(self, name, backing[offset : offset + nbytes].view(dtype).view(shape))
+                offset += nbytes
+        else:
+            for name, shape, dtype in specs:
+                setattr(self, name, torch.empty(shape, dtype=dtype, device=device))
 
         self.aux_stream = torch.cuda.Stream(device=device)
         self.main_event = torch.cuda.Event()
@@ -6005,8 +6107,10 @@ class InlineCsfMoeScratch:
             self.expert_counts,
             self.gemm1_out,
             self.gemm1_out_scale_flat,
-            self.moe_output,
+            self.lowm_fc2_acc,
         ]
+        if self.moe_output is not None:
+            tensors.append(self.moe_output)
         if self.gemm2_unfused is not None:
             tensors.append(self.gemm2_unfused)
         return tuple(tensors)
@@ -6042,6 +6146,9 @@ class Sm103InlineCsfMxfp4Experts:
         fc2_split_k: int = 1,
         use_async_memset: bool = True,
         scratch: InlineCsfMoeScratch | None = None,
+        post_norm_weight: torch.Tensor | None = None,
+        post_norm_eps: float = 1e-5,
+        low_m_threshold: int | None = None,
     ) -> None:
         from flashinfer.fused_moe.cute_dsl.moe_utils import (
             get_max_num_permuted_tokens,
@@ -6091,6 +6198,19 @@ class Sm103InlineCsfMxfp4Experts:
             raise ValueError(f"fc2_split_k must be 1 or 2, got {fc2_split_k}")
         if fc2_split_k > 1 and not use_fused_finalize:
             raise ValueError("fc2_split_k > 1 requires use_fused_finalize=True")
+        if post_norm_weight is not None:
+            if (
+                post_norm_weight.ndim != 1
+                or post_norm_weight.shape != (hidden_size,)
+                or post_norm_weight.dtype not in (torch.bfloat16, torch.float32)
+                or not post_norm_weight.is_contiguous()
+                or post_norm_weight.device != w1_weight.device
+            ):
+                raise ValueError(
+                    f"post_norm_weight must be contiguous bfloat16/float32 [{hidden_size}] on {w1_weight.device}"
+                )
+        if low_m_threshold is not None and (low_m_threshold < 0 or low_m_threshold > 8):
+            raise ValueError(f"low_m_threshold must be in [0, 8], got {low_m_threshold}")
 
         resolved_tile, resolved_tactic = default_sm103_mxfp4_tactic(
             hidden_size, intermediate_size, max_num_tokens
@@ -6127,6 +6247,27 @@ class Sm103InlineCsfMxfp4Experts:
         self.enable_pdl = enable_pdl
         self.fc2_split_k = fc2_split_k
         self.use_async_memset = use_async_memset
+        self.clamp_scale = float(clamp_scale)
+        self.post_norm_weight = post_norm_weight
+        self.post_norm_eps = float(post_norm_eps)
+        if low_m_threshold is None:
+            # Auto-dispatch the zero-permute low-M kernel only where cold-DRAM
+            # GB300 benchmarks beat the CuTe-DSL grouped GEMM (M=1 on Flash,
+            # M<=2 on Nano) and when the caller did not pin an explicit tactic
+            # or request deterministic unfused CuTe-DSL parity.
+            if use_fused_finalize and default_tactic is None and tile_size is None:
+                self.low_m_threshold = 1 if hidden_size >= 1536 else 2
+            else:
+                self.low_m_threshold = 0
+        else:
+            self.low_m_threshold = int(low_m_threshold)
+            if not (0 <= self.low_m_threshold <= 8):
+                raise ValueError(
+                    f"low_m_threshold must be in [0, 8], got {self.low_m_threshold}"
+                )
+        if self.low_m_threshold > 0 or self.post_norm_weight is not None:
+            # Compile/load the CUDA extension outside CUDA graph capture.
+            load_lowm_csf_ext()
 
         self.w1_weight = w1_weight.contiguous()
         self.w2_weight = w2_weight.contiguous()
@@ -6176,10 +6317,13 @@ class Sm103InlineCsfMxfp4Experts:
             self._expert_counts = scratch.expert_counts
             self._gemm1_out = scratch.gemm1_out[:max_num_permuted]
             self._gemm1_out_scale_flat = scratch.gemm1_out_scale_flat[:req_scale_bytes]
+            self._lowm_fc2_acc = scratch.lowm_fc2_acc[: min(max_num_tokens, 8)]
             self._gemm2_unfused = (
                 None if use_fused_finalize else scratch.gemm2_unfused[:max_num_permuted]
             )
-            self._moe_output = scratch.moe_output[:max_num_tokens]
+            self._moe_output = (
+                None if scratch.moe_output is None else scratch.moe_output[:max_num_tokens]
+            )
             self._aux_stream = scratch.aux_stream if (use_fused_finalize and use_async_memset) else None
             self._main_event = scratch.main_event if (use_fused_finalize and use_async_memset) else None
             self._memset_event = scratch.memset_event if (use_fused_finalize and use_async_memset) else None
@@ -6225,6 +6369,11 @@ class Sm103InlineCsfMxfp4Experts:
             self._gemm1_out_scale_flat = torch.empty(
                 (req_scale_bytes,),
                 dtype=torch.uint8,
+                device=device,
+            )
+            self._lowm_fc2_acc = torch.empty(
+                (min(max_num_tokens, 8), hidden_size),
+                dtype=torch.float32,
                 device=device,
             )
             self._gemm2_unfused = (
@@ -6324,6 +6473,8 @@ class Sm103InlineCsfMxfp4Experts:
         *,
         tactic: tuple | None = None,
         out: torch.Tensor | None = None,
+        post_norm_weight: torch.Tensor | None = None,
+        post_norm_eps: float | None = None,
     ) -> torch.Tensor:
         """Execute inline-CSF W4A8 MoE on pre-quantized row-major MXFP8 activations."""
         from flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize import moe_unpermute
@@ -6343,6 +6494,85 @@ class Sm103InlineCsfMxfp4Experts:
         if not topk_weights.is_contiguous():
             raise ValueError("topk_weights must be contiguous [num_tokens, top_k]")
 
+        eff_norm_weight = (
+            self.post_norm_weight if post_norm_weight is None else post_norm_weight
+        )
+        eff_norm_eps = (
+            self.post_norm_eps if post_norm_eps is None else float(post_norm_eps)
+        )
+        if eff_norm_weight is not None and (
+            eff_norm_weight.ndim != 1
+            or eff_norm_weight.shape != (self.hidden_size,)
+            or eff_norm_weight.dtype not in (torch.bfloat16, torch.float32)
+            or not eff_norm_weight.is_contiguous()
+            or eff_norm_weight.device != self.device
+        ):
+            raise ValueError(
+                f"post_norm_weight must be contiguous bfloat16/float32 [{self.hidden_size}] on {self.device}"
+            )
+
+        if out is None:
+            if self._moe_output is None:
+                raise ValueError(
+                    "out must be provided when scratch was created with allocate_output=False"
+                )
+            moe_output = self._moe_output[:num_tokens]
+        else:
+            if (
+                out.shape != (num_tokens, self.hidden_size)
+                or out.dtype != torch.bfloat16
+                or not out.is_contiguous()
+                or out.device != self.device
+            ):
+                raise ValueError(
+                    f"out must be contiguous bfloat16 ({num_tokens}, {self.hidden_size}) on {self.device}"
+                )
+            moe_output = out
+
+        # Zero-permute low-M direct W4A8-CSF path (skips moe_sort and Memset).
+        if (
+            tactic is None
+            and self.low_m_threshold > 0
+            and num_tokens <= self.low_m_threshold
+            and topk_weights.dtype == torch.float32
+        ):
+            n_routes = num_tokens * self.top_k
+            mid_fp8 = self._gemm1_out[:n_routes]
+            mid_sf = self._gemm1_out_scale_flat[
+                : n_routes * (self.intermediate_size // 32)
+            ].view(n_routes, self.intermediate_size // 32)
+            fc2_acc = self._lowm_fc2_acc[:num_tokens]
+            run_lowm_mxfp4_csf_moe(
+                x_fp8=x_fp8,
+                x_sf=x_sf,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                w1_weight=self.w1_weight,
+                w1_bases=self.w1_csf.bases,
+                w1_codes=self.w1_csf.codes,
+                w1_exc_offsets=self.w1_csf.tile_exc_offsets,
+                w1_exc_u16=self.w1_csf.exc_u16,
+                w1_far_offsets=self.w1_csf.tile_far_offsets,
+                w1_exc_far=self.w1_csf.exc_far,
+                w2_weight=self.w2_weight,
+                w2_bases=self.w2_csf.bases,
+                w2_codes=self.w2_csf.codes,
+                w2_exc_offsets=self.w2_csf.tile_exc_offsets,
+                w2_exc_u16=self.w2_csf.exc_u16,
+                w2_far_offsets=self.w2_csf.tile_far_offsets,
+                w2_exc_far=self.w2_csf.exc_far,
+                mid_fp8=mid_fp8,
+                mid_sf=mid_sf,
+                fc2_acc_f32=fc2_acc,
+                output=moe_output,
+                post_norm_weight=eff_norm_weight,
+                post_norm_eps=eff_norm_eps,
+                clamp_scale=self.clamp_scale,
+                local_expert_offset=self.local_expert_offset,
+                enable_pdl=self.enable_pdl,
+            )
+            return moe_output
+
         resolved = (
             self.default_tactic
             if tactic is None
@@ -6356,20 +6586,6 @@ class Sm103InlineCsfMxfp4Experts:
         gemm1_mma_tiler_mn, gemm1_cluster_shape_mn, _ = gemm1_cfg
         gemm2_mma_tiler_mn, gemm2_cluster_shape_mn, _ = gemm2_cfg
         gemm1_k_steps, gemm2_k_steps = k_steps_pair
-
-        if out is None:
-            moe_output = self._moe_output[:num_tokens]
-        else:
-            if (
-                out.shape != (num_tokens, self.hidden_size)
-                or out.dtype != torch.bfloat16
-                or not out.is_contiguous()
-                or out.device != self.device
-            ):
-                raise ValueError(
-                    f"out must be contiguous bfloat16 ({num_tokens}, {self.hidden_size}) on {self.device}"
-                )
-            moe_output = out
 
         # Step 1: Routing sort into pre-allocated buffers.
         (
@@ -6503,16 +6719,36 @@ class Sm103InlineCsfMxfp4Experts:
             activation_cache_policy="evict_last",
         )
 
-        # Step 4: Deterministic weighted reduction when fused atomic finalize is off.
+        # Step 4: Deterministic weighted reduction (optionally fused with post-RMSNorm).
         if not self.use_fused_finalize:
-            moe_unpermute(
-                permuted_input=gemm2_output,
-                output=moe_output,
-                expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-                topk_scales=topk_weights,
-                num_tokens=num_tokens,
-                top_k=self.top_k,
-                input_is_expanded=False,
+            if eff_norm_weight is not None:
+                moe_unpermute_rmsnorm(
+                    permuted_input=gemm2_output,
+                    output=moe_output,
+                    expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
+                    topk_scales=topk_weights,
+                    norm_weight=eff_norm_weight,
+                    num_tokens=num_tokens,
+                    top_k=self.top_k,
+                    eps=eff_norm_eps,
+                    enable_pdl=self.enable_pdl,
+                )
+            else:
+                moe_unpermute(
+                    permuted_input=gemm2_output,
+                    output=moe_output,
+                    expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
+                    topk_scales=topk_weights,
+                    num_tokens=num_tokens,
+                    top_k=self.top_k,
+                    input_is_expanded=False,
+                    enable_pdl=self.enable_pdl,
+                )
+        elif eff_norm_weight is not None:
+            rmsnorm_bf16_inplace(
+                moe_output,
+                eff_norm_weight,
+                eps=eff_norm_eps,
                 enable_pdl=self.enable_pdl,
             )
 

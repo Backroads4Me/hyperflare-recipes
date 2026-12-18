@@ -471,25 +471,37 @@ def default_sm103_mxfp4_tactic(
     """Return GB300 (SM103) cold-DRAM measured ``(tile_size, tactic)`` for W4A8 MoE.
 
     Tactics follow FlashInfer's CuTe-DSL swap-AB tuple format:
-    ``(tile_size, (gemm1_tile, gemm1_cluster, gemm1_swap), (gemm2_tile, gemm2_cluster, gemm2_swap), cluster_shape, prefetch_weights)``.
+    ``(tile_size, (gemm1_tile, gemm1_cluster, gemm1_swap), (gemm2_tile, gemm2_cluster, gemm2_swap), k_steps_pair, use_clc)``.
     Using ``tile_size=16`` at decode/MTP token counts eliminates 87.5% of empty-row
     MMA padding compared to ``tile_size=128`` (1.9x-2.7x faster cold-DRAM on GB300).
+    At prefill sizes (``max_num_tokens >= 1024``), ``k_steps=(8, 8)`` amortizes
+    inline-CSF barrier synchronization across 256-K stages and pairs with
+    deterministic finalize (``use_fused_finalize=False``).
     """
+    is_flash_shape = hidden_size >= 1536 and intermediate_size >= 7168
     if max_num_tokens <= 512:
         tile = 16
-        if hidden_size >= 1536 and intermediate_size >= 7168:
+        if is_flash_shape:
             return tile, (tile, ((256, tile), (2, 1), False), ((128, tile), (1, 1), False), (8, 4), True)
         if max_num_tokens >= 8:
             return tile, (tile, ((512, tile), (2, 1), False), ((128, tile), (1, 1), False), (8, 4), True)
         return tile, (tile, ((128, tile), (1, 1), False), ((128, tile), (1, 1), False), (8, 4), True)
     if max_num_tokens <= 1536:
+        if is_flash_shape:
+            tile = 64
+            return tile, (tile, ((256, tile), (2, 1), False), ((256, tile), (2, 1), False), (8, 8), False)
         tile = 32
         return tile, (tile, ((512, tile), (2, 1), False), ((256, tile), (2, 1), False), (4, 8), False)
     if max_num_tokens <= 3072:
         tile = 64
-        return tile, (tile, ((512, tile), (2, 1), False), ((256, tile), (2, 1), False), (4, 8), True)
+        if not is_flash_shape and max_num_tokens <= 2048:
+            return tile, (tile, ((256, tile), (2, 1), False), ((256, tile), (2, 1), False), (8, 8), False)
+        return tile, (tile, ((512, tile), (2, 1), False), ((256, tile), (2, 1), False), (8, 8), False)
+    if not is_flash_shape and max_num_tokens >= 6144:
+        tile = 64
+        return tile, (tile, ((128, tile), (1, 1), False), ((256, tile), (2, 1), False), (8, 8), False)
     tile = 128
-    return tile, (tile, ((256, tile), (2, 1), False), ((256, tile), (2, 1), False), (4, 4), False)
+    return tile, (tile, ((256, tile), (2, 1), False), ((256, tile), (2, 1), False), (8, 8), False)
 
 
 class Sm103Mxfp4ClampedRelu2Experts:

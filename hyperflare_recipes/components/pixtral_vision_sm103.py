@@ -202,6 +202,8 @@ class PixtralVisionScratch:
         capacity: int,
         config: PixtralVisionConfig,
         device: torch.device,
+        *,
+        alloc=None,
     ) -> PixtralVisionScratch:
         if capacity <= 0 or capacity % 4 != 0:
             raise ValueError("Pixtral vision capacity must be positive and divisible by 4")
@@ -211,6 +213,8 @@ class PixtralVisionScratch:
         t = config.text_hidden_size
 
         def empty(*shape: int) -> torch.Tensor:
+            if alloc is not None:
+                return alloc(shape, torch.bfloat16)
             return torch.empty(shape, dtype=torch.bfloat16, device=device)
 
         return cls(
@@ -267,12 +271,20 @@ class _PixtralStagingBuffers:
     adapter_w_out: torch.Tensor
 
     @classmethod
-    def allocate(cls, config: PixtralVisionConfig, device: torch.device) -> _PixtralStagingBuffers:
+    def allocate(
+        cls,
+        config: PixtralVisionConfig,
+        device: torch.device,
+        *,
+        alloc=None,
+    ) -> _PixtralStagingBuffers:
         h = config.hidden_size
         i = config.intermediate_size
         t = config.text_hidden_size
 
         def empty(*shape: int) -> torch.Tensor:
+            if alloc is not None:
+                return alloc(shape, torch.bfloat16)
             return torch.empty(shape, dtype=torch.bfloat16, device=device)
 
         return cls(
@@ -513,8 +525,11 @@ def _pixtral_patch_merge_gather_kernel(
 ):
     """Channel-major 2x2 patch merge matching ``F.unfold(kernel_size=2, stride=2)`` exactly.
 
-    Derives ``W_p = position_ids[num_patches - 1, 1] + 1`` from the row-major patch grid
-    and packs ``OutMerged[m, 4*d + (kh*2 + kw)] = X[(2*oh + kh)*W_p + (2*ow + kw), d]``.
+    Supports both spatial merge-block order ``(bh, bw, dh, dw)`` (Helios v0.7.6
+    ``max_side_patch_merge``, including multi-image batches) and row-major patch
+    order by inspecting patch 2's ``(row, col)`` coordinate: in merge-block order
+    (or ``W_p == 2`` where both coincide), patch 2 is ``(1, 0)`` so the 4 patches
+    for feature ``m`` are contiguous at ``4*m + {0,1,2,3}``.
     """
     m = tl.program_id(0).to(tl.int64)
     d_block = tl.program_id(1).to(tl.int64)
@@ -533,16 +548,20 @@ def _pixtral_patch_merge_gather_kernel(
         tl.store(OutMerged + out_base + 4 * d + 3, z, mask=d_mask)
         return
 
+    p2_h = tl.load(PosIds + 2 * 2 + 0).to(tl.int64)
+    p2_w = tl.load(PosIds + 2 * 2 + 1).to(tl.int64)
+    is_merge_block = (p2_h == 1) & (p2_w == 0)
+
     last_p = tl.minimum(n_p - 1, MAX_PATCHES - 1)
     w_p = tl.maximum(tl.load(PosIds + last_p * 2 + 1).to(tl.int64) + 1, 2)
     w_tok = tl.maximum(w_p // 2, 1)
     oh = m // w_tok
     ow = m % w_tok
 
-    p00 = tl.minimum((2 * oh) * w_p + (2 * ow), MAX_PATCHES - 1)
-    p01 = tl.minimum((2 * oh) * w_p + (2 * ow + 1), MAX_PATCHES - 1)
-    p10 = tl.minimum((2 * oh + 1) * w_p + (2 * ow), MAX_PATCHES - 1)
-    p11 = tl.minimum((2 * oh + 1) * w_p + (2 * ow + 1), MAX_PATCHES - 1)
+    p00 = tl.minimum(tl.where(is_merge_block, 4 * m + 0, (2 * oh) * w_p + (2 * ow)), MAX_PATCHES - 1)
+    p01 = tl.minimum(tl.where(is_merge_block, 4 * m + 1, (2 * oh) * w_p + (2 * ow + 1)), MAX_PATCHES - 1)
+    p10 = tl.minimum(tl.where(is_merge_block, 4 * m + 2, (2 * oh + 1) * w_p + (2 * ow)), MAX_PATCHES - 1)
+    p11 = tl.minimum(tl.where(is_merge_block, 4 * m + 3, (2 * oh + 1) * w_p + (2 * ow + 1)), MAX_PATCHES - 1)
 
     v00 = tl.load(X + p00 * DIM + d, mask=d_mask, other=0)
     v01 = tl.load(X + p01 * DIM + d, mask=d_mask, other=0)

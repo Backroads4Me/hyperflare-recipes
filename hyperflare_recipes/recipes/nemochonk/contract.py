@@ -17,10 +17,21 @@ TEXT_REJECTED_TOKENS = (10, 12, 13, 24, 25)
 # 1-to-1 by Helios's Pixtral layout expander); break/end/audio tokens stay rejected in input.
 MULTIMODAL_REJECTED_TOKENS = (12, 13, 24, 25)
 
+# Maximum row-broken image span length for a 1540x1540 image: 55 merged rows * (55 [IMG] + 1 delimiter).
+MAX_IMAGE_SPAN_TOKENS = 55 * 56
+IMAGE_BREAK_TOKEN_ID = 12
+IMAGE_END_TOKEN_ID = 13
+
 _BASE_FRONTEND_KWARGS = dict(
-    tools=0,
+    tools=p.DELIMITED_ARGS_JSON,
+    tool_open="[TOOL_CALLS]",
+    tool_close="",
+    args_marker="[ARGS]",
+    call_id_marker="[CALL_ID]",
+    wrapping_newlines=0,
     reasoning_open="[THINK]",
     reasoning_close="[/THINK]",
+    terminal_markers=("[TOOL_CALLS]",),
     assistant_marker="[/INST]",
     message_end_markers=["</s>", "[/TOOL_RESULTS]"],
     prefix_boundary=c.prefix_boundary(
@@ -32,29 +43,31 @@ _BASE_FRONTEND_KWARGS = dict(
     ),
 )
 
-FRONTEND = {
-    **c.frontend(
-        **_BASE_FRONTEND_KWARGS,
-        rejected_tokens=list(TEXT_REJECTED_TOKENS),
-    ),
-    # Omit tools until a Mistral [TOOL_CALLS]name[ARGS]{...} parser is added to Helios.
-    "tools": None,
-}
+FRONTEND = c.frontend(
+    **_BASE_FRONTEND_KWARGS,
+    rejected_tokens=list(TEXT_REJECTED_TOKENS),
+)
 
 
 def vision_frontend(image_token_id: int = 10) -> dict:
-    """Build Helios ``FrontendContract`` for NemoChonk multimodal Pixtral serving."""
-    return {
-        **c.frontend(
-            **_BASE_FRONTEND_KWARGS,
-            image_preparation=p.PIXTRAL_IMAGE_PREPARATION,
-            image_layout=p.PIXTRAL_IMAGE_LAYOUT,
-            position_dimensions=0,
-            image_tokens={"feature_token": int(image_token_id)},
-            rejected_tokens=list(MULTIMODAL_REJECTED_TOKENS),
+    """Build Helios ``FrontendContract`` for NemoChonk multimodal serving (Flare v0.7.6+)."""
+    return c.frontend(
+        **_BASE_FRONTEND_KWARGS,
+        image_preparation=p.MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION,
+        image_layout=p.ROW_BROKEN_IMAGE_LAYOUT,
+        position_dimensions=0,
+        image_tokens=dict(
+            feature_token=int(image_token_id),
+            span=dict(
+                start_token=int(image_token_id),
+                end_token=IMAGE_END_TOKEN_ID,
+                max_tokens=MAX_IMAGE_SPAN_TOKENS,
+                interior_tokens=[IMAGE_BREAK_TOKEN_ID],
+                unscoped_tokens=[],
+            ),
         ),
-        "tools": None,
-    }
+        rejected_tokens=list(MULTIMODAL_REJECTED_TOKENS),
+    )
 
 
 def prepare(

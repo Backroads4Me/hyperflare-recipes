@@ -198,7 +198,7 @@ def test_recipe_discovery_resolution_and_gb300_planning():
         plan_mtp = planning.fit(model.recipe, model.checkpoint, gb300, parameters=RECIPE.parameters)
         assert plan_mtp.fits
         assert plan_mtp.world_size == 1
-        assert plan_mtp.live_rows == 1 + 32 * 4
+        assert plan_mtp.live_rows == 1 + 32
         assert plan_mtp.pages * PAGE_TOKENS >= 1_048_576
 
         plain_params = replace(RECIPE.parameters, speculation=None)
@@ -213,11 +213,12 @@ def test_preparation_config_validation_and_embedding_storage_resolution():
     assert default_cfg.context == 1048576
     assert default_cfg.prefill_chunk_size == 8192
     assert default_cfg.mtp is True
-    assert default_cfg.speculative_widths in ((1, 2, 4), (1, 2, 3, 4))
+    assert default_cfg.speculative_widths == (1, 2, 4, 6)
     assert default_cfg.expert_scale_compression == "csf"
     assert default_cfg.embedding_storage == "auto"
     assert default_cfg.stream_overlap is True
-    assert default_cfg.completion_token_capacity == 4
+    assert default_cfg.completion_token_capacity == 6
+    assert (1, 6) in default_cfg.speculative_shapes
     assert (1, 4) in default_cfg.speculative_shapes
     assert (32, 4) in default_cfg.speculative_shapes
 
@@ -278,11 +279,11 @@ def test_preparation_config_validation_and_embedding_storage_resolution():
     with pytest.raises(ValueError, match="embedding_storage"):
         PreparationConfig(parameters=replace(RECIPE.parameters, embedding_storage="nvme"))
 
-    with pytest.raises(ValueError, match="at most 3 draft tokens"):
+    with pytest.raises(ValueError, match="at most 7 draft tokens"):
         PreparationConfig(
             parameters=replace(
                 RECIPE.parameters,
-                speculation=SpeculationParameters(draft_tokens=4, max_draft_tokens=4),
+                speculation=SpeculationParameters(draft_tokens=8, max_draft_tokens=8),
             )
         )
 
@@ -361,11 +362,10 @@ def test_contract_and_model_index_protobuf_round_trip(mtp: bool, prompt_logprobs
     # Confirm all expected KV / index / draft planes are registered in buffers and regions.
     assert len(regions) == len(pool.pages)
     if mtp:
-        assert "cache.draft.key" in buffers
-        assert "cache.draft.value" in buffers
+        assert "cache.draft.kv" in buffers
         assert "cache.draft.index" in buffers
     else:
-        assert "cache.draft.key" not in buffers
+        assert "cache.draft.kv" not in buffers
 
     contract = prepare_contract(
         signatures,
@@ -695,16 +695,15 @@ def test_multimodal_pixtral_contract_and_protobuf_round_trip() -> None:
         },
         "eos_token_ids": [2],
         "image": {
-            "pixtral": {
+            "max_side_patch_merge": {
                 "patch_size": VISION_PATCH_SIZE,
                 "spatial_merge_size": VISION_SPATIAL_MERGE_SIZE,
                 "max_image_size": VISION_MAX_IMAGE_SIZE,
                 "image_mean": list(VISION_IMAGE_MEAN),
                 "image_std": list(VISION_IMAGE_STD),
-                "image_token_id": 10,
-                "image_break_token_id": 12,
-                "image_end_token_id": 13,
                 "image_token": "[IMG]",
+                "image_break_token": "[IMG_BREAK]",
+                "image_end_token": "[IMG_END]",
             }
         },
     }
@@ -718,15 +717,19 @@ def test_multimodal_pixtral_contract_and_protobuf_round_trip() -> None:
             "model_contract": contract,
         },
     )
-    assert index.frontend.image.pixtral.patch_size == 14
-    assert index.frontend.image.pixtral.spatial_merge_size == 2
-    assert index.frontend.image.pixtral.image_token_id == 10
-    assert index.frontend.image.pixtral.image_break_token_id == 12
-    assert index.frontend.image.pixtral.image_end_token_id == 13
+    assert index.frontend.image.max_side_patch_merge.patch_size == 14
+    assert index.frontend.image.max_side_patch_merge.spatial_merge_size == 2
+    assert index.frontend.image.max_side_patch_merge.image_token == "[IMG]"
+    assert index.frontend.image.max_side_patch_merge.image_break_token == "[IMG_BREAK]"
+    assert index.frontend.image.max_side_patch_merge.image_end_token == "[IMG_END]"
     mc = index.contract.model_contract
     assert list(mc.vision.patch_capacities) == list(VISION_PATCH_CAPACITIES)
     assert mc.vision.patch_features == 588
-    assert mc.frontend.image_preparation == contract_proto.PIXTRAL_IMAGE_PREPARATION
-    assert mc.frontend.image_layout == contract_proto.PIXTRAL_IMAGE_LAYOUT
+    assert mc.frontend.tools.kind == contract_proto.DELIMITED_ARGS_JSON
+    assert mc.frontend.tools.open == "[TOOL_CALLS]"
+    assert mc.frontend.tools.args_marker == "[ARGS]"
+    assert mc.frontend.tools.call_id_marker == "[CALL_ID]"
+    assert mc.frontend.image_preparation == contract_proto.MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION
+    assert mc.frontend.image_layout == contract_proto.ROW_BROKEN_IMAGE_LAYOUT
     assert mc.frontend.image_tokens.feature_token == 10
 

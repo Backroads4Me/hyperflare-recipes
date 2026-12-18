@@ -78,16 +78,15 @@ def prepare_frontend(
             if int(image_meta.get("spatial_merge_size", vcfg.spatial_merge_size)) != vcfg.spatial_merge_size:
                 raise ValueError("tekken.json spatial_merge_size disagrees with params.json vision_encoder")
         settings["image"] = {
-            "pixtral": {
+            "max_side_patch_merge": {
                 "patch_size": vcfg.patch_size,
                 "spatial_merge_size": vcfg.spatial_merge_size,
                 "max_image_size": vcfg.max_image_size,
                 "image_mean": list(VISION_IMAGE_MEAN),
                 "image_std": list(VISION_IMAGE_STD),
-                "image_token_id": vcfg.image_token_id,
-                "image_break_token_id": vcfg.image_break_token_id,
-                "image_end_token_id": vcfg.image_end_token_id,
                 "image_token": "[IMG]",
+                "image_break_token": "[IMG_BREAK]",
+                "image_end_token": "[IMG_END]",
             }
         }
     return settings

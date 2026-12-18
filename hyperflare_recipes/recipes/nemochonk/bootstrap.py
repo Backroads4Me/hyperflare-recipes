@@ -89,7 +89,7 @@ from .vision import PreparedNemoChonkVisionGeneration, VisionInputs
 from .weights import EmbeddingStorage, ModelWeights, ScaleCompression, load_weights
 
 _MAX_CONTEXT = 1048576
-_MAX_DRAFT_TOKENS = 3
+_MAX_DRAFT_TOKENS = 7
 _FLASH_AUTO_RAM_MIN_DIM = 5632
 _FLASH_AUTO_RAM_MIN_BLOCKS = 50
 
@@ -407,6 +407,8 @@ def declare_nemochonk_weights(weights: ModelWeights):
     }
     if weights.mtp is not None:
         components["mtp"] = "mtp"
+    if weights.draft_head_mxfp8 is not None:
+        components["draft_head_mxfp8"] = "mtp"
     if weights.vision is not None:
         components["vision"] = "vision"
     return declare_weights(weights, components=components, layers=("blocks",))
@@ -734,7 +736,9 @@ def prepare_rank(
             raise ValueError("snapshot budget must hold at least one NemoChonk continuation row")
         slots = config.request_capacity
         blocks = config.context // PAGE_TOKENS
-        execution_rows = slots * (max(config.speculative_widths) if config.mtp else 1)
+        # Read-only GDP verify + post-verify in-place PreparedGdpStateAdvance eliminates
+        # speculative rollback rows (verification_rows=0): 1 execution row per slot.
+        execution_rows = slots
         state_rows = snapshots + execution_rows
         bytes_per_page = page_bytes(model_config, mtp=config.mtp)
         weights_bytes = _tensor_bytes(weights)
@@ -850,93 +854,51 @@ def prepare_rank(
                 image_slots=config.image_concurrency,
             )
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
-            vision_scratch_full = PixtralVisionScratch.allocate(
-                max(VISION_PATCH_CAPACITIES), weights.vision.config, device
-            )
-            vision_staging = (
-                _PixtralStagingBuffers.allocate(weights.vision.config, device)
-                if weights.vision.staged
-                else None
-            )
             vision_rope_tables = build_pixtral_rope2d_tables(weights.vision.config, device)
 
-        from flashinfer.gemm import gemm_base
         from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes as gvr2_workspace_bytes
-        from hyperflare_recipes.components.sm103_mxfp4_csf_moe_kernel import InlineCsfMoeScratch
-        from hyperflare_recipes.components.sparse_mqa_sm103 import Sm103NemochonkIndexer
         from ignition.preparation.persistent import persistent_zeros
 
-        shared_gemm_ws = torch.empty(
-            gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device
-        )
-        shared_side_gemm_ws = torch.empty(
-            gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device=device
-        )
+        from .scratch import NemoChonkScratchArena
+
         shared_topk_ws = persistent_zeros(
             (gvr2_workspace_bytes(),), dtype=torch.uint8, device=device
         )
-        shared_moe_scratch = (
-            InlineCsfMoeScratch(
-                num_experts=model_config.num_experts,
-                num_local_experts=model_config.num_experts,
-                top_k=model_config.num_experts_per_tok,
-                hidden_size=model_config.expert_latent_dim,
-                intermediate_size=model_config.expert_hidden_dim,
-                max_num_tokens=config.token_capacity,
-                clamp_scale=model_config.clamp_scale,
-                device=device,
-                use_fused_finalize=config.use_fused_finalize,
-            )
-            if scale_compression == "csf" and config.use_inline_csf
-            else None
-        )
-        shared_gdp_ws_box: list[torch.Tensor | None] = [None]
-        prefill_tile_n, _ = Sm103NemochonkIndexer.tile_rows_for(
-            1, config.prefill_chunk_size, model_config.dsa_n_heads, config.context
-        )
-        max_decode_idx_rows = max(
-            prefill_tile_n,
+        max_spec_width = max(config.speculative_widths, default=1) if config.mtp else 1
+        max_spec_rows = max(
             config.request_capacity,
             max((b * w for b, w in config.speculative_shapes), default=1) if config.mtp else 1,
         )
-        shared_idx_logits = torch.empty(
-            (max_decode_idx_rows, config.context), dtype=torch.float32, device=device
-        )
-
-        prefill_scratch_full = DecoderScratch.allocate(
-            model_config,
-            config.prefill_chunk_size,
-            device,
-            decode_batch=1,
-            decode_steps=1,
-            is_prefill=True,
-            gemm_workspace=shared_gemm_ws,
-            side_gemm_workspace=shared_side_gemm_ws,
-            idx_logits=shared_idx_logits,
-            idx_topk_workspace=shared_topk_ws,
-            moe_scratch=shared_moe_scratch,
-            gdp_prefill_workspace_box=shared_gdp_ws_box,
-        )
-        prefill_mtp_scratch_full = (
-            MtpScratch.allocate(config.prefill_chunk_size, model_config.dim, device)
+        logits_dtype = torch.float32 if model_config.unemb_logits_in_fp32 else torch.bfloat16
+        sampling_ws_bytes = (
+            SpeculativePreparation.sampling_workspace_bytes(
+                config.speculative_shapes, model_config.vocab_size, logits_dtype
+            )
             if config.mtp
-            else None
+            else 0
         )
+        scratch_arena = NemoChonkScratchArena.allocate(
+            model_config,
+            device=device,
+            context=config.context,
+            prefill_chunk_size=config.prefill_chunk_size,
+            max_active=config.request_capacity,
+            max_spec_width=max_spec_width,
+            max_spec_rows=max_spec_rows,
+            mtp=config.mtp,
+            use_inline_csf=scale_compression == "csf" and config.use_inline_csf,
+            use_fused_finalize=config.use_fused_finalize,
+            vision_config=weights.vision.config if weights.vision is not None else None,
+            vision_staged=bool(weights.vision is not None and weights.vision.staged),
+            sampling_workspace_bytes=sampling_ws_bytes,
+        )
+        scratch_arena.prefill_scratch.idx_topk_workspace = shared_topk_ws
+        prefill_scratch_full = scratch_arena.prefill_scratch
+        prefill_mtp_scratch_full = scratch_arena.prefill_mtp_scratch
+        vision_scratch_full = scratch_arena.vision_scratch
+        vision_staging = scratch_arena.vision_staging
         decode_scratches: dict[int, DecoderScratch] = {}
-        all_scratches: list[object] = [
-            prefill_scratch_full,
-            shared_gemm_ws,
-            shared_side_gemm_ws,
-            shared_idx_logits,
-        ]
-        if shared_moe_scratch is not None:
-            all_scratches.extend(shared_moe_scratch.zeroable_tensors())
-        if prefill_mtp_scratch_full is not None:
-            all_scratches.append(prefill_mtp_scratch_full)
-        if vision_scratch_full is not None:
-            all_scratches.append(vision_scratch_full)
-        if vision_staging is not None:
-            all_scratches.append(vision_staging)
+        all_scratches: list[object] = [scratch_arena.backing]
         if vision_state is not None:
             all_scratches.extend((vision_state.arena, vision_state.generation, vision_state.count))
 
@@ -955,11 +917,12 @@ def prepare_rank(
                 stream_overlap=config.stream_overlap,
                 use_inline_csf=config.use_inline_csf,
                 use_fused_finalize=config.use_fused_finalize,
-                gemm_workspace=shared_gemm_ws,
-                side_gemm_workspace=shared_side_gemm_ws,
-                idx_logits=shared_idx_logits,
+                gemm_workspace=scratch_arena.decode_gemm_workspace,
+                side_gemm_workspace=scratch_arena.decode_side_gemm_workspace,
+                idx_logits=scratch_arena.decode_idx_logits,
                 idx_topk_workspace=shared_topk_ws,
-                moe_scratch=shared_moe_scratch,
+                moe_scratch=scratch_arena.decode_moe_scratch,
+                scratch_arena=scratch_arena,
             )
             buffers["draft_page_tables"] = speculation.draft_tables
 
@@ -1055,30 +1018,22 @@ def prepare_rank(
                             steps_per_req=1,
                         )
                         if is_prefill:
-                            dec_scratch = _slice_prefill_scratch(
-                                prefill_scratch_full, model_config, capacity
+                            dec_scratch = scratch_arena.prefill_scratch_for(
+                                capacity, shared_topk_ws
                             )
-                            if dec_scratch is not prefill_scratch_full:
-                                all_scratches.append(dec_scratch)
                         else:
                             dec_scratch = decode_scratches.get(capacity)
                             if dec_scratch is None:
-                                dec_scratch = DecoderScratch.allocate(
-                                    model_config,
-                                    capacity,
-                                    device,
-                                    decode_batch=capacity,
-                                    decode_steps=1,
-                                    is_prefill=False,
-                                    gemm_workspace=shared_gemm_ws,
-                                    side_gemm_workspace=shared_side_gemm_ws,
-                                    idx_logits=shared_idx_logits,
-                                    idx_topk_workspace=shared_topk_ws,
-                                    moe_scratch=shared_moe_scratch,
+                                dec_scratch = scratch_arena.decode_scratch_for(
+                                    capacity, 1, topk_workspace=shared_topk_ws
                                 )
                                 decode_scratches[capacity] = dec_scratch
-                                all_scratches.append(dec_scratch)
 
+                        emb_buf = (
+                            scratch_arena.prefill_embeddings[:capacity]
+                            if is_prefill
+                            else scratch_arena.spec_target_emb[:capacity]
+                        )
                         decoder = PreparedNemoChonkDecoder(
                             weights,
                             pool,
@@ -1088,9 +1043,12 @@ def prepare_rank(
                             batch_size=rows,
                             steps_per_req=1,
                             max_seq_len=config.context,
-                            stream_overlap=config.stream_overlap,
+                            # Prefill runs sequentially so MoE scratch aliases mixer/indexer arenas;
+                            # decode/speculative keep side-stream overlap over disjoint regions.
+                            stream_overlap=False if is_prefill else config.stream_overlap,
                             use_inline_csf=config.use_inline_csf,
                             use_fused_finalize=config.use_fused_finalize,
+                            entry_embeddings=emb_buf,
                         )
                         decoders.append(decoder)
 
@@ -1141,6 +1099,9 @@ def prepare_rank(
                             scoring=scoring if graph_kind == "scored_prefill" else None,
                             absorb=absorb,
                             vision_state=vision_state if is_prefill else None,
+                            embeddings_buf=emb_buf,
+                            sample_hidden_buf=scratch_arena.prefill_sample_hidden[:rows],
+                            sample_logits_buf=scratch_arena.prefill_sample_logits[:rows],
                         )
                         add(name, forward, graph_kind)
 
@@ -1204,11 +1165,21 @@ def prepare_rank(
                     add(maint_name, operation, mode)
 
     torch.cuda.empty_cache()
-    if shared_gdp_ws_box[0] is not None:
-        all_scratches.append(shared_gdp_ws_box[0])
+    # Build SM103 PDL speculative commit seams before graph capture so
+    # PreparedSpeculativeCommit uses the single-launch PDL CUDA commit kernel.
+    from hyperflare_recipes.components.sm103_inkling2_seams_kernel import (
+        initialize as initialize_sm103_seams,
+    )
+
+    initialize_sm103_seams(kernel_cache=config.kernel_cache, device=device)
     # Seed FlashInfer module-level workspaces/scalars and decoder side-stream cuBLAS handles
     # outside CoreStorage.transient() before autotuning races and graph capture warmups.
-    _seed_decoder_side_streams(decoders, device, core_storage, has_mxfp8=model_config.has_mxfp8_dense)
+    _seed_decoder_side_streams(
+        decoders,
+        device,
+        core_storage,
+        has_mxfp8=model_config.has_mxfp8_dense or weights.draft_head_mxfp8 is not None,
+    )
     with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage):
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
         arena.release_preparation()
@@ -1402,6 +1373,7 @@ def prepare_rank(
         vision_staging,
         vision_rope_tables,
         vision_owners,
+        scratch_arena,
     )
     model_kwargs: dict[str, object] = {}
     if grammar_delivery is not None:

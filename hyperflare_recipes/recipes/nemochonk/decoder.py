@@ -36,6 +36,7 @@ from flashinfer.gemm import gemm_base, mm_bf16, mm_mxfp8
 from triton.language.extra.cuda import libdevice
 
 from hyperflare_recipes.components.gdp_sm103 import (
+    PreparedFusedGdpDecode,
     PreparedGatedRmsNorm,
     PreparedGdpDecodePrep,
     PreparedGdpPrefillPrep,
@@ -48,6 +49,7 @@ from hyperflare_recipes.components.sm103_mxfp4_moe import (
     Sm103Mxfp4ClampedRelu2Experts,
 )
 from hyperflare_recipes.components.sparse_mqa_sm103 import (
+    PreparedFp8MqaAndIndexerPrep,
     PreparedFp8MqaKvWrite,
     PreparedFp8SparseMqa,
     Sm103NemochonkIndexer,
@@ -60,6 +62,12 @@ from hyperflare_recipes.components.wide_residual import (
 from ignition.preparation.triton import launch_triton, warmup_triton
 
 from .config import ModelConfig, PAGE_TOKENS
+from .linear_dispatch import (
+    _cd_mxfp8_runner,
+    _ll_mxfp8_runner,
+    run_bf16_linear_into,
+    run_linear_into,
+)
 from .pool import ContinuationPool
 from .weights import BlockWeights, LatentMoEWeights, LinearWeight, ModelWeights
 
@@ -110,176 +118,209 @@ def _layer_norm_kernel(
     tl.store(out_ptr + row * out_stride + cols, out, mask=mask)
 
 
+@triton.jit
+def _rms_norm_mxfp8_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    q_ptr,
+    scale_ptr,
+    x_stride,
+    out_stride,
+    num_tokens,
+    eps,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    STORE_BF16: tl.constexpr,
+):
+    """Fused RMSNorm + Blackwell 128x4 swizzled MXFP8 quantization (for MTP MXFP8 projections)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    valid = row < num_tokens
+    mask = (cols < WIDTH) & valid
+    x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=cols < WIDTH, other=0.0)
+    var = libdevice.div_rn(tl.sum(x * x, axis=0), tl.full([], WIDTH, tl.float32))
+    normed = (x * libdevice.rsqrt(var + eps) * w.to(tl.float32)).to(w.dtype)
+    if STORE_BF16:
+        tl.store(out_ptr + row * out_stride + cols, normed, mask=mask)
+    groups = tl.arange(0, BLOCK // 32)
+    offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+    y = tl.reshape(normed.to(tl.float32), (BLOCK // 32, 32))
+    bits = (tl.max(tl.abs(y), axis=1) * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
+    e8m0 = tl.minimum(exponent + round_up.to(tl.int32), 254)
+    inv_scale = tl.where(e8m0 == 0, 0.0, ((254 - e8m0) << 23).to(tl.float32, bitcast=True))
+    quant = tl.maximum(tl.minimum(y * inv_scale[:, None], 448.0), -448.0)
+    tl.store(
+        q_ptr + row * WIDTH + offs,
+        quant.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
+        mask=(offs < WIDTH) & valid,
+    )
+    sf_offs = (
+        (groups % 4)
+        + (groups // 4) * 512
+        + (row % 32) * 16
+        + ((row % 128) // 32) * 4
+        + (row // 128) * 128 * (WIDTH // 32)
+    )
+    e8m0 = tl.where(valid, e8m0, 0)
+    tl.store(scale_ptr + sf_offs, e8m0.to(tl.uint8), mask=groups < (WIDTH // 32))
+
+
 class PreparedRmsNorm:
-    """Zero-allocation CUDA-graph RMSNorm."""
-
-    def __init__(self, x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, *, eps: float = 1e-5) -> None:
-        rows, width = x.shape
-        block = triton.next_power_of_2(width)
-        self.grid = (rows, 1, 1)
-        self.num_warps = 4 if block <= 4096 else 8
-        self.options = {"WIDTH": width, "BLOCK": block}
-        self._args = (x, weight, out, x.stride(0), out.stride(0), float(eps))
-        self.compiled = warmup_triton(_rms_norm_kernel, self._args, self.grid, num_warps=self.num_warps, **self.options)
-
-    def __call__(self) -> None:
-        launch_triton(_rms_norm_kernel, self.compiled, self._args, self.grid, num_warps=self.num_warps, **self.options)
-
-
-class PreparedLayerNorm:
-    """Zero-allocation CUDA-graph LayerNorm (for DSA indexer q_input_norm and k_norm)."""
+    """Zero-allocation CUDA-graph RMSNorm with optional fused Blackwell 128x4 MXFP8 quantization."""
 
     def __init__(
-        self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, out: torch.Tensor, *, eps: float = 1e-6
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        q_out: torch.Tensor | None = None,
+        scale_out: torch.Tensor | None = None,
+        store_bf16: bool = True,
+        eps: float = 1e-5,
     ) -> None:
         rows, width = x.shape
         block = triton.next_power_of_2(width)
-        self.grid = (rows, 1, 1)
-        self.num_warps = 2 if block <= 256 else (4 if block <= 4096 else 8)
-        self.options = {"WIDTH": width, "BLOCK": block}
-        self._args = (x, weight, bias, out, x.stride(0), out.stride(0), float(eps))
-        self.compiled = warmup_triton(
-            _layer_norm_kernel, self._args, self.grid, num_warps=self.num_warps, **self.options
-        )
+        self.num_warps = 4 if block <= 4096 else 8
+        self._quant = q_out is not None and scale_out is not None
+        if self._quant:
+            pad_rows = ((rows + 127) // 128) * 128
+            self.grid = (pad_rows, 1, 1)
+            self.options = {"WIDTH": width, "BLOCK": block, "STORE_BF16": store_bf16}
+            self._args = (
+                x,
+                weight,
+                out,
+                q_out,
+                scale_out.view(-1),
+                x.stride(0),
+                out.stride(0),
+                rows,
+                float(eps),
+            )
+            self.compiled = warmup_triton(
+                _rms_norm_mxfp8_kernel, self._args, self.grid, num_warps=self.num_warps, **self.options
+            )
+        else:
+            self.grid = (rows, 1, 1)
+            self.options = {"WIDTH": width, "BLOCK": block}
+            self._args = (x, weight, out, x.stride(0), out.stride(0), float(eps))
+            self.compiled = warmup_triton(
+                _rms_norm_kernel, self._args, self.grid, num_warps=self.num_warps, **self.options
+            )
 
     def __call__(self) -> None:
-        launch_triton(
-            _layer_norm_kernel, self.compiled, self._args, self.grid, num_warps=self.num_warps, **self.options
-        )
+        kernel = _rms_norm_mxfp8_kernel if self._quant else _rms_norm_kernel
+        launch_triton(kernel, self.compiled, self._args, self.grid, num_warps=self.num_warps, **self.options)
 
 
-@lru_cache(maxsize=8)
-def _ll_mxfp8_runner(device_index: int):
-    major, minor = torch.cuda.get_device_capability(device_index)
-    return gemm_base._cutedsl_low_latency_blockscaled_gemm_runner(major * 10 + minor, True)
-
-
-@lru_cache(maxsize=8)
-def _cd_mxfp8_runner(device_index: int):
-    major, minor = torch.cuda.get_device_capability(device_index)
-    return gemm_base._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
-
-
-@lru_cache(maxsize=256)
-def _select_ll_mxfp8_tactic(rows: int, n: int, k: int, device_index: int):
-    """Select the fastest valid GB300 low-latency MXFP8 split-K tactic for ``[rows, k] @ [k, n]``."""
-    target = torch.device("cuda", device_index)
-    runner = _ll_mxfp8_runner(device_index)
-    a = torch.empty((1,), dtype=torch.float8_e4m3fn, device=target).expand(rows, k)
-    b = torch.empty((1,), dtype=torch.float8_e4m3fn, device=target).expand(k, n)
-    sf = torch.empty((1,), dtype=torch.uint8, device=target)
-    out = torch.empty((rows, n), dtype=torch.bfloat16, device="meta")
-    valid = set(runner.get_valid_tactics([a, b, sf, sf, torch.bfloat16, out, sf], None))
-    if not valid:
-        return None
-    sm_count = torch.cuda.get_device_properties(device_index).multi_processor_count
-    n_tiles = (n + 127) // 128
-    # Prefer split-K=4 when CTA count fits cleanly in one wave, split-K=2 for medium-wide N (e.g. 12288).
-    sk_order = (4, 2, 1) if n_tiles * 4 <= sm_count else ((2, 1) if n_tiles * 2 <= sm_count + 40 else (1,))
-    for sk in sk_order:
-        for stages in (6, 4, 5):
-            cand = (128, stages, 1, sk)
-            if cand in valid:
-                return cand
-    return -1
-
-
-@lru_cache(maxsize=256)
-def _select_cd_mxfp8_tactic(rows: int, n: int, k: int, device_index: int):
-    """Select a CuTe-DSL split-K MXFP8 tactic for ``9 <= rows <= 32``."""
-    import cutlass
-    from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm100_splitk import (
-        Sm100BlockScaledSplitKGemmKernel as splitk_kernel,
+@triton.jit
+def _layer_norm_mxfp8_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    q_ptr,
+    scale_ptr,
+    x_stride,
+    out_stride,
+    num_tokens,
+    eps,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Fused LayerNorm + Blackwell 128x4 swizzled MXFP8 quantization (for MTP indexer q_in_ln)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    valid = row < num_tokens
+    mask = (cols < WIDTH) & valid
+    x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=cols < WIDTH, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + cols, mask=cols < WIDTH, other=0.0).to(tl.float32)
+    mean = libdevice.div_rn(tl.sum(x, axis=0), tl.full([], WIDTH, tl.float32))
+    centered = tl.where(cols < WIDTH, x - mean, 0.0)
+    var = libdevice.div_rn(tl.sum(centered * centered, axis=0), tl.full([], WIDTH, tl.float32))
+    normed = (centered * libdevice.rsqrt(var + eps) * w + b).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * out_stride + cols, normed, mask=mask)
+    groups = tl.arange(0, BLOCK // 32)
+    offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+    y = tl.reshape(normed.to(tl.float32), (BLOCK // 32, 32))
+    bits = (tl.max(tl.abs(y), axis=1) * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
+    e8m0 = tl.minimum(exponent + round_up.to(tl.int32), 254)
+    inv_scale = tl.where(e8m0 == 0, 0.0, ((254 - e8m0) << 23).to(tl.float32, bitcast=True))
+    quant = tl.maximum(tl.minimum(y * inv_scale[:, None], 448.0), -448.0)
+    tl.store(
+        q_ptr + row * WIDTH + offs,
+        quant.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
+        mask=(offs < WIDTH) & valid,
     )
-
-    if not splitk_kernel.supports_m(rows):
-        return -1
-    sm_count = torch.cuda.get_device_properties(device_index).multi_processor_count
-    n_tiles = (n + 127) // 128
-    if n_tiles >= sm_count:
-        return -1
-    for slices in (4, 2):
-        if n_tiles * slices <= sm_count and splitk_kernel.is_valid_tactic(rows, k, cutlass.Float8E4M3FN, slices):
-            return (splitk_kernel.mma_tiler_mn_for_m(rows), (1, 1), True, False, slices)
-    return -1
+    sf_offs = (
+        (groups % 4)
+        + (groups // 4) * 512
+        + (row % 32) * 16
+        + ((row % 128) // 32) * 4
+        + (row // 128) * 128 * (WIDTH // 32)
+    )
+    e8m0 = tl.where(valid, e8m0, 0)
+    tl.store(scale_ptr + sf_offs, e8m0.to(tl.uint8), mask=groups < (WIDTH // 32))
 
 
-def run_bf16_linear_into(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    out: torch.Tensor,
-    *,
-    workspace: torch.Tensor | None = None,
-) -> None:
-    """Execute BF16 ``x @ weight.T -> out``, using FlashInfer SM103 CuTe-DSL PDL for ``M <= 32``."""
-    rows, k = x.shape
-    n = weight.shape[0]
-    if (
-        workspace is not None
-        and 1 <= rows <= 32
-        and k % 128 == 0
-        and n % 8 == 0
-        and out.dtype == torch.bfloat16
-        and x.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
-    ):
-        mm_bf16(
-            x,
-            weight.T,
-            out=out,
-            out_dtype=torch.bfloat16,
-            backend="cute-dsl",
-            workspace_buffer=workspace,
-            pdl=True,
-        )
-    else:
-        torch.matmul(x, weight.T, out=out)
+class PreparedLayerNorm:
+    """Zero-allocation CUDA-graph LayerNorm with optional fused Blackwell 128x4 MXFP8 quant."""
 
-
-def run_linear_into(
-    x: torch.Tensor,
-    lw: LinearWeight,
-    out: torch.Tensor,
-    *,
-    x_fp8: torch.Tensor | None = None,
-    x_sf: torch.Tensor | None = None,
-    workspace: torch.Tensor | None = None,
-) -> None:
-    """Execute BF16 or checkpoint-exact MXFP8 linear projection into pre-allocated ``out``."""
-    if lw.is_mxfp8:
-        if x_fp8 is None or x_sf is None:
-            xq, xsf = mxfp8_quantize(x, is_sf_swizzled_layout=True)
-            x_sf_flat = xsf.view(torch.uint8).flatten()
-        else:
-            xq = x_fp8
-            x_sf_flat = x_sf.flatten()
-        rows, k = xq.shape
-        n = lw.weight.shape[0]
-        if workspace is not None and k % 128 == 0 and n >= 128 and out.dtype == torch.bfloat16:
-            dev_idx = xq.device.index
-            if rows <= 8:
-                tactic = _select_ll_mxfp8_tactic(rows, n, k, dev_idx)
-                if tactic is not None:
-                    _ll_mxfp8_runner(dev_idx)(
-                        inputs=[xq, lw.weight.T, x_sf_flat, lw.scale, torch.bfloat16, out, workspace],
-                        tactic=tactic,
-                    )
-                    return
-            elif rows <= 32:
-                tactic = _select_cd_mxfp8_tactic(rows, n, k, dev_idx)
-                _cd_mxfp8_runner(dev_idx)(
-                    inputs=[xq, lw.weight.T, x_sf_flat, lw.scale, torch.bfloat16, out, workspace],
-                    tactic=tactic,
-                )
-                return
-            _cd_mxfp8_runner(dev_idx)(
-                inputs=[xq, lw.weight.T, x_sf_flat, lw.scale, torch.bfloat16, out, workspace],
-                tactic=-1,
+    def __init__(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        q_out: torch.Tensor | None = None,
+        scale_out: torch.Tensor | None = None,
+        eps: float = 1e-6,
+    ) -> None:
+        rows, width = x.shape
+        block = triton.next_power_of_2(width)
+        self.num_warps = 2 if block <= 256 else (4 if block <= 4096 else 8)
+        self._quant = q_out is not None and scale_out is not None
+        if self._quant:
+            pad_rows = ((rows + 127) // 128) * 128
+            self.grid = (pad_rows, 1, 1)
+            self.options = {"WIDTH": width, "BLOCK": block}
+            self._args = (
+                x,
+                weight,
+                bias,
+                out,
+                q_out,
+                scale_out.view(-1),
+                x.stride(0),
+                out.stride(0),
+                rows,
+                float(eps),
             )
-            return
-        mm_mxfp8(xq, lw.weight.T, x_sf_flat, lw.scale, out=out, out_dtype=out.dtype)
-    else:
-        run_bf16_linear_into(x, lw.weight, out, workspace=workspace)
+            self.compiled = warmup_triton(
+                _layer_norm_mxfp8_kernel, self._args, self.grid, num_warps=self.num_warps, **self.options
+            )
+        else:
+            self.grid = (rows, 1, 1)
+            self.options = {"WIDTH": width, "BLOCK": block}
+            self._args = (x, weight, bias, out, x.stride(0), out.stride(0), float(eps))
+            self.compiled = warmup_triton(
+                _layer_norm_kernel, self._args, self.grid, num_warps=self.num_warps, **self.options
+            )
+
+    def __call__(self) -> None:
+        kernel = _layer_norm_mxfp8_kernel if self._quant else _layer_norm_kernel
+        launch_triton(kernel, self.compiled, self._args, self.grid, num_warps=self.num_warps, **self.options)
 
 
 @dataclass
@@ -345,6 +386,19 @@ class DecoderScratch:
     moe_scratch: object | None = None
     gdp_prefill_workspace_box: list[torch.Tensor | None] | None = None
     gdp_log_decay: torch.Tensor | None = None
+    idx_q_fp8: torch.Tensor | None = None
+    idx_weights_fp32: torch.Tensor | None = None
+    idx_row_lengths: torch.Tensor | None = None
+    # Packed BF16 [Q; K; V; idx_k; idx_w] output buffer (Flash) and fused MXFP8 quant buffers (Nano)
+    mqa_qkv_packed: torch.Tensor | None = None
+    mqa_attn_out_q: torch.Tensor | None = None
+    mqa_attn_out_sf: torch.Tensor | None = None
+    idx_q_in_q: torch.Tensor | None = None
+    idx_q_in_sf: torch.Tensor | None = None
+    # Compact per-layer GDP read-only verify tuples (enabling verification_rows=0)
+    gdp_verify_raw_qkv: torch.Tensor | None = None
+    gdp_verify_decay: torch.Tensor | None = None
+    gdp_verify_beta: torch.Tensor | None = None
 
     def zeroable_tensors(self) -> tuple[torch.Tensor, ...]:
         """Return mutable scratch tensors safe for ``export_zero_ranges`` (excluding persistent constants)."""
@@ -503,6 +557,35 @@ class DecoderScratch:
                     else None
                 )
             ),
+            mqa_qkv_packed=(
+                torch.empty(
+                    (rows, q_dim + 512 + 128 + config.dsa_n_heads),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                if not mxfp8
+                else None
+            ),
+            mqa_attn_out_q=(
+                torch.empty((rows, q_dim), dtype=torch.float8_e4m3fn, device=device)
+                if mxfp8
+                else None
+            ),
+            mqa_attn_out_sf=(
+                torch.empty(swizzled_mxfp8_scale_shape(rows, q_dim), dtype=torch.uint8, device=device)
+                if mxfp8
+                else None
+            ),
+            idx_q_in_q=(
+                torch.empty((rows, dim), dtype=torch.float8_e4m3fn, device=device)
+                if mxfp8
+                else None
+            ),
+            idx_q_in_sf=(
+                torch.empty(swizzled_mxfp8_scale_shape(rows, dim), dtype=torch.uint8, device=device)
+                if mxfp8
+                else None
+            ),
         )
 
 
@@ -597,6 +680,8 @@ class _PreparedLatentMoE:
                         fc2_split_k=fc2_split_k,
                         use_async_memset=rows > 1,
                         scratch=scratch.moe_scratch,
+                        post_norm_weight=moe_w.routed_expert_norm,
+                        post_norm_eps=cfg.norm_eps,
                     )
                 except ImportError:
                     self.inline_experts = None
@@ -645,6 +730,8 @@ class _PreparedLatentMoE:
         run_linear_into(shortcut_input, self.moe_w.down_gate, s.moe_packed, workspace=ws)
         self.prologue()
         if self.inline_experts is not None:
+            # post_norm_weight (routed_expert_norm) is applied inside run_mxfp8 (fused into
+            # low-M finalize, prefill moe_unpermute_rmsnorm, or PDL rmsnorm_bf16_inplace).
             self.inline_experts.run_mxfp8(
                 s.moe_q, s.moe_sf, s.moe_topk_ids, s.moe_topk_w, out=s.moe_normed
             )
@@ -654,7 +741,7 @@ class _PreparedLatentMoE:
             assert self.dense_experts is not None
             routed_lat = self.dense_experts.run_mxfp8(s.moe_q, s.moe_sf, s.moe_topk_ids, s.moe_topk_w)
             s.moe_normed.copy_(routed_lat)
-        self.post_norm()
+            self.post_norm()
         run_linear_into(s.moe_normed, self.moe_w.routed_expert_up_proj, s.routed_out, workspace=ws)
 
 
@@ -675,6 +762,7 @@ class PreparedNemoChonkDecoder:
         stream_overlap: bool = True,
         use_inline_csf: bool = True,
         use_fused_finalize: bool = True,
+        entry_embeddings: torch.Tensor | None = None,
     ) -> None:
         self.weights = weights
         self.config = weights.config
@@ -688,6 +776,7 @@ class PreparedNemoChonkDecoder:
         self.side_stream = torch.cuda.Stream(device=scratch.streams_a.device) if stream_overlap else None
         self.fork_event = torch.cuda.Event() if stream_overlap else None
         self.join_event = torch.cuda.Event() if stream_overlap else None
+        self._entry_embeddings = entry_embeddings
 
         cfg = weights.config
         rows = scratch.streams_a.shape[0]
@@ -725,6 +814,16 @@ class PreparedNemoChonkDecoder:
                 q1=scratch.mix_in_q if quant1 else None,
                 scale1=scratch.mix_in_sf if quant1 else None,
             )
+            if blk.attention is not None:
+                attn_w = blk.attention
+                reads.update(
+                    ln1_weight=attn_w.indexer_q_input_norm_w,
+                    ln1_bias=attn_w.indexer_q_input_norm_b,
+                    ln1_out=scratch.idx_q_in,
+                    ln1_q_out=scratch.idx_q_in_q if attn_w.indexer_wq_b.is_mxfp8 else None,
+                    ln1_scale_out=scratch.idx_q_in_sf if attn_w.indexer_wq_b.is_mxfp8 else None,
+                    ln1_eps=cfg.dsa_norm_eps,
+                )
             if blk.moe is not None:
                 reads.update(
                     read_logit2=blk.moe.shortcut_read_logit,
@@ -733,7 +832,20 @@ class PreparedNemoChonkDecoder:
                 )
             return reads
 
-        # Initial wide-residual read for block 0 (no write yet).
+        # Initial wide-residual read for block 0 (optionally fused with 3-stream embedding broadcast).
+        self._fused_entry_read = None
+        if entry_embeddings is not None:
+            self._fused_entry_read = PreparedWideResidualStep(
+                cur_s,
+                num_streams=cfg.num_residual_streams,
+                hidden_size=dim,
+                max_forget=cfg.wide_residual_max_forget,
+                new_streams=cur_s,
+                init_from_embeddings=entry_embeddings,
+                eps1=cfg.norm_eps,
+                eps2=cfg.norm_eps,
+                **_block_entry_reads(weights.blocks[0]),
+            )
         self.entry_read = PreparedWideResidualStep(
             cur_s,
             num_streams=cfg.num_residual_streams,
@@ -767,6 +879,18 @@ class PreparedNemoChonkDecoder:
             shared_topk_ws = scratch.idx_topk_workspace
         self._shared_topk_ws = shared_topk_ws
 
+        # For large prefill chunks (rows >= 1024), deterministic unfused finalize + fused post-RMSNorm
+        # eliminates BF16 atomic contention (2.87x faster on Flash M=8192).
+        moe_use_fused_finalize = (
+            False
+            if is_prefill
+            and rows >= 1024
+            and use_inline_csf
+            and weights.scale_compression == "csf"
+            and (scratch.moe_scratch is None or getattr(scratch.moe_scratch, "gemm2_unfused", None) is not None)
+            else use_fused_finalize
+        )
+
         # Share one InlineCsfMoeScratch and one cuDNN GDP prefill workspace across all blocks in this decoder.
         if use_inline_csf and weights.scale_compression == "csf" and scratch.moe_scratch is None:
             from hyperflare_recipes.components.sm103_mxfp4_csf_moe_kernel import InlineCsfMoeScratch
@@ -780,7 +904,7 @@ class PreparedNemoChonkDecoder:
                 max_num_tokens=rows,
                 clamp_scale=cfg.clamp_scale,
                 device=scratch.streams_a.device,
-                use_fused_finalize=use_fused_finalize,
+                use_fused_finalize=moe_use_fused_finalize,
             )
             scratch.moe_scratch = self._owned_moe_scratch
         else:
@@ -795,6 +919,10 @@ class PreparedNemoChonkDecoder:
         # Build per-block prepared operators in order.
         self._block_ops: list[dict] = []
         n_blocks = len(weights.blocks)
+        gdp_layer_idx = 0
+        self.uses_read_only_gdp_verify = bool(
+            (not is_prefill) and steps_per_req > 1 and scratch.gdp_verify_raw_qkv is not None
+        )
         for bi, blk in enumerate(weights.blocks):
             is_last = bi == n_blocks - 1
             next_reads = (
@@ -846,6 +974,7 @@ class PreparedNemoChonkDecoder:
                 beta_raw = scratch.gdp_in_proj[:, decay_start + cfg.gdp_n_v_heads :]
                 if is_prefill:
                     assert metadata.gdp_cu_seqlens is not None
+                    has_lb = cfg.gdp_decay_lower_bound is not None
                     gdp_prep = PreparedGdpPrefillPrep(
                         qkv_slice,
                         gdp_w.conv_weight,
@@ -858,6 +987,11 @@ class PreparedNemoChonkDecoder:
                         has_initial_state=metadata.gdp_has_initial_state,
                         beta_in=beta_raw,
                         beta_out=scratch.gdp_beta_u,
+                        decay_in=decay_slice if has_lb else None,
+                        a_log=gdp_w.a_log if has_lb else None,
+                        dt_bias=gdp_w.dt_bias if has_lb else None,
+                        log_decay_out=scratch.gdp_log_decay if has_lb else None,
+                        lower_bound=cfg.gdp_decay_lower_bound,
                     )
                     gdp_core = Sm103GdpPrefill(
                         scratch.gdp_q,
@@ -874,7 +1008,60 @@ class PreparedNemoChonkDecoder:
                         lower_bound=cfg.gdp_decay_lower_bound,
                         workspace_box=gdp_ws_box,
                         log_decay_buf=scratch.gdp_log_decay,
+                        precomputed_log_decay=has_lb,
                     )
+                    gated_norm = PreparedGatedRmsNorm(
+                        scratch.gdp_raw_out.view(rows, gate_dim),
+                        gate_slice,
+                        gdp_w.o_norm,
+                        scratch.gdp_norm_out,
+                        group_size=cfg.gdp_v_head_dim,
+                        eps=cfg.norm_eps,
+                        norm_before_gate=False,
+                    )
+                    mixer_op = {
+                        "type": "gdp",
+                        "weights": gdp_w,
+                        "fused_decode": None,
+                        "prep": gdp_prep,
+                        "core": gdp_core,
+                        "gated_norm": gated_norm,
+                    }
+                elif steps_per_req == 1 or self.uses_read_only_gdp_verify:
+                    # 4-in-1 fused per-head decode kernel (conv1d + SiLU + Householder + gated RMSNorm).
+                    # In speculative verify (steps_per_req > 1), reads live state strictly read-only
+                    # and writes compact raw tuples for post-verify PreparedGdpStateAdvance.
+                    ro = steps_per_req > 1
+                    fused_gdp = PreparedFusedGdpDecode(
+                        scratch.gdp_in_proj.view(batch_size, steps_per_req, -1),
+                        gdp_w.conv_weight,
+                        gdp_w.a_log,
+                        gdp_w.dt_bias,
+                        gdp_w.o_norm,
+                        gstate.convolution,
+                        gstate.recurrent,
+                        metadata.gdp_init_indices,
+                        scratch.gdp_norm_out,
+                        out_indices=metadata.gdp_out_indices if not ro else None,
+                        read_only_state=ro,
+                        verify_raw_qkv=(
+                            scratch.gdp_verify_raw_qkv[gdp_layer_idx] if ro else None
+                        ),
+                        verify_decay=(
+                            scratch.gdp_verify_decay[gdp_layer_idx] if ro else None
+                        ),
+                        verify_beta=(
+                            scratch.gdp_verify_beta[gdp_layer_idx] if ro else None
+                        ),
+                        lower_bound=cfg.gdp_decay_lower_bound,
+                        eps=cfg.norm_eps,
+                        norm_before_gate=False,
+                    )
+                    mixer_op = {
+                        "type": "gdp",
+                        "weights": gdp_w,
+                        "fused_decode": fused_gdp,
+                    }
                 else:
                     gdp_prep = PreparedGdpDecodePrep(
                         qkv_slice.view(batch_size, steps_per_req, conv_dim),
@@ -904,48 +1091,48 @@ class PreparedNemoChonkDecoder:
                         ssm_state_indices=metadata.gdp_step_indices,
                         lower_bound=cfg.gdp_decay_lower_bound,
                     )
-                gated_norm = PreparedGatedRmsNorm(
-                    scratch.gdp_raw_out.view(rows, gate_dim),
-                    gate_slice,
-                    gdp_w.o_norm,
-                    scratch.gdp_norm_out,
-                    group_size=cfg.gdp_v_head_dim,
-                    eps=cfg.norm_eps,
-                    norm_before_gate=False,
-                )
-                mixer_op = {
-                    "type": "gdp",
-                    "weights": gdp_w,
-                    "prep": gdp_prep,
-                    "core": gdp_core,
-                    "gated_norm": gated_norm,
-                }
+                    gated_norm = PreparedGatedRmsNorm(
+                        scratch.gdp_raw_out.view(rows, gate_dim),
+                        gate_slice,
+                        gdp_w.o_norm,
+                        scratch.gdp_norm_out,
+                        group_size=cfg.gdp_v_head_dim,
+                        eps=cfg.norm_eps,
+                        norm_before_gate=False,
+                    )
+                    mixer_op = {
+                        "type": "gdp",
+                        "weights": gdp_w,
+                        "fused_decode": None,
+                        "prep": gdp_prep,
+                        "core": gdp_core,
+                        "gated_norm": gated_norm,
+                    }
+                gdp_layer_idx += 1
                 mixer_conn = gdp_w.connection
             else:
                 assert blk.attention is not None
                 attn_w = blk.attention
                 kv_cache, idx_cache = pool.sparse_mqa_cache(blk.spec.checkpoint_index)
-                q_view = scratch.mqa_qkv[:, :q_dim].view(rows, cfg.n_heads, 256)
-                k_view = scratch.mqa_qkv[:, q_dim : q_dim + 256]
-                v_view = scratch.mqa_qkv[:, q_dim + 256 :]
-                kv_write = PreparedFp8MqaKvWrite(k_view, v_view, kv_cache, metadata.slot_mapping)
-                q_in_ln = PreparedLayerNorm(
-                    scratch.mix_in,
-                    attn_w.indexer_q_input_norm_w,
-                    attn_w.indexer_q_input_norm_b,
-                    scratch.idx_q_in,
-                    eps=cfg.dsa_norm_eps,
+                use_packed_qkv = (
+                    attn_w.wqkv_idx_wk is not None and scratch.mqa_qkv_packed is not None
                 )
-                k_ln = PreparedLayerNorm(
-                    scratch.idx_wk_w[:, :128],
-                    attn_w.indexer_k_norm_w,
-                    attn_w.indexer_k_norm_b,
-                    scratch.idx_k_norm,
-                    eps=cfg.dsa_norm_eps,
-                )
+                if use_packed_qkv:
+                    assert scratch.mqa_qkv_packed is not None
+                    q_view = scratch.mqa_qkv_packed[:, :q_dim].view(rows, cfg.n_heads, 256)
+                    k_view = scratch.mqa_qkv_packed[:, q_dim : q_dim + 256]
+                    v_view = scratch.mqa_qkv_packed[:, q_dim + 256 : q_dim + 512]
+                    idx_k_raw = scratch.mqa_qkv_packed[:, q_dim + 512 : q_dim + 512 + 128]
+                    idx_w_raw = scratch.mqa_qkv_packed[:, q_dim + 512 + 128 :]
+                else:
+                    q_view = scratch.mqa_qkv[:, :q_dim].view(rows, cfg.n_heads, 256)
+                    k_view = scratch.mqa_qkv[:, q_dim : q_dim + 256]
+                    v_view = scratch.mqa_qkv[:, q_dim + 256 :]
+                    idx_k_raw = scratch.idx_wk_w[:, :128]
+                    idx_w_raw = scratch.idx_wk_w[:, 128:]
                 indexer = Sm103NemochonkIndexer(
                     scratch.idx_q_proj.view(rows, cfg.dsa_n_heads, 128),
-                    scratch.idx_wk_w[:, 128:],
+                    idx_w_raw,
                     scratch.idx_k_norm,
                     idx_cache,
                     metadata.slot_mapping,
@@ -959,7 +1146,32 @@ class PreparedNemoChonkDecoder:
                     requests=metadata.requests,
                     logits_scratch=shared_idx_logits,
                     topk_workspace=shared_topk_ws,
+                    q_fp8_scratch=scratch.idx_q_fp8,
+                    weights_fp32_scratch=scratch.idx_weights_fp32,
+                    row_lengths_scratch=scratch.idx_row_lengths,
                 )
+                mqa_idx_prep = PreparedFp8MqaAndIndexerPrep(
+                    k_view,
+                    v_view,
+                    kv_cache,
+                    idx_k_raw,
+                    attn_w.indexer_k_norm_w,
+                    attn_w.indexer_k_norm_b,
+                    idx_cache,
+                    metadata.slot_mapping,
+                    idx_q=scratch.idx_q_proj.view(rows, cfg.dsa_n_heads, 128),
+                    idx_w=idx_w_raw,
+                    q_fp8_out=indexer.q_fp8,
+                    weights_fp32_out=indexer.weights_fp32,
+                    row_lengths_out=indexer.row_lengths,
+                    positions=metadata.positions,
+                    requests=metadata.requests,
+                    next_n=steps_per_req if not is_prefill else rows,
+                    max_seq_len=max_seq_len,
+                    page_size=PAGE_TOKENS,
+                    k_norm_eps=cfg.dsa_norm_eps,
+                )
+                wo_mxfp8 = attn_w.wo.is_mxfp8 and scratch.mqa_attn_out_q is not None and scratch.mqa_attn_out_sf is not None
                 sparse_mqa = PreparedFp8SparseMqa(
                     q_view,
                     kv_cache,
@@ -970,15 +1182,17 @@ class PreparedNemoChonkDecoder:
                     scratch.mqa_attn_out,
                     partial=scratch.mqa_partial,
                     partial_lse=scratch.mqa_partial_lse,
+                    out_fp8=scratch.mqa_attn_out_q if wo_mxfp8 else None,
+                    out_sf=scratch.mqa_attn_out_sf if wo_mxfp8 else None,
                 )
                 mixer_op = {
                     "type": "mqa",
                     "weights": attn_w,
-                    "kv_write": kv_write,
-                    "q_in_ln": q_in_ln,
-                    "k_ln": k_ln,
+                    "use_packed_qkv": use_packed_qkv,
+                    "mqa_idx_prep": mqa_idx_prep,
                     "indexer": indexer,
                     "sparse_mqa": sparse_mqa,
+                    "wo_mxfp8": wo_mxfp8,
                 }
                 mixer_conn = attn_w.connection
 
@@ -1033,7 +1247,7 @@ class PreparedNemoChonkDecoder:
                     scratch,
                     metadata.is_padding,
                     use_inline_csf=use_inline_csf,
-                    use_fused_finalize=use_fused_finalize,
+                    use_fused_finalize=moe_use_fused_finalize,
                 )
                 post_step = PreparedWideResidualStep(
                     cur_s,
@@ -1070,32 +1284,55 @@ class PreparedNemoChonkDecoder:
         if op["type"] == "gdp":
             w = op["weights"]
             run_linear_into(s.mix_in, w.in_proj, s.gdp_in_proj, workspace=ws)
-            op["prep"]()
-            op["core"]()
-            op["gated_norm"]()
+            if op["fused_decode"] is not None:
+                op["fused_decode"]()
+            else:
+                op["prep"]()
+                op["core"]()
+                op["gated_norm"]()
             run_linear_into(s.gdp_norm_out, w.wo, s.mix_out, workspace=ws)
         else:
             w = op["weights"]
-            run_linear_into(s.mix_in, w.wqkv, s.mqa_qkv, x_fp8=s.mix_in_q, x_sf=s.mix_in_sf, workspace=ws)
-            op["kv_write"]()
-            op["q_in_ln"]()
-            run_linear_into(s.idx_q_in, w.indexer_wq_b, s.idx_q_proj, workspace=ws)
-            run_linear_into(s.mix_in, w.indexer_wk_weights, s.idx_wk_w, workspace=ws)
-            op["k_ln"]()
-            op["indexer"]()
+            if op["use_packed_qkv"]:
+                assert w.wqkv_idx_wk is not None and s.mqa_qkv_packed is not None
+                run_linear_into(s.mix_in, w.wqkv_idx_wk, s.mqa_qkv_packed, workspace=ws)
+            else:
+                run_linear_into(s.mix_in, w.wqkv, s.mqa_qkv, x_fp8=s.mix_in_q, x_sf=s.mix_in_sf, workspace=ws)
+                run_linear_into(s.mix_in, w.indexer_wk_weights, s.idx_wk_w, workspace=ws)
+            # q_in_ln (+ optional MXFP8 quant) was fused into the preceding PreparedWideResidualStep.
+            run_linear_into(
+                s.idx_q_in,
+                w.indexer_wq_b,
+                s.idx_q_proj,
+                x_fp8=s.idx_q_in_q if w.indexer_wq_b.is_mxfp8 else None,
+                x_sf=s.idx_q_in_sf if w.indexer_wq_b.is_mxfp8 else None,
+                workspace=ws,
+            )
+            op["mqa_idx_prep"](cache_only=False)
+            op["indexer"].score_and_topk()
             op["sparse_mqa"]()
-            run_linear_into(s.mqa_attn_out.view(rows, cfg.n_heads * 256), w.wo, s.mix_out, workspace=ws)
+            run_linear_into(
+                s.mqa_attn_out.view(rows, cfg.n_heads * 256),
+                w.wo,
+                s.mix_out,
+                x_fp8=s.mqa_attn_out_q if op["wo_mxfp8"] else None,
+                x_sf=s.mqa_attn_out_sf if op["wo_mxfp8"] else None,
+                workspace=ws,
+            )
 
     def forward_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """Execute full 44/56-block NemoChonk trunk on ``embeddings [rows, dim]`` -> ``final_hidden``."""
+        """Execute full 72/92-block NemoChonk trunk on ``embeddings [rows, dim]`` -> ``final_hidden``."""
         s = self.scratch
         dim = self.config.dim
         ws = s.gemm_workspace
-        # Initialize 3 wide-residual streams by replicating token embeddings across all 3 streams.
-        s.streams_a[:, 0:dim].copy_(embeddings)
-        s.streams_a[:, dim : 2 * dim].copy_(embeddings)
-        s.streams_a[:, 2 * dim : 3 * dim].copy_(embeddings)
-        self.entry_read()
+        if self._fused_entry_read is not None and embeddings is self._entry_embeddings:
+            self._fused_entry_read()
+        else:
+            # Fallback when caller supplies an unbound embeddings tensor.
+            s.streams_a[:, 0:dim].copy_(embeddings)
+            s.streams_a[:, dim : 2 * dim].copy_(embeddings)
+            s.streams_a[:, 2 * dim : 3 * dim].copy_(embeddings)
+            self.entry_read()
 
         main_stream = torch.cuda.current_stream()
         for op in self._block_ops:
@@ -1137,7 +1374,8 @@ class PreparedNemoChonkDecoder:
                 else:
                     self._run_mixer(op["mixer"])
                     op["mid_step"]()
-                    op["routed_moe"](s.shortcut_in, workspace=ws)
+                    # Run shared expert before routed MoE in sequential prefill so shared_mid
+                    # and ffn_in are consumed before routed_moe reuses the shared sub-phase arena.
                     run_linear_into(
                         s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws
                     )
@@ -1150,6 +1388,7 @@ class PreparedNemoChonkDecoder:
                         x_sf=s.shared_mid_sf,
                         workspace=ws,
                     )
+                    op["routed_moe"](s.shortcut_in, workspace=ws)
                 op["post_step"]()
 
         return s.final_hidden

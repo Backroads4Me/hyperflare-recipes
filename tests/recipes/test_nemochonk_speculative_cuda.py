@@ -303,3 +303,24 @@ def test_draft_target_absorb_meta_and_hidden_pack_kernels() -> None:
     assert torch.equal(abs_h[2], hidden[1])
     assert abs_h[3].abs().max().item() == 0.0
     assert abs_h[4:].abs().max().item() == 0.0
+
+
+def test_run_linear_into_rejects_non_contiguous_output() -> None:
+    """Guard against column-sliced non-contiguous GEMM outputs (e.g. MTP cache_only _wkv_buf)."""
+    from hyperflare_recipes.recipes.nemochonk.linear_dispatch import run_linear_into
+    from hyperflare_recipes.recipes.nemochonk.weights import LinearWeight
+
+    device = torch.device("cuda", 0)
+    x = torch.randn((32, 128), dtype=torch.bfloat16, device=device)
+    lw = LinearWeight(weight=torch.randn((256, 128), dtype=torch.bfloat16, device=device))
+    strided_out = torch.empty((32, 1024), dtype=torch.bfloat16, device=device)[:, :256]
+    assert not strided_out.is_contiguous()
+    with pytest.raises(ValueError, match="contiguous"):
+        run_linear_into(x, lw, strided_out)
+
+    # Reshaped prefix view of the larger buffer is contiguous and succeeds.
+    contig_out = torch.empty((32, 1024), dtype=torch.bfloat16, device=device).reshape(-1)[: 32 * 256].view(32, 256)
+    assert contig_out.is_contiguous()
+    run_linear_into(x, lw, contig_out)
+    torch.cuda.synchronize()
+    assert torch.allclose(contig_out, x @ lw.weight.T, atol=1e-1, rtol=1e-2)
