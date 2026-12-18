@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qualified checkpoint, parameters, serving range, and memory costs of the Mistral 5 recipe."""
+"""Qualified checkpoints, parameters, serving range, and memory costs of the Mistral 5 recipe."""
 
 from __future__ import annotations
 
@@ -19,49 +19,126 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import NativeDenseActivationsParameters, StreamOverlapParameters
 
-# Replicated Pixtral vision tower + patch merger + adapter resident bytes per rank.
-_VISION_BYTES = 3_339_231_232
+# NemoChonk Nano (95B-A7B): 32 GDP + 8 Sparse MQA/DSA blocks, dim=3072.
+_NANO_VISION_BYTES = 3_339_231_232
 # Per-request vision feature arena slot: 16,384 merged features * 3,072 hidden * BF16.
-_VISION_SLOT_BYTES = 16_384 * 3_072 * 2
-# Rough fixed overhead beyond resident weights, continuation rows, and KV pages (scratch, graphs, CUDA context).
-_GRAPH_BYTES = 4 << 30
+_NANO_VISION_SLOT_BYTES = 16_384 * 3_072 * 2
+# Fixed per-rank overhead beyond resident weights, continuation rows, and KV pages (scratch, graphs, CUDA context).
+_NANO_GRAPH_BYTES = 4 << 30
 # Logical 64-token page bytes: 8 Sparse MQA FP8 KV + scale + DSA index planes (+ MTP BF16 KV + index when speculating).
-_PLAIN_PAGE_BYTES = 337_920
-_SPECULATIVE_PAGE_BYTES = 411_904
+_NANO_PLAIN_PAGE_BYTES = 337_920
+_NANO_SPECULATIVE_PAGE_BYTES = 411_904
 
-_CHECKPOINT_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
-_CHECKPOINT_REVISION = "9cd610c3f4de49ebdaed5ca745acee74757713d6"
-_STORED_BYTES = 63_283_851_710
+_NANO_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+_NANO_REVISION = "9cd610c3f4de49ebdaed5ca745acee74757713d6"
+_NANO_SERVED_NAME = "NemoChonk-Nano-95B-A7B-Preview"
+_NANO_STORED_BYTES = 63_283_851_710
 # Sharded text backbone + MTP bytes; replicated Pixtral vision weights are tracked per rank via RankCosts.vision_bytes.
-_DEVICE_BYTES = 59_944_620_478
-_DRAFT_BYTES = 1_878_470_656
+_NANO_DEVICE_BYTES = 59_944_620_478
+_NANO_DRAFT_BYTES = 1_878_470_656
+
+# NemoChonk Flash (422B-A24B): 40 GDP + 12 Sparse MQA/DSA blocks, dim=5632.
+_FLASH_VISION_BYTES = 3_394_281_472
+# Per-request vision feature arena slot: 16,384 merged features * 5,632 hidden * BF16.
+_FLASH_VISION_SLOT_BYTES = 16_384 * 5_632 * 2
+# Fixed per-rank overhead beyond sharded device_bytes // world_size, continuation rows, and KV pages:
+# ~4 GiB for graphs, scratch, and CUDA context plus ~3.3-3.8 GiB for replicated text weights on TP4/TP8.
+_FLASH_GRAPH_BYTES = 8 << 30
+# Logical 64-token page bytes: 12 Sparse MQA FP8 KV + scale + DSA index planes (+ MTP BF16 KV + index when speculating).
+_FLASH_PLAIN_PAGE_BYTES = 506_880
+_FLASH_SPECULATIVE_PAGE_BYTES = 580_864
+
+_FLASH_REPO = "mistralai/NemoChonk-Flash-422B-A24B-Preview"
+_FLASH_REVISION = "418b84aa0a1f4c912fe220f544f515a44b259389"
+_FLASH_SERVED_NAME = "NemoChonk-Flash-422B-A24B-Preview"
+_FLASH_STORED_BYTES = 258_257_436_246
+# Text backbone + MTP bytes; replicated Pixtral vision weights are tracked per rank via RankCosts.vision_bytes.
+_FLASH_DEVICE_BYTES = 254_863_154_774
+_FLASH_DRAFT_BYTES = 6_521_661_952
 
 
-def _rank_costs(state_row_bytes: int, page_bytes: int) -> RankCosts:
+def _nano_rank_costs(state_row_bytes: int, page_bytes: int) -> RankCosts:
     return RankCosts(
         state_row_bytes=state_row_bytes,
         page_bytes=page_bytes,
-        graph_bytes=_GRAPH_BYTES,
-        vision_bytes=_VISION_BYTES,
-        vision_slot_bytes=_VISION_SLOT_BYTES,
+        graph_bytes=_NANO_GRAPH_BYTES,
+        vision_bytes=_NANO_VISION_BYTES,
+        vision_slot_bytes=_NANO_VISION_SLOT_BYTES,
     )
 
 
-def _checkpoint(alias: str) -> Checkpoint:
+def _flash_rank_costs(state_row_bytes: int, page_bytes: int) -> RankCosts:
+    return RankCosts(
+        state_row_bytes=state_row_bytes,
+        page_bytes=page_bytes,
+        graph_bytes=_FLASH_GRAPH_BYTES,
+        vision_bytes=_FLASH_VISION_BYTES,
+        vision_slot_bytes=_FLASH_VISION_SLOT_BYTES,
+    )
+
+
+_NANO_RANKS = MappingProxyType(
+    {
+        1: _nano_rank_costs(32_146_176, _NANO_SPECULATIVE_PAGE_BYTES),
+        2: _nano_rank_costs(16_319_232, _NANO_SPECULATIVE_PAGE_BYTES),
+        4: _nano_rank_costs(8_405_760, _NANO_SPECULATIVE_PAGE_BYTES),
+    }
+)
+_NANO_PLAIN_RANKS = MappingProxyType(
+    {
+        1: _nano_rank_costs(28_754_176, _NANO_PLAIN_PAGE_BYTES),
+        2: _nano_rank_costs(14_549_248, _NANO_PLAIN_PAGE_BYTES),
+        4: _nano_rank_costs(7_446_784, _NANO_PLAIN_PAGE_BYTES),
+    }
+)
+
+_FLASH_RANKS = MappingProxyType(
+    {
+        4: _flash_rank_costs(17_152_768, _FLASH_SPECULATIVE_PAGE_BYTES),
+        8: _flash_rank_costs(8_909_568, _FLASH_SPECULATIVE_PAGE_BYTES),
+    }
+)
+_FLASH_PLAIN_RANKS = MappingProxyType(
+    {
+        4: _flash_rank_costs(15_315_200, _FLASH_PLAIN_PAGE_BYTES),
+        8: _flash_rank_costs(7_921_920, _FLASH_PLAIN_PAGE_BYTES),
+    }
+)
+
+
+def _nano_checkpoint(alias: str) -> Checkpoint:
     return Checkpoint(
         alias=alias,
-        repository=_CHECKPOINT_REPO,
-        revision=_CHECKPOINT_REVISION,
+        repository=_NANO_REPO,
+        revision=_NANO_REVISION,
         architecture="Mistral5ForConditionalGeneration",
-        stored_bytes=_STORED_BYTES,
-        device_bytes=_DEVICE_BYTES,
-        draft_bytes=_DRAFT_BYTES,
+        stored_bytes=_NANO_STORED_BYTES,
+        device_bytes=_NANO_DEVICE_BYTES,
+        draft_bytes=_NANO_DRAFT_BYTES,
+        ranks=_NANO_RANKS,
+        plain_ranks=_NANO_PLAIN_RANKS,
+        served_model_name=_NANO_SERVED_NAME,
+    )
+
+
+def _flash_checkpoint(alias: str) -> Checkpoint:
+    return Checkpoint(
+        alias=alias,
+        repository=_FLASH_REPO,
+        revision=_FLASH_REVISION,
+        architecture="Mistral5ForConditionalGeneration",
+        stored_bytes=_FLASH_STORED_BYTES,
+        device_bytes=_FLASH_DEVICE_BYTES,
+        draft_bytes=_FLASH_DRAFT_BYTES,
+        ranks=_FLASH_RANKS,
+        plain_ranks=_FLASH_PLAIN_RANKS,
+        served_model_name=_FLASH_SERVED_NAME,
     )
 
 
 @dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
-    """Preparation parameters for Mistral 5 (NemoChonk Nano)."""
+    """Preparation parameters for Mistral 5."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
@@ -80,8 +157,8 @@ def prepare(
 ):
     from .bootstrap import PreparationConfig, prepare as prepare_model, prepare_rank
 
-    if plan.world_size not in (1, 2, 4):
-        raise ValueError("Mistral 5 preparation requires one, two, or four GPUs")
+    if plan.world_size not in (1, 2, 4, 8):
+        raise ValueError("Mistral 5 preparation requires one, two, four, or eight GPUs")
     if plan.world_size == 1 and ranks is not None:
         raise ValueError("single-rank Mistral 5 preparation does not use a multi-host rendezvous")
     config = PreparationConfig(
@@ -116,11 +193,12 @@ def usage(prepared):
 
 RECIPE = Recipe(
     name="mistral5",
-    served_model_name="NemoChonk-Nano-95B-A7B-Preview",
+    served_model_name=_NANO_SERVED_NAME,
     prepare=prepare,
     usage=usage,
-    # Sampling defaults verified against the model card:
+    # Sampling defaults verified against the model cards:
     # https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
+    # https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview
     # (temperature=1.0, top_p=1.0, min_p=0.005; no author-published parameter ranges).
     sampling_defaults=SamplingDefaults(
         temperature=1.0,
@@ -132,25 +210,25 @@ RECIPE = Recipe(
         frequency_penalty=0.0,
     ),
     checkpoints=(
-        _checkpoint("nemochonk-nano"),
-        _checkpoint("mistral5"),
+        _nano_checkpoint("nemochonk-nano"),
+        _nano_checkpoint("mistral5"),
+        _flash_checkpoint("nemochonk-flash"),
+        _flash_checkpoint("mistral5-flash"),
     ),
     context=1_048_576,
     page_tokens=64,
     max_images=4,
-    image_bytes=_VISION_SLOT_BYTES,
+    image_bytes=_NANO_VISION_SLOT_BYTES,
     ranks=MappingProxyType(
         {
-            1: _rank_costs(32_146_176, _SPECULATIVE_PAGE_BYTES),
-            2: _rank_costs(16_319_232, _SPECULATIVE_PAGE_BYTES),
-            4: _rank_costs(8_405_760, _SPECULATIVE_PAGE_BYTES),
+            **_NANO_RANKS,
+            8: _nano_rank_costs(4_449_024, _NANO_SPECULATIVE_PAGE_BYTES),
         }
     ),
     plain_ranks=MappingProxyType(
         {
-            1: _rank_costs(28_754_176, _PLAIN_PAGE_BYTES),
-            2: _rank_costs(14_549_248, _PLAIN_PAGE_BYTES),
-            4: _rank_costs(7_446_784, _PLAIN_PAGE_BYTES),
+            **_NANO_PLAIN_RANKS,
+            8: _nano_rank_costs(3_899_648, _NANO_PLAIN_PAGE_BYTES),
         }
     ),
     parameters=Mistral5Parameters(

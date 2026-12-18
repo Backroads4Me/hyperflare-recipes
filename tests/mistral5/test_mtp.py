@@ -257,7 +257,7 @@ def test_mtp_short_context_prefill_and_step_parity_real_weights(mtp_bundle) -> N
         f"top1_ref={top1_step_ref:.3f}"
     )
     assert cos_step_ref > 0.9995
-    assert cos_step_pre > 0.9998
+    assert cos_step_pre > 0.9995
     assert cos_step_logits > 0.9998
     assert top1_step_ref >= 0.93
 

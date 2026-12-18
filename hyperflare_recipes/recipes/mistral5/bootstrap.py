@@ -88,7 +88,7 @@ from .vision import (
     VisionScratch,
     build_pixtral_rotary_cache,
 )
-from .vision_state import FEATURES, HIDDEN, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
+from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
 from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
 
 # Functional graph families compiled through ForwardCache; bound Mistral 5 backbone and MTP graphs
@@ -202,7 +202,7 @@ class PreparationConfig(BasePreparationConfig):
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if (
             not isinstance(self.devices, tuple)
-            or len(self.devices) not in (1, 2, 4)
+            or len(self.devices) not in (1, 2, 4, 8)
             or len(set(placements)) != len(self.devices)
             or (
                 self.hosts is not None
@@ -210,7 +210,7 @@ class PreparationConfig(BasePreparationConfig):
             )
             or any(type(d) is not int or d < 0 for d in self.devices)
         ):
-            raise ValueError("Mistral 5 requires one, two, or four distinct CUDA devices")
+            raise ValueError("Mistral 5 requires one, two, four, or eight distinct CUDA devices")
         for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"{name} must be an integer")
@@ -706,7 +706,7 @@ class _PreparedMTPPrefill:
 
 
 class _MTPCollectives:
-    """Dispatch MTP all-reduce calls across 3072-wide residual and 768-wide latent tensors."""
+    """Dispatch MTP all-reduce calls across residual-width and latent-width tensors."""
 
     def __init__(
         self,
@@ -1411,7 +1411,7 @@ def prepare_rank(
         if config.language_model_only:
             vision_weights = None
         else:
-            vision_spec = PixtralVisionSpec.from_config(snapshot / "params.json")
+            vision_spec = PixtralVisionSpec.from_config(model_cfg)
             with DirectWeightLoader(
                 manifest,
                 device,
@@ -1630,7 +1630,7 @@ def _prepare_rank_body(
                 requests,
                 image_token=CONTROL_TOKEN_IDS["[IMG]"],
                 features=FEATURES,
-                hidden=HIDDEN,
+                hidden=model_cfg.dim,
                 image_slots=config.image_concurrency,
             )
             vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device, spec=vision_weights.spec)

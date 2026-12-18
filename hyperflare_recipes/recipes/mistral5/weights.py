@@ -765,7 +765,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         dsa: DSAConfig,
         temporary: bool = False,
     ) -> SparseMQAWeights:
-        """Load Sparse MQA weights (Q/O sharded by ``16/tp``, single KV head and DSA replicated)."""
+        """Load Sparse MQA weights (Q/O sharded by ``n_heads / tp``, single KV head and DSA replicated)."""
         attn = f"{prefix}.attention"
         head_dim = self.config.head_dim
         q_range = self.shard.partition(self.config.n_heads * head_dim, alignment=head_dim)
@@ -796,7 +796,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         intermediate_size: int | None = None,
         temporary: bool = False,
     ) -> UngatedMLPWeights:
-        """Load rank-local MXFP8 weights for a dense FFN or shared expert."""
+        """Load rank-local MXFP8 or BF16 weights for a dense FFN or shared expert."""
         inter = self.config.hidden_dim if intermediate_size is None else intermediate_size
         inter_range = self.shard.partition(inter, alignment=32)
         base = f"{prefix}.{subpath}"
