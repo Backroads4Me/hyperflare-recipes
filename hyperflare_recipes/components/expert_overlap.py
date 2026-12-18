@@ -412,7 +412,10 @@ def _fake_join_shared_expert(
     pass
 
 
-@torch.library.custom_op("flare::start_shared_expert_preencoded", mutates_args=("outputs", "workspace", "encoded"))
+@torch.library.custom_op(
+    "flare::start_shared_expert_preencoded",
+    mutates_args=("outputs", "workspace", "encoded", "flags"),
+)
 def _start_shared_expert_preencoded(
     source: torch.Tensor,
     external_encoded: list[torch.Tensor],
@@ -423,6 +426,8 @@ def _start_shared_expert_preencoded(
     scale_kinds: list[int],
     outputs: list[torch.Tensor],
     workspace: torch.Tensor,
+    flags: list[torch.Tensor],
+    flag_indices: list[int],
     plans: list[int],
     activation: str,
     limit: float,
@@ -465,6 +470,8 @@ def _start_shared_expert_preencoded(
             streamk_nbytes=streamk_nbytes,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            flags=flags,
+            flag_indices=flag_indices,
         )
 
 
@@ -479,6 +486,8 @@ def _fake_start_shared_expert_preencoded(
     scale_kinds,
     outputs,
     workspace,
+    flags,
+    flag_indices,
     plans,
     activation,
     limit,
@@ -497,7 +506,10 @@ def _fake_start_shared_expert_preencoded(
     pass
 
 
-@torch.library.custom_op("flare::join_shared_expert_preencoded", mutates_args=("outputs", "workspace", "encoded"))
+@torch.library.custom_op(
+    "flare::join_shared_expert_preencoded",
+    mutates_args=("outputs", "workspace", "encoded", "flags"),
+)
 def _join_shared_expert_preencoded(
     source: torch.Tensor,
     external_encoded: list[torch.Tensor],
@@ -509,6 +521,8 @@ def _join_shared_expert_preencoded(
     scale_kinds: list[int],
     outputs: list[torch.Tensor],
     workspace: torch.Tensor,
+    flags: list[torch.Tensor],
+    flag_indices: list[int],
     plans: list[int],
     activation: str,
     limit: float,
@@ -548,6 +562,8 @@ def _join_shared_expert_preencoded(
             streamk_nbytes=streamk_nbytes,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            flags=flags,
+            flag_indices=flag_indices,
         )
     main.wait_stream(auxiliary)
 
@@ -564,6 +580,8 @@ def _fake_join_shared_expert_preencoded(
     scale_kinds,
     outputs,
     workspace,
+    flags,
+    flag_indices,
     plans,
     activation,
     limit,
@@ -986,6 +1004,8 @@ class ConcurrentSharedExpert:
                     self.scale_kinds,
                     outputs,
                     workspace,
+                    list(flag_tensors or ()),
+                    list(getattr(self, "flag_indices", ())) if flag_tensors else [],
                     self.plans,
                     self.activation,
                     self.limit,
@@ -1144,6 +1164,8 @@ class ConcurrentSharedExpert:
                     self.scale_kinds,
                     pending.outputs,
                     pending.workspace,
+                    list(flag_tensors or ()),
+                    list(getattr(self, "flag_indices", ())) if flag_tensors else [],
                     self.plans,
                     self.activation,
                     self.limit,
