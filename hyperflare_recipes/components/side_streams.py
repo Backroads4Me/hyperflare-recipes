@@ -148,6 +148,8 @@ class Task:
         """Deregister this task so its closure no longer pins device tensors in module globals.
 
         Fails closed if a previous launch has not been joined or retired yet.
+        Standalone callers that retire a launch via cross-stream ``wait_on(..., retire=True)``
+        without a trailing ``join`` must synchronize the device before calling ``close``.
         """
         if self.handle in _EVENTS:
             raise RuntimeError(

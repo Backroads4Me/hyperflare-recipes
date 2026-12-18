@@ -1336,7 +1336,7 @@ def test_mtp_compact_absorb_lane_and_out_of_range_slot_guard(mtp_bundle) -> None
     device = mtp_bundle["device"]
     cfg = mtp_bundle["config"]
     mtp_weights = mtp_bundle["mtp_weights"]
-    embedding = mtp_bundle["embedding"]
+    embedding = mtp_bundle["tok_embeddings"]
     lm_head = mtp_bundle["lm_head"]
 
     pool_compact = MTPPool.allocate(4, device)
@@ -1380,7 +1380,19 @@ def test_mtp_compact_absorb_lane_and_out_of_range_slot_guard(mtp_bundle) -> None
 
         assert torch.equal(pool_compact.key_cache, pool_full.key_cache)
         assert torch.equal(pool_compact.value_cache, pool_full.value_cache)
-        assert torch.equal(pool_compact.index_k_cache, pool_full.index_k_cache)
+        # UnquantizedProjection (idx_wk_weights) may select different BF16 GEMM tiles for
+        # rows=16 vs rows=128, shifting individual pre-quantization values by 1 BF16 ULP;
+        # require exact scales and inactive pages plus FP8 E4M3FN dequantized parity.
+        from hyperflare_recipes.recipes.mistral5.mtp import MTP_PAGE_SIZE
+
+        payload_bytes = MTP_PAGE_SIZE * cfg.dsa.head_dim
+        scales_c = pool_compact.index_k_cache[:, payload_bytes:].view(torch.float32)
+        scales_f = pool_full.index_k_cache[:, payload_bytes:].view(torch.float32)
+        assert torch.equal(scales_c, scales_f)
+        assert torch.equal(pool_compact.index_k_cache[[1, 3]], pool_full.index_k_cache[[1, 3]])
+        fp8_c = pool_compact.index_k_cache[:, :payload_bytes].view(torch.float8_e4m3fn).view(4, MTP_PAGE_SIZE, -1).float() * scales_c.unsqueeze(-1)
+        fp8_f = pool_full.index_k_cache[:, :payload_bytes].view(torch.float8_e4m3fn).view(4, MTP_PAGE_SIZE, -1).float() * scales_f.unsqueeze(-1)
+        assert F.cosine_similarity(fp8_c.flatten(), fp8_f.flatten(), dim=0).item() > 0.9995
 
         # Out-of-range physical page (page=99 >= num_pages=4) must be skipped safely by kernel bounds guard.
         before_k = pool_compact.key_cache.clone()

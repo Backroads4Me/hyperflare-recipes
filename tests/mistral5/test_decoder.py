@@ -777,7 +777,11 @@ def test_full_40_block_backbone_prefill_decode_chunked_graph_and_vram() -> None:
             if dec is not None:
                 dec.close()
         assert set(side_streams._TASKS) == tasks_before
-        del dec_prefill, dec_decode, dec_serial, weights, pool
+        dec = None
+        dec_prefill = dec_decode = dec_serial = None
+        session = None
+        ws_pre = ws_dec = ws_ser = None
+        weights = pool = None
         _cleanup_cuda()
         assert torch.cuda.memory_allocated(device) < 1 << 30, "decoder.close() failed to release pinned GPU weights"
 

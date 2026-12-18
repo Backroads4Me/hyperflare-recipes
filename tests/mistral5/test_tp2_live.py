@@ -1507,8 +1507,11 @@ def test_multimodal_vision_to_decoder_full_40block_parity() -> None:
             if dec is not None:
                 dec.close()
         assert set(side_streams._TASKS) == tasks_before
+        dec = None
         dec_pre = None
         dec_dec = None
+        session = None
+        ws_pre = ws_dec = None
         weights = None
         pool = None
         _cleanup_cuda()
@@ -2012,9 +2015,12 @@ def test_end_to_end_depth3_mtp_speculative_acceptance_rollback_and_latency() -> 
             if dec is not None:
                 dec.close()
         assert set(side_streams._TASKS) == tasks_before
+        dec = None
         dec_pre = None
         dec_dec = None
         dec_ver = None
+        session = None
+        ws_pre = ws_dec = ws_ver = None
         mtp = None
         spec_state = None
         weights = None

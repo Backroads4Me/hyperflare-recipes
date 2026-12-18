@@ -38,7 +38,7 @@ from hyperflare_recipes.components.speculation import (
     SpeculativeRngState,
 )
 from hyperflare_recipes.components.token_state import PreparedTokenState
-from hyperflare_recipes.components.weights import transient_storage_context
+from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
 from ignition.components.capacity import (
     batch_capacities,
     image_capacity,
@@ -80,12 +80,13 @@ from .recipe import RECIPE, Mistral5Parameters
 from .speculative_state import ConvSpeculativeState
 from .tokenizer import convert_with_config
 from .vision import (
+    VISION_WEIGHT_PREFIXES,
     PixtralVisionSpec,
+    PixtralVisionWeights,
     PreparedPixtralVisionEncoder,
     VisionMetadata,
     VisionScratch,
     build_pixtral_rotary_cache,
-    load_vision_weights,
 )
 from .vision_state import FEATURES, HIDDEN, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
 from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
@@ -822,6 +823,7 @@ class _SpeculativeContext:
         self.runtime = runtime
         self.vocabulary_runtime = vocabulary_runtime
         self.coordinator = coordinator
+        self.max_width = int(max_draft_tokens) + 1
         self.stream_overlap = stream_overlap
         self.collectives = dict(
             runtime=runtime,
@@ -892,7 +894,7 @@ class _SpeculativeContext:
             max_seqs=batch,
             conv_dim=conv_dim,
             device=self.pool.backing.device,
-            max_width=max(max_width, 4),
+            max_width=max(max_width, self.max_width),
             null_state_index=0,
             allocate_verify_inputs=False,
         )
@@ -1406,11 +1408,17 @@ def prepare_rank(
             prepare_b12x_moe=True,
             progress=progress,
         )
-        vision_weights = (
-            None
-            if config.language_model_only
-            else load_vision_weights(snapshot, device, spec=PixtralVisionSpec.from_config(snapshot / "params.json"))
-        )
+        if config.language_model_only:
+            vision_weights = None
+        else:
+            vision_spec = PixtralVisionSpec.from_config(snapshot / "params.json")
+            with DirectWeightLoader(
+                manifest,
+                device,
+                prefixes=VISION_WEIGHT_PREFIXES,
+                progress=progress,
+            ) as vision_loader:
+                vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec)
     torch.cuda.empty_cache()
 
     cleanup = _RankCleanup(device)

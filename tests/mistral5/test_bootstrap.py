@@ -784,3 +784,155 @@ def test_rank_cleanup_releases_graphs_decoders_session_grammar_and_collectives_c
         "close:collective",
         "close:vocab",
     ]
+
+
+def test_fp8_block128_kv_write_compile_job_declares_program_cpu(monkeypatch) -> None:
+    """Verify _fp8_kv_write_plan declares a pickle-safe, coalesced CompileJob and loads a 1-row inactive slot."""
+    from contextlib import nullcontext
+    import pickle
+    from typing import NamedTuple
+
+    from b12x._lib.compile_plan import record_program
+    from b12x.attention.qsa import _fp8_block128_kv as fp8_kv_mod
+    from b12x.preparation import BackendConfig, plan_compile_jobs
+
+    from hyperflare_recipes.recipes.mistral5 import attention as m5_attention
+    from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
+
+    cfg = _tiny_mistral5_config()
+    pool = Mistral5StatePool.for_model(cfg, slots=2, pages=4, device="cpu", include_mtp=False)
+    cache = pool.sparse_mqa(1)
+    assert cache.fp8_kv_cache and cache.key_scales is not None and cache.value_scales is not None
+
+    q_size = cfg.n_heads * cfg.head_dim
+    kv_size = cfg.n_kv_heads * cfg.head_dim
+    qkv16 = torch.zeros((16, q_size + 2 * kv_size), dtype=torch.bfloat16)
+    k16 = qkv16[:, q_size : q_size + kv_size].view(16, cfg.n_kv_heads, cfg.head_dim)
+    v16 = qkv16[:, q_size + kv_size :].view(16, cfg.n_kv_heads, cfg.head_dim)
+    slots16 = torch.full((16,), -1, dtype=torch.int64)
+
+    qkv64 = torch.zeros((64, q_size + 2 * kv_size), dtype=torch.bfloat16)
+    k64 = qkv64[:, q_size : q_size + kv_size].view(64, cfg.n_kv_heads, cfg.head_dim)
+    v64 = qkv64[:, q_size + kv_size :].view(64, cfg.n_kv_heads, cfg.head_dim)
+    slots64 = torch.full((64,), -1, dtype=torch.int64)
+
+    plan16 = m5_attention._fp8_kv_write_plan(k16, v16, cache, slots16, device=torch.device("cpu"))
+    plan64 = m5_attention._fp8_kv_write_plan(k64, v64, cache, slots64, device=torch.device("cpu"))
+    assert plan16.query == plan64.query
+
+    fake_dev = SimpleNamespace(ordinal=0)
+    jobs = plan_compile_jobs(plan16, BackendConfig(backend="triton"), fake_dev)
+    assert len(jobs) == 1
+    roundtripped = pickle.loads(pickle.dumps(jobs[0], protocol=5))
+    assert roundtripped.factory == "hyperflare_recipes.recipes.mistral5.attention:compile_fp8_block128_kv_write"
+
+    class _FakeProgram(NamedTuple):
+        dialect: str
+        key: str
+        name: str
+
+    captured_calls: list[tuple[tuple[int, int], tuple[object, ...], dict[str, object]]] = []
+    fake_program = _FakeProgram(dialect="triton", key="deadbeef", name="_write_fp8_block128_kv_kernel")
+
+    def _fake_launch_triton(kernel, grid, *args, **kwargs):
+        assert kernel is fp8_kv_mod._write_fp8_block128_kv_kernel
+        captured_calls.append((grid, args, kwargs))
+        record_program(fake_program)
+        return fake_program
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(fp8_kv_mod, "launch_triton", _fake_launch_triton)
+    state = roundtripped.invoke()
+    assert state.__b12x_programs__ == (fake_program,)
+    assert len(captured_calls) == 1
+    grid, args, kwargs = captured_calls[0]
+    assert grid == (1, cfg.n_kv_heads)
+    assert kwargs == {"HEAD_DIM": cfg.head_dim, "GROUP": 128, "num_warps": 1}
+    expected_strides = (
+        int(k16.stride(0)),
+        int(k16.stride(1)),
+        int(v16.stride(0)),
+        int(v16.stride(1)),
+        int(cache.key_cache.stride(0)),
+        int(cache.key_cache.stride(1)),
+        int(cache.key_cache.stride(2)),
+        int(cache.value_cache.stride(0)),
+        int(cache.value_cache.stride(1)),
+        int(cache.value_cache.stride(2)),
+        int(cache.key_scales.stride(0)),
+        int(cache.key_scales.stride(1)),
+        int(cache.key_scales.stride(2)),
+        int(cache.value_scales.stride(0)),
+        int(cache.value_scales.stride(1)),
+        int(cache.value_scales.stride(2)),
+    )
+    assert args[7:23] == expected_strides
+    assert int(args[23]) == PAGE_TOKENS
+
+    # Materialize resolves cached program metadata and loads via a 1-row inactive-slot (-1) call.
+    live_calls: list[tuple[torch.Tensor, ...]] = []
+    monkeypatch.setattr(m5_attention, "write_fp8_block128_kv", lambda *a, **kw: live_calls.append(a))
+    mat_state = plan16._materialize(SimpleNamespace(config=BackendConfig(backend="triton")), fake_dev)
+    assert isinstance(mat_state, m5_attention._FP8KVWriteState)
+    # First call is compile_only meta tensor call (no active preparation cache); second is 1-row inactive slot.
+    assert len(live_calls) == 2
+    assert tuple(live_calls[0][0].shape) == (1, cfg.n_kv_heads, cfg.head_dim)
+    assert live_calls[0][0].is_meta
+    assert tuple(live_calls[1][0].shape) == (1, cfg.n_kv_heads, cfg.head_dim)
+    assert tuple(live_calls[1][6].shape) == (1,)
+    assert live_calls[1][6].tolist() == [-1]
+
+
+@pytest.mark.parametrize("max_draft_tokens", [1, 2, 3])
+def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draft_tokens: int) -> None:
+    """_SpeculativeContext.conv_state_for_batch binds _tail_prog for all supported draft depths (1, 2, 3)."""
+    from hyperflare_recipes.recipes.mistral5 import speculative_state as m5_spec
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _SpeculativeContext
+    from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
+
+    cfg = _tiny_mistral5_config()
+    pool = Mistral5StatePool.for_model(
+        cfg,
+        slots=2,
+        pages=2,
+        device="cpu",
+        speculative_tokens=max_draft_tokens,
+        include_mtp=True,
+    )
+    def _fake_prepare_triton(kernel, args, grid, **opts):
+        name = getattr(kernel, "__name__", str(kernel))
+        return SimpleNamespace(compiled=f"compiled:{name}")
+
+    launched: list[tuple[str, dict[str, object]]] = []
+
+    def _fake_launch_triton(kernel, compiled, args, grid, **opts):
+        launched.append((str(compiled), dict(opts)))
+
+    monkeypatch.setattr(m5_spec, "prepare_triton", _fake_prepare_triton)
+    monkeypatch.setattr(m5_spec, "launch_triton", _fake_launch_triton)
+
+    ctx = _SpeculativeContext.__new__(_SpeculativeContext)
+    ctx.weights = SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1))
+    ctx.pool = pool
+    ctx.max_width = max_draft_tokens + 1
+    ctx.conv_states_by_batch = {}
+    ctx._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
+
+    state = ctx.conv_state_for_batch(batch=2, max_width=2)
+    assert state.max_width == max_draft_tokens + 1
+    assert state._tail_prog == "compiled:_rollback_conv_tail_32l_kernel"
+    assert state._tail_opts["MAX_WIDTH"] == max_draft_tokens + 1
+    assert ctx.conv_state_for_batch(batch=2, max_width=max_draft_tokens + 1) is state
+
+    slots = torch.tensor([1, 0], dtype=torch.int64)
+    accepted = torch.tensor([max_draft_tokens + 1, 0], dtype=torch.int32)
+    num_seqs = torch.tensor([1], dtype=torch.int32)
+    state.rollback_speculative_tail(slots, accepted, num_seqs)
+    assert launched == [("compiled:_rollback_conv_tail_32l_kernel", state._tail_opts)]
+
+
+def test_selected_attention_contract_semantic_version_cpu() -> None:
+    """PreparedSelectedAttention.CONTRACT uses semantic_version 2 after adding block scale query fields."""
+    from hyperflare_recipes.components import selected_attention
+
+    assert selected_attention.CONTRACT.semantic_version == 2

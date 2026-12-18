@@ -59,7 +59,9 @@ def _tactics(query):
     return tuple((1, warps) for warps in (1, 2, 4)) if query.direct else tuple((n, 2) for n in (4, 8, 16, 32, 64))
 
 
-CONTRACT = native_contract(component_id="flare.selected_gqa", query_type=Query, tactics=_tactics)
+CONTRACT = native_contract(
+    component_id="flare.selected_gqa", query_type=Query, tactics=_tactics, semantic_version=2
+)
 
 
 @program_cache(scope="preparation")
