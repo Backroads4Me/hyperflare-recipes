@@ -10,6 +10,10 @@ from dataclasses import dataclass
 import torch
 import triton
 
+from hyperflare_recipes.components.dense_epilogues import (
+    PreparedFusedActDown,
+    supports_fused_act_nvfp4_down,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.dflash2 import PreparedContextCapture
 from hyperflare_recipes.components.gated_delta import GDNScratch, PreparedGDN
@@ -112,9 +116,22 @@ class GroupedMLP(torch.nn.Module):
             activation_mode="auto", session=session, workspace=workspace, name=name + ".gate_up").functional(session=session)
         self.down_source_is_gate_up = _uses_fused_swiglu(self.activation, down_weight, source.device)
         if self.down_source_is_gate_up:
-            self.down = QuantizedProjection(gate_up, down_weight, output,
-                source_activation="swiglu_bf16", activation_mode="auto", session=session,
-                workspace=workspace, name=name + ".down").functional(session=session)
+            inter_view = gate_up.view(-1)[:gate_up.shape[0] * down_weight.in_features].view(
+                gate_up.shape[0], down_weight.in_features
+            )
+            if supports_fused_act_nvfp4_down(
+                inter_view, down_weight, output,
+                activation="silu_and_mul", activation_mode="auto", down_bias=None, session=session,
+            ):
+                self.down = PreparedFusedActDown(
+                    gate_up, down_weight, output,
+                    activation="silu_and_mul", session=session, name=name + ".down",
+                    workspace=workspace,
+                ).functional(session=session)
+            else:
+                self.down = QuantizedProjection(gate_up, down_weight, output,
+                    source_activation="swiglu_bf16", activation_mode="auto", session=session,
+                    workspace=workspace, name=name + ".down").functional(session=session)
         else:
             self.down = prepare_projection(intermediate, down_weight, output,
                 activation_mode="auto", session=session, workspace=workspace, name=name + ".down").functional(session=session)

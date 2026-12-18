@@ -184,6 +184,7 @@ jobs:
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_deepseek_vision_state.py \
             tests/components/test_weight_gather_and_vision_staging.py \
+            tests/components/test_sm120_pdl_fusion_wave.py \
             tests/components/test_sm120_shared_components_fixes.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
@@ -193,6 +194,7 @@ jobs:
             tests/recipes/test_deepseek41_dspark.py \
             tests/recipes/test_minimax_m3_packed_speculation.py \
             tests/recipes/test_qwen38_bootstrap.py \
+            tests/recipes/test_speculative_preparation_serialization.py \
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py
       - name: Run CPU preparation pytest suite
         env:
@@ -229,10 +231,13 @@ jobs:
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_glm53_steering_sidecar.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
+            tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_tp3_clean_port.py \
+            tests/recipes/test_deepseek41_row_shard_prefill.py \
             tests/recipes/test_deepseek41_staged.py \
             tests/recipes/test_deepseek41_zero_abi_vram_diet.py \
-            tests/recipes/test_ergo_sm103.py
+            tests/recipes/test_ergo_sm103.py \
+            tests/mistral5/
       - name: Run CPU Kimi draft KV layout contracts
         env:
           CUDA_VISIBLE_DEVICES: ""

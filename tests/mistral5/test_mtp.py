@@ -1,0 +1,1406 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Real-weight parity, rollback, and CUDA-graph verification for Mistral 5 MTP and speculative state."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import threading
+
+import pytest
+import torch
+import torch.nn.functional as F
+from b12x.preparation import PreparationSession, PreparedCall
+from b12x.sequence import gdp_decode, short_conv
+
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
+from hyperflare_recipes.recipes.mistral5.mtp import (
+    MTP_PAGE_SIZE,
+    MTPMetadata,
+    MTPPool,
+    PreparedMistral5MTP,
+)
+from hyperflare_recipes.recipes.mistral5.reference import (
+    dsa_indexer_ref,
+    latent_moe_ref,
+    load_raw_checkpoint_prefix,
+    mtp_layer_ref,
+    mxfp8_linear_ref,
+    rms_norm_ref,
+    sparse_mqa_layer_ref,
+)
+from hyperflare_recipes.recipes.mistral5.speculative_state import (
+    GDP_CONV_KERNEL_SIZE,
+    GDP_CONV_STATE_LEN,
+    MAX_VERIFY_WIDTH,
+    ConvSpeculativeState,
+)
+from tests.mistral5._helpers import (
+    GDPSpeculativeRecords,
+    Mistral5SpeculativeState,
+)
+from hyperflare_recipes.recipes.mistral5.weights import (
+    Mistral5WeightLoader,
+    inspect_mistral5_checkpoint,
+)
+
+DEFAULT_SNAPSHOT = (
+    Path.home()
+    / ".cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview"
+    / "snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6"
+)
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
+
+
+def _snapshot_path() -> Path:
+    path = Path(os.environ.get("FLARE_MISTRAL5_SNAPSHOT", str(DEFAULT_SNAPSHOT)))
+    if not (path / "params.json").is_file():
+        pytest.skip(f"Cached NemoChonk Nano snapshot not present at {path}")
+    return path
+
+
+def _require_cuda() -> torch.device:
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    return torch.device("cuda", 0)
+
+
+@pytest.fixture(scope="module")
+def mtp_bundle():
+    """Load real NemoChonk Nano MTP weights, embeddings, lm_head, and raw reference tensors once."""
+    snap = _snapshot_path()
+    device = _require_cuda()
+    manifest = inspect_mistral5_checkpoint(snap)
+    cfg = manifest.config
+
+    torch.cuda.set_device(device)
+    torch.empty((1,), device=device)
+    torch.cuda.reset_peak_memory_stats(device)
+    mem_before = torch.cuda.memory_allocated(device)
+    with Mistral5WeightLoader(
+        manifest,
+        device,
+        shard=TensorParallelShard(0, 1),
+        prefixes=("tok_embeddings.", "output.", "mtp_"),
+        include_mtp=True,
+    ) as loader:
+        tok_embeddings = loader.load_embeddings(temporary=True)
+        lm_head = loader.load_lm_head(temporary=True)
+        mtp_weights = loader.load_mtp(0, prepare_b12x=True, temporary=True)
+    mem_after_weights = torch.cuda.memory_allocated(device)
+
+    pool = MTPPool.allocate(num_pages=64, device=device, head_dim=cfg.head_dim)
+    mtp = PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        tok_embeddings,
+        lm_head,
+        pool,
+        max_batch_size=4,
+        max_prefill_tokens=256,
+        max_pages_per_seq=64,
+    )
+    mem_after_prepare = torch.cuda.memory_allocated(device)
+
+    raw_mtp = load_raw_checkpoint_prefix(snap, "mtp_", device=device, strip_prefix=False)
+    print(
+        f"\n[MTP VRAM] weights={(mem_after_weights - mem_before) / (1024**3):.3f} GiB, "
+        f"weights+pool+prepared={(mem_after_prepare - mem_before) / (1024**3):.3f} GiB, "
+        f"pool={pool.nbytes / (1024**2):.2f} MiB"
+    )
+    yield {
+        "snap": snap,
+        "manifest": manifest,
+        "config": cfg,
+        "device": device,
+        "tok_embeddings": tok_embeddings,
+        "lm_head": lm_head,
+        "mtp_weights": mtp_weights,
+        "pool": pool,
+        "mtp": mtp,
+        "raw_mtp": raw_mtp,
+    }
+    mtp.close()
+
+
+def _synthetic_target_hidden(
+    tok_embeddings: torch.Tensor,
+    token_ids: torch.Tensor,
+    *,
+    seed: int,
+) -> torch.Tensor:
+    """Create realistic post-norm target hidden states correlated with token embeddings."""
+    gen = torch.Generator(device=tok_embeddings.device)
+    gen.manual_seed(seed)
+    emb = tok_embeddings[token_ids].float()
+    noise = torch.randn(emb.shape, generator=gen, device=emb.device, dtype=torch.float32) * 0.5
+    h = emb + noise
+    # Normalize RMS to ~1.0 to mimic post-final-RMSNorm target backbone activations.
+    h = h * torch.rsqrt(h.square().mean(dim=-1, keepdim=True) + 1e-5)
+    return h.to(torch.bfloat16).contiguous()
+
+
+def _reference_lm_logits(hidden: torch.Tensor, lm_head: torch.Tensor) -> torch.Tensor:
+    return F.linear(hidden.float(), lm_head.float())
+
+
+# ---------------------------------------------------------------------------
+# 1. Short-context prefill and step parity against reference.py:mtp_layer_ref
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_mtp_short_context_prefill_and_step_parity_real_weights(mtp_bundle) -> None:
+    cfg: Mistral5Config = mtp_bundle["config"]
+    device: torch.device = mtp_bundle["device"]
+    tok_embeddings: torch.Tensor = mtp_bundle["tok_embeddings"]
+    lm_head: torch.Tensor = mtp_bundle["lm_head"]
+    mtp: PreparedMistral5MTP = mtp_bundle["mtp"]
+    pool: MTPPool = mtp_bundle["pool"]
+    raw_mtp: dict[str, torch.Tensor] = mtp_bundle["raw_mtp"]
+
+    seq_len = 16
+    token_ids = torch.tensor(
+        [1, 150, 4096, 8192, 12345, 54321, 777, 2048, 99999, 42, 31415, 27182, 1024, 65535, 1337, 8080],
+        dtype=torch.int64,
+        device=device,
+    )
+    target_hidden = _synthetic_target_hidden(tok_embeddings, token_ids, seed=202601)
+    inputs_embeds = tok_embeddings[token_ids]
+
+    ref_hidden, _ = mtp_layer_ref(inputs_embeds, target_hidden, raw_mtp, cfg, quantize_activation=True)
+    ref_logits = _reference_lm_logits(ref_hidden, lm_head)
+    ref_top1 = ref_logits.argmax(dim=-1)
+
+    # Full prefill path (chunked single-sequence forward).
+    pool.zero_()
+    page_table = torch.tensor([5, 2, 9, 1], dtype=torch.int32, device=device)
+    pre_hidden, pre_logits = mtp.prefill(
+        token_ids,
+        target_hidden,
+        page_table=page_table,
+        start_position=0,
+        cache_only=False,
+        compute_logits=True,
+    )
+    assert pre_hidden is not None and pre_logits is not None
+    pre_top1 = pre_logits.argmax(dim=-1)
+
+    cos_pre = F.cosine_similarity(pre_hidden.float().flatten(), ref_hidden.float().flatten(), dim=0).item()
+    max_abs_pre = (pre_hidden.float() - ref_hidden.float()).abs().max().item()
+    mean_abs_pre = (pre_hidden.float() - ref_hidden.float()).abs().mean().item()
+    cos_logits_pre = F.cosine_similarity(pre_logits.float().flatten(), ref_logits.float().flatten(), dim=0).item()
+    top1_agree_pre = (pre_top1 == ref_top1).float().mean().item()
+    # Any top-1 disagreement must be a genuine near-tie within MXFP8/BF16-atomicAdd logit noise.
+    for pos_i in range(seq_len):
+        if int(pre_top1[pos_i].item()) != int(ref_top1[pos_i].item()):
+            gap = float((ref_logits[pos_i, ref_top1[pos_i]] - ref_logits[pos_i, pre_top1[pos_i]]).item())
+            assert gap < 0.2, f"Non-tie top-1 mismatch at pos {pos_i}: ref logit gap={gap:.4f}"
+    print(
+        f"\n[Short T={seq_len} prefill vs mtp_layer_ref] "
+        f"cos={cos_pre:.6f}, max_abs={max_abs_pre:.5f}, mean_abs={mean_abs_pre:.5f}, "
+        f"logit_cos={cos_logits_pre:.6f}, top1={top1_agree_pre:.3f}"
+    )
+    assert cos_pre > 0.9995, f"Short prefill hidden cosine too low: {cos_pre}"
+    assert cos_logits_pre > 0.9995, f"Short prefill logit cosine too low: {cos_logits_pre}"
+    assert mean_abs_pre < 0.05, f"Short prefill hidden mean_abs too high: {mean_abs_pre}"
+    assert top1_agree_pre >= 0.93, f"Short prefill top-1 agreement too low: {top1_agree_pre}"
+
+    # Serial single-token decode step path must match both reference and prefill.
+    pool.zero_()
+    step_hiddens = []
+    step_logits_list = []
+    step_tokens = []
+    pt_2d = page_table.unsqueeze(0)
+    for pos in range(seq_len):
+        meta = MTPMetadata.for_decode_batch(
+            torch.tensor([pos], dtype=torch.int64, device=device),
+            pt_2d,
+        )
+        h_step, logits_step, tok_step = mtp.step(
+            token_ids[pos : pos + 1],
+            target_hidden[pos : pos + 1],
+            meta,
+            compute_logits=True,
+        )
+        assert logits_step is not None and tok_step is not None
+        step_hiddens.append(h_step.clone())
+        step_logits_list.append(logits_step.clone())
+        step_tokens.append(tok_step.clone())
+
+    step_hidden = torch.cat(step_hiddens, dim=0)
+    step_logits = torch.cat(step_logits_list, dim=0)
+    step_top1 = torch.cat(step_tokens, dim=0)
+    cos_step_ref = F.cosine_similarity(step_hidden.float().flatten(), ref_hidden.float().flatten(), dim=0).item()
+    cos_step_pre = F.cosine_similarity(step_hidden.float().flatten(), pre_hidden.float().flatten(), dim=0).item()
+    cos_step_logits = F.cosine_similarity(step_logits.float().flatten(), pre_logits.float().flatten(), dim=0).item()
+    max_abs_step_pre = (step_hidden.float() - pre_hidden.float()).abs().max().item()
+    top1_step_ref = (step_top1 == ref_top1).float().mean().item()
+    for pos_i in range(seq_len):
+        if int(step_top1[pos_i].item()) != int(ref_top1[pos_i].item()):
+            gap = float((ref_logits[pos_i, ref_top1[pos_i]] - ref_logits[pos_i, step_top1[pos_i]]).item())
+            assert gap < 0.2, f"Step non-tie top-1 mismatch at pos {pos_i}: ref logit gap={gap:.4f}"
+    print(
+        f"[Short T={seq_len} step vs ref/prefill] "
+        f"cos_ref={cos_step_ref:.6f}, cos_prefill={cos_step_pre:.6f}, "
+        f"logit_cos_prefill={cos_step_logits:.6f}, max_abs_step_prefill={max_abs_step_pre:.5f}, "
+        f"top1_ref={top1_step_ref:.3f}"
+    )
+    assert cos_step_ref > 0.9995
+    assert cos_step_pre > 0.9998
+    assert cos_step_logits > 0.9998
+    assert top1_step_ref >= 0.93
+
+
+# ---------------------------------------------------------------------------
+# 2. Sparse long-context (> 2048) parity with real DSA top-2048 pruning
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_mtp_sparse_long_context_over_2048_parity_real_weights(mtp_bundle) -> None:
+    cfg: Mistral5Config = mtp_bundle["config"]
+    device: torch.device = mtp_bundle["device"]
+    tok_embeddings: torch.Tensor = mtp_bundle["tok_embeddings"]
+    lm_head: torch.Tensor = mtp_bundle["lm_head"]
+    mtp: PreparedMistral5MTP = mtp_bundle["mtp"]
+    pool: MTPPool = mtp_bundle["pool"]
+    raw_mtp: dict[str, torch.Tensor] = mtp_bundle["raw_mtp"]
+
+    assert cfg.mtp is not None
+    mtp_dsa = cfg.mtp.dsa if cfg.mtp.dsa is not None else cfg.dsa
+    seq_len = 2304  # 36 full pages, strictly > topk=2048 so DSA must prune 256 tokens.
+    eval_tail = 4
+    prefix_len = seq_len - eval_tail
+
+    gen = torch.Generator(device=device)
+    gen.manual_seed(202602)
+    token_ids = torch.randint(10, cfg.vocab_size - 10, (seq_len,), generator=gen, device=device, dtype=torch.int64)
+    target_hidden = _synthetic_target_hidden(tok_embeddings, token_ids, seed=202603)
+
+    # Shuffled physical page table to verify non-contiguous paged addressing.
+    num_pages_needed = seq_len // MTP_PAGE_SIZE
+    perm = torch.randperm(pool.num_pages, generator=gen, device=device)[:num_pages_needed].to(torch.int32)
+
+    pool.zero_()
+    mtp.absorb(token_ids[:prefix_len], target_hidden[:prefix_len], page_table=perm, start_position=0)
+
+    actual_hiddens = []
+    actual_top1 = []
+    actual_selected = []
+    pt_2d = perm.unsqueeze(0)
+    for pos in range(prefix_len, seq_len):
+        meta = MTPMetadata.for_decode_batch(
+            torch.tensor([pos], dtype=torch.int64, device=device),
+            pt_2d,
+        )
+        h_step, _logits_step, tok_step = mtp.step(
+            token_ids[pos : pos + 1],
+            target_hidden[pos : pos + 1],
+            meta,
+            compute_logits=True,
+        )
+        assert tok_step is not None
+        actual_hiddens.append(h_step.clone())
+        actual_top1.append(tok_step.clone())
+        actual_selected.append(mtp._decode.selected_positions[0].clone())
+    actual_hidden = torch.cat(actual_hiddens, dim=0)
+    actual_tokens = torch.cat(actual_top1, dim=0)
+
+    # Exact reference computation for the full 2304-token context on the trailing 4 queries.
+    inputs_embeds = tok_embeddings[token_ids]
+    e_in = rms_norm_ref(inputs_embeds, raw_mtp["mtp_norm_e.weight"], eps=cfg.norm_eps)
+    h_in = rms_norm_ref(target_hidden, raw_mtp["mtp_norm_h.weight"], eps=cfg.norm_eps)
+    x_all = mxfp8_linear_ref(
+        torch.cat((e_in, h_in), dim=-1),
+        raw_mtp["mtp_linear.weight"],
+        raw_mtp.get("mtp_linear.qscale_weight"),
+        quantize_activation=True,
+    )
+    prefix = "mtp_layers.0."
+    layer_w = {k.removeprefix(prefix): v for k, v in raw_mtp.items() if k.startswith(prefix)}
+    normed_attn = rms_norm_ref(x_all, layer_w["attention_norm.weight"], eps=cfg.norm_eps)
+    attn_sub = {k.removeprefix("attention."): v for k, v in layer_w.items() if k.startswith("attention.")}
+    idx_sub = {k.removeprefix("indexer."): v for k, v in attn_sub.items() if k.startswith("indexer.")}
+
+    ref_topk_all, _ = dsa_indexer_ref(normed_attn, idx_sub, mtp_dsa, quantize_activation=True)
+    # Full-context BF16 K/V (fp8_kv_cache=False on MTP).
+    q_tail = mxfp8_linear_ref(
+        normed_attn[prefix_len:], attn_sub["wq.weight"], attn_sub.get("wq.qscale_weight"), quantize_activation=True
+    ).view(eval_tail, cfg.n_heads, cfg.head_dim)
+    k_all = mxfp8_linear_ref(
+        normed_attn, attn_sub["wk.weight"], attn_sub.get("wk.qscale_weight"), quantize_activation=True
+    ).view(seq_len, cfg.head_dim)
+    v_all = mxfp8_linear_ref(
+        normed_attn, attn_sub["wv.weight"], attn_sub.get("wv.qscale_weight"), quantize_activation=True
+    ).view(seq_len, cfg.head_dim)
+
+    scale = cfg.head_dim**-0.5
+    attn_tail = torch.empty((eval_tail, cfg.n_heads, cfg.head_dim), dtype=torch.float32, device=device)
+    overlaps = []
+    for i in range(eval_tail):
+        t = prefix_len + i
+        ref_sel = ref_topk_all[t]
+        ref_set = set(ref_sel[ref_sel >= 0].tolist())
+        act_set = set(actual_selected[i][actual_selected[i] >= 0].tolist())
+        assert len(act_set) == mtp_dsa.topk, f"Expected {mtp_dsa.topk} unique selected positions, got {len(act_set)}"
+        assert max(act_set) <= t, "Causal violation in DSA selected positions"
+        overlaps.append(len(ref_set & act_set) / mtp_dsa.topk)
+
+        sel_idx = ref_sel[ref_sel >= 0].long()
+        scores = torch.matmul(q_tail[i].float(), k_all[sel_idx].float().transpose(0, 1)) * scale
+        probs = torch.softmax(scores, dim=-1)
+        attn_tail[i] = torch.matmul(probs, v_all[sel_idx].float())
+
+    attn_out_ref = mxfp8_linear_ref(
+        attn_tail.reshape(eval_tail, cfg.n_heads * cfg.head_dim).to(torch.bfloat16),
+        attn_sub["wo.weight"],
+        attn_sub.get("wo.qscale_weight"),
+        quantize_activation=True,
+    )
+    residual_tail = (x_all[prefix_len:].float() + attn_out_ref.float()).to(torch.bfloat16)
+    normed_ffn_tail = rms_norm_ref(residual_tail, layer_w["ffn_norm.weight"], eps=cfg.norm_eps)
+    routed_in_tail = rms_norm_ref(x_all[prefix_len:], layer_w["shortcut_moe_pre_norm.weight"], eps=cfg.norm_eps)
+    routed_out, shared_out = latent_moe_ref(
+        normed_ffn_tail,
+        routed_in_tail,
+        layer_w,
+        cfg.moe,
+        clamp_scale=cfg.squared_relu_tanh_clamp_scale,
+        norm_eps=cfg.norm_eps,
+        quantize_activation=True,
+    )
+    ffn_out = (routed_out.float() + shared_out.float()).to(torch.bfloat16)
+    residual_tail = (residual_tail.float() + ffn_out.float()).to(torch.bfloat16)
+    ref_hidden_tail = rms_norm_ref(residual_tail, raw_mtp["mtp_norm.weight"], eps=cfg.norm_eps)
+    ref_tokens_tail = _reference_lm_logits(ref_hidden_tail, lm_head).argmax(dim=-1)
+
+    cos = F.cosine_similarity(actual_hidden.float().flatten(), ref_hidden_tail.float().flatten(), dim=0).item()
+    max_abs = (actual_hidden.float() - ref_hidden_tail.float()).abs().max().item()
+    min_overlap = min(overlaps)
+    top1_agree = (actual_tokens == ref_tokens_tail).float().mean().item()
+    print(
+        f"\n[Sparse Long T={seq_len} (>2048) vs ref] "
+        f"DSA_topk_overlap={min_overlap:.4f}, cos={cos:.6f}, max_abs={max_abs:.5f}, top1={top1_agree:.3f}"
+    )
+    assert min_overlap > 0.99, f"DSA top-2048 selection overlap too low: {min_overlap}"
+    assert cos > 0.999, f"Long sparse hidden cosine too low: {cos}"
+    assert top1_agree == 1.0, f"Long sparse top-1 mismatch: {actual_tokens.tolist()} vs {ref_tokens_tail.tolist()}"
+
+
+# ---------------------------------------------------------------------------
+# 3. Depth-3 rollout parity & cache absorption consistency across k in 1..4
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_mtp_depth3_rollout_and_cache_absorption_consistency_real_weights(mtp_bundle) -> None:
+    cfg: Mistral5Config = mtp_bundle["config"]
+    device: torch.device = mtp_bundle["device"]
+    tok_embeddings: torch.Tensor = mtp_bundle["tok_embeddings"]
+    lm_head: torch.Tensor = mtp_bundle["lm_head"]
+    mtp: PreparedMistral5MTP = mtp_bundle["mtp"]
+    pool: MTPPool = mtp_bundle["pool"]
+    raw_mtp: dict[str, torch.Tensor] = mtp_bundle["raw_mtp"]
+
+    prefix_len = 12
+    prompt_tokens = torch.tensor(
+        [1, 300, 900, 1200, 4500, 7800, 11000, 15000, 22000, 33000, 44000, 55000, 66000],
+        dtype=torch.int64,
+        device=device,
+    )
+    prompt_hiddens = _synthetic_target_hidden(tok_embeddings, prompt_tokens, seed=202604)
+    # Prompt MTP pairs are (t_1..t_{L-1}, h_0..h_{L-2}) at positions 0..L-2,
+    # followed by rollout step 0 at position L-1 with (t_L, h_{L-1}).
+    page_table = torch.tensor([[3, 7, 11, 15]], dtype=torch.int32, device=device)
+
+    pool.zero_()
+    mtp.absorb(
+        prompt_tokens[1:prefix_len],
+        prompt_hiddens[: prefix_len - 1],
+        page_table=page_table[0],
+        start_position=0,
+    )
+
+    step0_tok = prompt_tokens[prefix_len : prefix_len + 1]
+    step0_hid = prompt_hiddens[prefix_len - 1 : prefix_len]
+    start_pos = torch.tensor([prefix_len - 1], dtype=torch.int64, device=device)
+    rollout_logits = torch.empty((1, 3, cfg.vocab_size), dtype=torch.float32, device=device)
+
+    out = mtp.rollout(
+        step0_tok,
+        step0_hid,
+        positions=start_pos,
+        page_table=page_table,
+        depth=3,
+        out_logits=rollout_logits,
+    )
+
+    # Reference depth-3 autoregressive chain using mtp_layer_ref.
+    seq_toks = list(prompt_tokens[1 : prefix_len + 1].tolist())
+    seq_hids = [prompt_hiddens[i] for i in range(prefix_len)]
+    ref_draft_tokens = []
+    ref_draft_hiddens = []
+    for d in range(3):
+        t_tensor = torch.tensor(seq_toks, dtype=torch.int64, device=device)
+        h_tensor = torch.stack(seq_hids, dim=0)
+        h_ref_all, _ = mtp_layer_ref(tok_embeddings[t_tensor], h_tensor, raw_mtp, cfg, quantize_activation=True)
+        h_last = h_ref_all[-1]
+        draft_tok = int(_reference_lm_logits(h_last.unsqueeze(0), lm_head).argmax(dim=-1).item())
+        ref_draft_tokens.append(draft_tok)
+        ref_draft_hiddens.append(h_last)
+        seq_toks.append(draft_tok)
+        seq_hids.append(h_last)
+
+    ref_draft_tensor = torch.tensor([ref_draft_tokens], dtype=torch.int64, device=device)
+    ref_hid_tensor = torch.stack(ref_draft_hiddens, dim=0).unsqueeze(0)
+    step_cos = [
+        F.cosine_similarity(out.hidden_states[0, d].float(), ref_hid_tensor[0, d].float(), dim=0).item()
+        for d in range(3)
+    ]
+    cos_rollout = F.cosine_similarity(
+        out.hidden_states.float().flatten(), ref_hid_tensor.float().flatten(), dim=0
+    ).item()
+    print(
+        f"\n[Depth-3 Rollout vs mtp_layer_ref] "
+        f"actual_tokens={out.draft_tokens[0].tolist()}, ref_tokens={ref_draft_tokens}, "
+        f"step_cos={[round(c, 6) for c in step_cos]}, overall_cos={cos_rollout:.6f}"
+    )
+    assert step_cos[0] > 0.9995
+    assert cos_rollout > 0.995
+    assert torch.equal(out.draft_tokens, ref_draft_tensor)
+
+    # Cache absorption consistency after rollout + target verify accepting k in (1, 2, 3, 4).
+    # Simulate target verifying [t_L, d0, d1, d2] with true target hiddens h_L..h_{L+3}.
+    verify_tokens = torch.cat((step0_tok, out.draft_tokens[0]), dim=0)  # [4]
+    true_verify_hiddens = _synthetic_target_hidden(tok_embeddings, verify_tokens, seed=202605)
+    bonus_next_tok = torch.tensor([98765], dtype=torch.int64, device=device)
+
+    for accepted_k in (1, 2, 3, 4):
+        # Path A: Rollout (dirties positions L and L+1 with draft-derived KV/index),
+        # then align/absorb the (accepted_k - 1) accepted draft pairs (d_j, h_{L+j})
+        # at positions L .. L + k - 2, then step (bonus_next_tok, h_{L+k-1}) at L + k - 1.
+        pool.zero_()
+        mtp.absorb(
+            prompt_tokens[1:prefix_len],
+            prompt_hiddens[: prefix_len - 1],
+            page_table=page_table[0],
+            start_position=0,
+        )
+        mtp.rollout(step0_tok, step0_hid, positions=start_pos, page_table=page_table, depth=3)
+
+        num_to_absorb = accepted_k - 1
+        absorb_toks = torch.zeros((1, 3), dtype=torch.int64, device=device)
+        absorb_hids = torch.zeros((1, 3, cfg.dim), dtype=torch.bfloat16, device=device)
+        if num_to_absorb > 0:
+            absorb_toks[0, :num_to_absorb].copy_(verify_tokens[1 : 1 + num_to_absorb])
+            absorb_hids[0, :num_to_absorb].copy_(true_verify_hiddens[:num_to_absorb])
+        mtp.absorb_batch(
+            absorb_toks,
+            absorb_hids,
+            start_positions=torch.tensor([prefix_len], dtype=torch.int64, device=device),
+            counts=torch.tensor([num_to_absorb], dtype=torch.int32, device=device),
+            page_tables=page_table,
+        )
+
+        next_pos = prefix_len - 1 + accepted_k
+        meta_next = MTPMetadata.for_decode_batch(
+            torch.tensor([next_pos], dtype=torch.int64, device=device),
+            page_table,
+        )
+        h_aligned, logits_aligned, tok_aligned = mtp.step(
+            bonus_next_tok,
+            true_verify_hiddens[accepted_k - 1 : accepted_k],
+            meta_next,
+            compute_logits=True,
+        )
+        assert logits_aligned is not None and tok_aligned is not None
+        h_aligned = h_aligned.clone()
+        logits_aligned = logits_aligned.clone()
+        tok_aligned = tok_aligned.clone()
+        # Snapshot aligned KV and DSA index cache entries at all valid logical positions 0..next_pos.
+        p0 = int(page_table[0, 0].item())
+        kv_k_aligned = pool.key_cache[p0, : next_pos + 1].clone()
+        kv_v_aligned = pool.value_cache[p0, : next_pos + 1].clone()
+        idx_fp8_aligned = pool.index_k_cache[p0, : (next_pos + 1) * 128].clone()
+        idx_scale_aligned = pool.index_k_cache[p0, 64 * 128 : 64 * 128 + (next_pos + 1) * 4].clone()
+
+        # Path B: Clean serial single-token stepping from scratch with only true (token, target_hidden) pairs.
+        pool.zero_()
+        true_tok_seq = torch.cat(
+            (prompt_tokens[1 : prefix_len + 1], verify_tokens[1:accepted_k], bonus_next_tok), dim=0
+        )
+        true_hid_seq = torch.cat(
+            (prompt_hiddens[:prefix_len], true_verify_hiddens[:accepted_k]), dim=0
+        )
+        assert true_tok_seq.shape[0] == next_pos + 1
+        for pos in range(next_pos + 1):
+            meta_s = MTPMetadata.for_decode_batch(
+                torch.tensor([pos], dtype=torch.int64, device=device),
+                page_table,
+            )
+            h_ser, logits_ser, tok_ser = mtp.step(
+                true_tok_seq[pos : pos + 1],
+                true_hid_seq[pos : pos + 1],
+                meta_s,
+                compute_logits=True,
+            )
+        assert logits_ser is not None and tok_ser is not None
+        # KV and DSA index caches across all valid positions 0..next_pos must match bitwise (or within prefill/decode MXFP8 GEMM rounding).
+        kv_k_cos = F.cosine_similarity(kv_k_aligned.float().flatten(), pool.key_cache[p0, : next_pos + 1].float().flatten(), dim=0).item()
+        kv_v_cos = F.cosine_similarity(kv_v_aligned.float().flatten(), pool.value_cache[p0, : next_pos + 1].float().flatten(), dim=0).item()
+        idx_scale_eq = torch.equal(idx_scale_aligned, pool.index_k_cache[p0, 64 * 128 : 64 * 128 + (next_pos + 1) * 4])
+        cos_h = F.cosine_similarity(h_aligned.float().flatten(), h_ser.float().flatten(), dim=0).item()
+        cos_l = F.cosine_similarity(logits_aligned.float().flatten(), logits_ser.float().flatten(), dim=0).item()
+        assert kv_k_cos > 0.9999 and kv_v_cos > 0.9999, f"accepted_k={accepted_k}: KV cache diverged ({kv_k_cos}, {kv_v_cos})"
+        assert idx_scale_eq, f"accepted_k={accepted_k}: DSA index scale diverged"
+        assert torch.equal(tok_aligned, tok_ser), f"accepted_k={accepted_k}: next token diverged"
+        assert cos_h > 0.9998, f"accepted_k={accepted_k}: hidden cos {cos_h}"
+        assert cos_l > 0.9998, f"accepted_k={accepted_k}: logits cos {cos_l}"
+    print("[Cache absorption consistency] Passed for all accepted_k in (1, 2, 3, 4) with identical next draft tokens and cos > 0.9998!")
+
+
+# ---------------------------------------------------------------------------
+# 4. TP2 end-to-end sharded MTP rollout parity against TP1
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
+    manifest = mtp_bundle["manifest"]
+    cfg: Mistral5Config = mtp_bundle["config"]
+    device: torch.device = mtp_bundle["device"]
+    tok_embeddings: torch.Tensor = mtp_bundle["tok_embeddings"]
+    mtp_tp1: PreparedMistral5MTP = mtp_bundle["mtp"]
+    pool_tp1: MTPPool = mtp_bundle["pool"]
+
+    # Prepare TP1 reference rollout output.
+    prefix_len = 8
+    prompt_tokens = torch.tensor([1, 200, 400, 800, 1600, 3200, 6400, 12800, 25600], dtype=torch.int64, device=device)
+    prompt_hiddens = _synthetic_target_hidden(tok_embeddings, prompt_tokens, seed=202606)
+    page_table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+
+    pool_tp1.zero_()
+    mtp_tp1.absorb(prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0])
+    out_tp1 = mtp_tp1.rollout(
+        prompt_tokens[prefix_len : prefix_len + 1],
+        prompt_hiddens[prefix_len - 1 : prefix_len],
+        positions=torch.tensor([prefix_len - 1], dtype=torch.int64, device=device),
+        page_table=page_table,
+        depth=3,
+    )
+    tp1_tokens = out_tp1.draft_tokens.clone()
+    tp1_hidden = out_tp1.hidden_states.clone()
+
+    # Load TP2 rank 0 and rank 1 weights on GPU 2 and wire an in-process 2-rank all_reduce / vocab_all_gather.
+    rank_weights = []
+    rank_lm_heads = []
+    for rank in (0, 1):
+        with Mistral5WeightLoader(
+            manifest,
+            device,
+            shard=TensorParallelShard(rank, 2),
+            prefixes=("output.", "mtp_"),
+            include_mtp=True,
+        ) as loader:
+            rank_lm_heads.append(loader.load_lm_head(temporary=True))
+            rank_weights.append(loader.load_mtp(0, prepare_b12x=True, temporary=True))
+
+    barrier = threading.Barrier(2)
+    reduce_slots: list[torch.Tensor | None] = [None, None]
+    gather_slots: list[torch.Tensor | None] = [None, None]
+
+    def make_all_reduce(rank: int):
+        def _ar(tensor: torch.Tensor) -> torch.Tensor:
+            reduce_slots[rank] = tensor
+            barrier.wait()
+            # Synchronize streams across threads on the same GPU before summing.
+            torch.cuda.synchronize(device)
+            barrier.wait()
+            total = (reduce_slots[0].float() + reduce_slots[1].float()).to(tensor.dtype)
+            barrier.wait()
+            tensor.copy_(total)
+            torch.cuda.synchronize(device)
+            barrier.wait()
+            return tensor
+
+        return _ar
+
+    def make_vocab_gather(rank: int):
+        def _ag(local_logits: torch.Tensor, full_out: torch.Tensor) -> torch.Tensor:
+            gather_slots[rank] = local_logits
+            barrier.wait()
+            torch.cuda.synchronize(device)
+            barrier.wait()
+            half = local_logits.shape[1]
+            full_out[:, :half].copy_(gather_slots[0])
+            full_out[:, half:].copy_(gather_slots[1])
+            torch.cuda.synchronize(device)
+            barrier.wait()
+            return full_out
+
+        return _ag
+
+    pools_tp2 = [MTPPool.allocate(4, device=device, head_dim=cfg.head_dim) for _ in (0, 1)]
+    mtps_tp2 = [
+        PreparedMistral5MTP(
+            cfg,
+            rank_weights[r],
+            tok_embeddings,
+            rank_lm_heads[r],
+            pools_tp2[r],
+            max_batch_size=1,
+            max_prefill_tokens=16,
+            max_pages_per_seq=4,
+            shard=TensorParallelShard(r, 2),
+            all_reduce=make_all_reduce(r),
+            vocab_all_gather=make_vocab_gather(r),
+            name=f"mistral5.mtp.tp2.r{r}",
+        )
+        for r in (0, 1)
+    ]
+
+    try:
+        def _run_rank(r: int):
+            mtps_tp2[r].absorb(
+                prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0]
+            )
+            res = mtps_tp2[r].rollout(
+                prompt_tokens[prefix_len : prefix_len + 1],
+                prompt_hiddens[prefix_len - 1 : prefix_len],
+                positions=torch.tensor([prefix_len - 1], dtype=torch.int64, device=device),
+                page_table=page_table,
+                depth=3,
+            )
+            return res.draft_tokens.clone(), res.hidden_states.clone()
+
+        with ThreadPoolExecutor(max_workers=2) as pool_exec:
+            f0 = pool_exec.submit(_run_rank, 0)
+            f1 = pool_exec.submit(_run_rank, 1)
+            r0_tok, r0_hid = f0.result()
+            r1_tok, r1_hid = f1.result()
+
+        assert torch.equal(r0_tok, r1_tok), "TP2 ranks disagreed on drafted tokens"
+        cos_tp2 = F.cosine_similarity(r0_hid.float().flatten(), tp1_hidden.float().flatten(), dim=0).item()
+        max_diff_tp2 = (r0_hid.float() - tp1_hidden.float()).abs().max().item()
+        print(
+            f"\n[TP2 vs TP1 depth-3 rollout] "
+            f"tp2_tokens={r0_tok[0].tolist()}, tp1_tokens={tp1_tokens[0].tolist()}, "
+            f"cos={cos_tp2:.6f}, max_abs={max_diff_tp2:.5f}"
+        )
+        assert cos_tp2 > 0.999
+        assert torch.equal(r0_tok, tp1_tokens)
+    finally:
+        for m in mtps_tp2:
+            m.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. End-to-end 32-layer GDP verify + speculative_state commit & conv rollback
+# ---------------------------------------------------------------------------
+
+
+def _serial_conv_step_reference(
+    raw_x: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-token causal depthwise conv1d + SiLU matching b12x short_conv (round_before_silu=True).
+
+    ``conv_state`` is ``[3, C]`` BF16 (oldest to newest); returns ``(out [C], new_state [3, C])``.
+    """
+    acc = (
+        conv_state[0].float() * conv_weight[:, 0].float()
+        + conv_state[1].float() * conv_weight[:, 1].float()
+        + conv_state[2].float() * conv_weight[:, 2].float()
+        + raw_x.float() * conv_weight[:, 3].float()
+    )
+    conv = acc.to(torch.bfloat16).float()
+    out = (conv * torch.sigmoid(conv)).to(torch.bfloat16)
+    new_state = torch.stack((conv_state[1], conv_state[2], raw_x), dim=0)
+    return out, new_state
+
+
+def _prepare_serial_gdp_plan(
+    cfg: Mistral5Config,
+    max_seqs: int,
+    max_slots: int,
+    device: torch.device,
+    *,
+    null_state_index: int | None,
+):
+    caps = gdp_decode.Caps(
+        device=device,
+        max_tokens=max_seqs,
+        max_seqs=max_seqs,
+        max_state_slots=max_slots,
+        heads=cfg.gdp.n_v_heads,
+        num_householder=cfg.gdp.num_householder,
+        key_head_dim=cfg.gdp.qk_head_dim,
+        value_head_dim=cfg.gdp.v_head_dim,
+        max_width=1,
+        model_dtype=torch.bfloat16,
+        state_dtype=torch.float32,
+        qk_l2norm=True,
+        fused_gate=True,
+        null_state_index=null_state_index,
+        recover_speculative_state=False,
+    )
+    a_t = torch.zeros((max_seqs, cfg.gdp.n_v_heads), dtype=torch.bfloat16, device=device)
+    b_t = torch.zeros((max_seqs, cfg.gdp.n_v_heads, cfg.gdp.num_householder), dtype=torch.bfloat16, device=device)
+    a_log = torch.zeros((cfg.gdp.n_v_heads,), dtype=torch.float32, device=device)
+    dt_bias = torch.zeros((cfg.gdp.n_v_heads,), dtype=torch.float32, device=device)
+    slots = torch.zeros((max_seqs,), dtype=torch.int32, device=device)
+    inv = gdp_decode.invocation_from_tensors(a=a_t, b=b_t, state_indices=slots, A_log=a_log, dt_bias=dt_bias)
+    plan = gdp_decode.plan(caps, invocation=inv)
+
+    q = torch.zeros((max_seqs, cfg.gdp.n_v_heads, cfg.gdp.qk_head_dim), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((max_seqs, cfg.gdp.n_v_heads, cfg.gdp.num_householder, cfg.gdp.qk_head_dim), dtype=torch.bfloat16, device=device)
+    v = torch.zeros((max_seqs, cfg.gdp.n_v_heads, cfg.gdp.num_householder, cfg.gdp.v_head_dim), dtype=torch.bfloat16, device=device)
+    state = torch.zeros((max_slots, cfg.gdp.n_v_heads, cfg.gdp.v_head_dim, cfg.gdp.qk_head_dim), dtype=torch.float32, device=device)
+    qsl = torch.zeros((max_seqs + 1,), dtype=torch.int32, device=device)
+    nseqs = torch.zeros((1,), dtype=torch.int32, device=device)
+    ntoks = torch.zeros((1,), dtype=torch.int32, device=device)
+    out = torch.zeros((max_seqs, cfg.gdp.n_v_heads, cfg.gdp.v_head_dim), dtype=torch.bfloat16, device=device)
+
+    def _prime(st):
+        (spec,) = st.layout.scratch_specs()
+        sc = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        bd = st.bind(
+            _plan=plan,
+            scratch=sc,
+            q=q,
+            k=k,
+            v=v,
+            a=a_t,
+            b=b_t,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            recurrent_state=state,
+            query_start_loc=qsl,
+            state_indices=slots,
+            num_seqs=nseqs,
+            num_tokens=ntoks,
+            output=out,
+        )
+        return PreparedCall(run=lambda: st.run(bd, decay_lower_bound=cfg.gdp.decay_lower_bound), owners=(sc, bd))
+
+    session = PreparationSession(device=device, autotune=False, compile_workers=0)
+    session.prepare((plan.request(name="serial_gdp_ref", prepare_call=_prime),))
+    (spec,) = plan.scratch_specs()
+    scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+    return session, plan, scratch
+
+
+@pytest.mark.parametrize("conv_mode", ("pos_channel_3", "short_conv_tail_6"))
+@torch.no_grad()
+def test_speculative_state_32layer_gdp_and_conv_rollback_all_accepted_lens(conv_mode: str) -> None:
+    snap = _snapshot_path()
+    device = _require_cuda()
+    cfg = Mistral5Config.load(snap)
+
+    num_layers = 32
+    max_seqs = 6  # 5 active sequences covering accepted_len in (0, 1, 2, 3, 4) + 1 null slot (0)
+    max_slots = 8  # slot 0 = null, slots 1..5 = active, slot 6 = untouched sentinel
+    heads = cfg.gdp.n_v_heads
+    H = cfg.gdp.num_householder
+    kd = cfg.gdp.qk_head_dim
+    vd = cfg.gdp.v_head_dim
+    conv_dim = cfg.gdp.conv_dim
+    width = MAX_VERIFY_WIDTH
+
+    gen = torch.Generator(device=device)
+    gen.manual_seed(202607 if conv_mode == "pos_channel_3" else 202608)
+
+    # Initial recurrent states [32, max_slots, 24, 64, 128] FP32 and conv states across all 32 GDP layers.
+    recurrent_spec = [
+        torch.randn((max_slots, heads, vd, kd), generator=gen, device=device, dtype=torch.float32) * 0.1
+        for _ in range(num_layers)
+    ]
+    recurrent_serial = [s.clone() for s in recurrent_spec]
+
+    if conv_mode == "pos_channel_3":
+        conv_spec = [
+            (torch.randn((max_slots, GDP_CONV_STATE_LEN, conv_dim), generator=gen, device=device) * 0.2).to(torch.bfloat16)
+            for _ in range(num_layers)
+        ]
+        # Keep reference conv_serial always in [max_slots, 3, conv_dim].
+        conv_serial = [c.clone() for c in conv_spec]
+    else:
+        # b12x.sequence.short_conv layout: [max_slots, conv_dim, 3 + max_spec(3)] = [max_slots, conv_dim, 6].
+        conv_spec = [
+            torch.zeros((max_slots, conv_dim, GDP_CONV_STATE_LEN + width - 1), dtype=torch.bfloat16, device=device)
+            for _ in range(num_layers)
+        ]
+        conv_serial = []
+        for l in range(num_layers):
+            init_hist = (torch.randn((max_slots, GDP_CONV_STATE_LEN, conv_dim), generator=gen, device=device) * 0.2).to(
+                torch.bfloat16
+            )
+            conv_spec[l][:, :, :GDP_CONV_STATE_LEN].copy_(init_hist.transpose(1, 2))
+            conv_serial.append(init_hist.clone())
+
+    # Active requests: slots [1, 2, 3, 4, 5, 0] with accepted_lens [0, 1, 2, 3, 4, 2].
+    slots = torch.tensor([1, 2, 3, 4, 5, 0], dtype=torch.int32, device=device)
+    accepted_lens = torch.tensor([0, 1, 2, 3, 4, 2], dtype=torch.int32, device=device)
+    query_start_loc = torch.arange(0, (max_seqs + 1) * width, width, dtype=torch.int32, device=device)
+    num_seqs = torch.tensor([max_seqs], dtype=torch.int32, device=device)
+    num_tokens = torch.tensor([max_seqs * width], dtype=torch.int32, device=device)
+
+    spec_state = Mistral5SpeculativeState(
+        cfg,
+        max_seqs=max_seqs,
+        max_state_slots=max_slots,
+        device=device,
+        max_width=width,
+        null_state_index=0,
+        allocate_conv_verify_inputs=(conv_mode == "pos_channel_3"),
+    )
+    serial_session, serial_plan, serial_scratch = _prepare_serial_gdp_plan(
+        cfg, max_seqs, max_slots, device, null_state_index=0
+    )
+
+    sc_session = None
+    try:
+        spec_state.bind_recurrent_states(recurrent_spec)
+        spec_state.bind_conv_states(conv_spec)
+
+        # Optional b12x short_conv plan when testing the 6-column speculative-tail mode.
+        sc_plan = None
+        sc_scratch = None
+        if conv_mode == "short_conv_tail_6":
+            sc_caps = short_conv.Caps(
+                device=device,
+                mode="decode",
+                channels=conv_dim,
+                kernel_size=GDP_CONV_KERNEL_SIZE,
+                max_tokens=max_seqs * width,
+                max_seqs=max_seqs,
+                max_state_slots=max_slots,
+                max_speculative_tokens=width - 1,
+                round_before_silu=True,
+            )
+            dummy_x = torch.zeros((max_seqs * width, conv_dim), dtype=torch.bfloat16, device=device)
+            dummy_w = torch.zeros((conv_dim, GDP_CONV_KERNEL_SIZE), dtype=torch.bfloat16, device=device)
+            dummy_out = torch.zeros_like(dummy_x)
+            dummy_slots64 = torch.where(slots == 0, -1, slots).to(torch.int64)
+            dummy_fresh = torch.zeros((max_seqs,), dtype=torch.bool, device=device)
+            dummy_prev_acc = torch.ones((max_seqs,), dtype=torch.int32, device=device)
+            sc_inv = short_conv.invocation_from_tensors(
+                x=dummy_x,
+                conv_weight=dummy_w,
+                query_start_loc=query_start_loc,
+                state_slot_ids=dummy_slots64,
+                state_is_fresh=dummy_fresh,
+                num_accepted_tokens=dummy_prev_acc,
+                num_seqs=num_seqs,
+                num_tokens=num_tokens,
+                conv_state=conv_spec[0],
+                out=dummy_out,
+            )
+            sc_plan = short_conv.plan(sc_caps, invocation=sc_inv)
+            sc_session = PreparationSession(device=device, autotune=False, compile_workers=0)
+
+            def _prime_sc(st):
+                (sp,) = sc_plan.scratch_specs()
+                sc_buf = torch.empty(sp.shape, dtype=sp.dtype, device=sp.device)
+                orig = conv_spec[0].clone()
+                bd = st.bind(
+                    plan=sc_plan,
+                    scratch=sc_buf,
+                    x=dummy_x,
+                    conv_weight=dummy_w,
+                    query_start_loc=query_start_loc,
+                    state_slot_ids=dummy_slots64,
+                    state_is_fresh=dummy_fresh,
+                    num_accepted_tokens=dummy_prev_acc,
+                    num_seqs=num_seqs,
+                    num_tokens=num_tokens,
+                    conv_state=conv_spec[0],
+                    out=dummy_out,
+                )
+                return PreparedCall(
+                    run=lambda: st.run(bd),
+                    restore=lambda: conv_spec[0].copy_(orig),
+                    owners=(sc_buf, bd),
+                )
+
+            sc_session.prepare((sc_plan.request(name="short_conv_verify", prepare_call=_prime_sc),))
+            (sp,) = sc_plan.scratch_specs()
+            sc_scratch = torch.empty(sp.shape, dtype=sp.dtype, device=device)
+
+        # Snapshot pre-verify conv history across all 32 layers (1 launch).
+        spec_state.prepare_verify_round(source_state_indices=slots, num_seqs=num_seqs)
+
+        # Run all 32 GDP layers' conv verify + GDP recurrent verify (width=4).
+        conv_out_buf = torch.empty((max_seqs * width, conv_dim), dtype=torch.bfloat16, device=device)
+        gdp_out_buf = torch.empty((max_seqs * width, heads, vd), dtype=torch.bfloat16, device=device)
+        q_dim = cfg.gdp.q_dim
+        k_dim = cfg.gdp.k_dim
+        slots64 = torch.where(slots == 0, -1, slots).to(torch.int64)
+        fresh_false = torch.zeros((max_seqs,), dtype=torch.bool, device=device)
+        prev_acc_one = torch.ones((max_seqs,), dtype=torch.int32, device=device)
+
+        per_layer_inputs = []
+        for layer in range(num_layers):
+            raw_x = (torch.randn((max_seqs * width, conv_dim), generator=gen, device=device) * 0.25).to(torch.bfloat16)
+            conv_w = (torch.randn((conv_dim, GDP_CONV_KERNEL_SIZE), generator=gen, device=device) * 0.25).to(torch.bfloat16)
+            a_in = (torch.randn((max_seqs * width, heads), generator=gen, device=device) * 0.25).to(torch.bfloat16)
+            b_in = (torch.randn((max_seqs * width, heads, H), generator=gen, device=device) * 0.25).to(torch.bfloat16)
+            a_log = torch.randn((heads,), generator=gen, device=device, dtype=torch.float32) * 0.2 - 1.0
+            dt_bias = torch.randn((heads,), generator=gen, device=device, dtype=torch.float32) * 0.2
+
+            if conv_mode == "pos_channel_3":
+                spec_state.conv_state.verify_layer_conv(
+                    layer,
+                    raw_x,
+                    conv_w,
+                    query_start_loc,
+                    slots,
+                    num_seqs,
+                    conv_out_buf,
+                )
+            else:
+                assert sc_plan is not None and sc_scratch is not None
+                sc_b = short_conv.bind(
+                    sc_plan,
+                    scratch=sc_scratch,
+                    x=raw_x,
+                    conv_weight=conv_w,
+                    query_start_loc=query_start_loc,
+                    state_slot_ids=slots64,
+                    state_is_fresh=fresh_false,
+                    num_accepted_tokens=prev_acc_one,
+                    num_seqs=num_seqs,
+                    num_tokens=num_tokens,
+                    conv_state=conv_spec[layer],
+                    out=conv_out_buf,
+                )
+                short_conv.run(sc_b)
+
+            q_in = conv_out_buf[:, :q_dim].reshape(max_seqs * width, heads, kd).contiguous()
+            k_in = conv_out_buf[:, q_dim : q_dim + k_dim].reshape(max_seqs * width, heads, H, kd).contiguous()
+            v_in = conv_out_buf[:, q_dim + k_dim :].reshape(max_seqs * width, heads, H, vd).contiguous()
+
+            before_state = recurrent_spec[layer].clone()
+            gdp_b = spec_state.bind_gdp_layer_verify(
+                layer,
+                q=q_in,
+                k=k_in,
+                v=v_in,
+                a=a_in,
+                b=b_in,
+                A_log=a_log,
+                dt_bias=dt_bias,
+                query_start_loc=query_start_loc,
+                state_indices=slots,
+                num_seqs=num_seqs,
+                num_tokens=num_tokens,
+                output=gdp_out_buf,
+            )
+            spec_state.run_gdp_layer_verify(gdp_b)
+            # Verification with recover_speculative_state=True must leave recurrent_state bitwise unchanged.
+            assert torch.equal(recurrent_spec[layer], before_state), f"Layer {layer} verify mutated recurrent_state"
+            per_layer_inputs.append((raw_x, conv_w, a_in, b_in, a_log, dt_bias, conv_out_buf.clone(), gdp_out_buf.clone()))
+
+        # Commit all 32 layers' GDP recurrent states + conv histories + last_hidden in one commit_round call!
+        target_hidden = (torch.randn((max_seqs * width, cfg.dim), generator=gen, device=device) * 0.5).to(torch.bfloat16)
+        init_last_hidden = spec_state.last_hidden.clone()
+        spec_state.commit_round(
+            source_state_indices=slots,
+            accepted_lens=accepted_lens,
+            num_seqs=num_seqs,
+            use_conv_tail=(conv_mode == "short_conv_tail_6"),
+            target_hidden=target_hidden,
+            query_start_loc=query_start_loc,
+        )
+        torch.cuda.synchronize(device)
+
+        # Verify last_hidden updates for accepted_lens [0, 1, 2, 3, 4, 2] on slots [1, 2, 3, 4, 5, 0].
+        assert torch.equal(spec_state.last_hidden[1], init_last_hidden[1])  # accepted_len == 0 untouched
+        assert torch.equal(spec_state.last_hidden[0], init_last_hidden[0])  # null slot 0 untouched
+        assert torch.equal(spec_state.last_hidden[6], init_last_hidden[6])  # unscheduled slot 6 untouched
+        for r in (1, 2, 3, 4):
+            slot = int(slots[r].item())
+            acc = int(accepted_lens[r].item())
+            expected_h = target_hidden[r * width + acc - 1]
+            assert torch.equal(spec_state.last_hidden[slot], expected_h)
+
+        # Run serial reference for each layer across accepted_len steps for every sequence.
+        one_qsl = torch.arange(0, max_seqs + 1, dtype=torch.int32, device=device)
+        one_ntoks = torch.tensor([max_seqs], dtype=torch.int32, device=device)
+        serial_out = torch.empty((max_seqs, heads, vd), dtype=torch.bfloat16, device=device)
+
+        for layer in range(num_layers):
+            raw_x, conv_w, a_in, b_in, a_log, dt_bias, verify_conv_out, verify_gdp_out = per_layer_inputs[layer]
+            # Step token t = 0..3 serially only for sequences where t < accepted_len (and slot != 0).
+            for t in range(width):
+                step_slots = []
+                step_q = torch.zeros((max_seqs, heads, kd), dtype=torch.bfloat16, device=device)
+                step_k = torch.zeros((max_seqs, heads, H, kd), dtype=torch.bfloat16, device=device)
+                step_v = torch.zeros((max_seqs, heads, H, vd), dtype=torch.bfloat16, device=device)
+                step_a = torch.zeros((max_seqs, heads), dtype=torch.bfloat16, device=device)
+                step_b = torch.zeros((max_seqs, heads, H), dtype=torch.bfloat16, device=device)
+                for r in range(max_seqs):
+                    slot = int(slots[r].item())
+                    acc = int(accepted_lens[r].item())
+                    if slot != 0 and t < acc:
+                        tok_idx = r * width + t
+                        c_out, new_cs = _serial_conv_step_reference(raw_x[tok_idx], conv_w, conv_serial[layer][slot])
+                        conv_serial[layer][slot].copy_(new_cs)
+                        assert torch.equal(c_out, verify_conv_out[tok_idx]), (
+                            f"Layer {layer} seq {r} step {t} conv verify output mismatch"
+                        )
+                        step_q[r].copy_(c_out[:q_dim].view(heads, kd))
+                        step_k[r].copy_(c_out[q_dim : q_dim + k_dim].view(heads, H, kd))
+                        step_v[r].copy_(c_out[q_dim + k_dim :].view(heads, H, vd))
+                        step_a[r].copy_(a_in[tok_idx])
+                        step_b[r].copy_(b_in[tok_idx])
+                        step_slots.append(slot)
+                    else:
+                        step_slots.append(0)  # Null slot skips state update cleanly.
+                step_slot_t = torch.tensor(step_slots, dtype=torch.int32, device=device)
+                sb = gdp_decode.bind(
+                    serial_plan,
+                    scratch=serial_scratch,
+                    q=step_q,
+                    k=step_k,
+                    v=step_v,
+                    a=step_a,
+                    b=step_b,
+                    A_log=a_log,
+                    dt_bias=dt_bias,
+                    recurrent_state=recurrent_serial[layer],
+                    query_start_loc=one_qsl,
+                    state_indices=step_slot_t,
+                    num_seqs=num_seqs,
+                    num_tokens=one_ntoks,
+                    output=serial_out,
+                )
+                gdp_decode.run(sb, decay_lower_bound=cfg.gdp.decay_lower_bound)
+                for r in range(max_seqs):
+                    slot = int(slots[r].item())
+                    acc = int(accepted_lens[r].item())
+                    if slot != 0 and t < acc:
+                        assert torch.equal(serial_out[r], verify_gdp_out[r * width + t]), (
+                            f"Layer {layer} seq {r} step {t} GDP output mismatch"
+                        )
+
+            # Bitwise equality across ALL slots (0=null, 1..5=accepted 0..4, 6..7=untouched) and ALL 32 layers!
+            assert torch.equal(recurrent_spec[layer], recurrent_serial[layer]), (
+                f"[{conv_mode}] Layer {layer} committed GDP recurrent_state mismatch"
+            )
+            if conv_mode == "pos_channel_3":
+                actual_conv = conv_spec[layer]
+            else:
+                actual_conv = conv_spec[layer][:, :, :GDP_CONV_STATE_LEN].transpose(1, 2)
+            assert torch.equal(actual_conv, conv_serial[layer]), (
+                f"[{conv_mode}] Layer {layer} committed conv_state mismatch"
+            )
+        print(
+            f"\n[32-layer GDP + conv ({conv_mode}) rollback] "
+            f"0-ULP bitwise match across all 32 layers and accepted_len in (0, 1, 2, 3, 4) + null/untouched slots! "
+            f"spec_state={spec_state.nbytes / (1024**2):.2f} MiB"
+        )
+    finally:
+        spec_state.close()
+        serial_session.close()
+        if sc_session is not None:
+            sc_session.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. CUDA graph capture + replay (zero allocations + SM120 latency benchmark)
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_cuda_graph_zero_alloc_mtp_rollout_and_32layer_speculative_commit(mtp_bundle) -> None:
+    cfg: Mistral5Config = mtp_bundle["config"]
+    device: torch.device = mtp_bundle["device"]
+    tok_embeddings: torch.Tensor = mtp_bundle["tok_embeddings"]
+    mtp: PreparedMistral5MTP = mtp_bundle["mtp"]
+    pool: MTPPool = mtp_bundle["pool"]
+
+    # --- Part A: MTP depth-3 rollout CUDA graph capture, replay, zero-alloc, and latency ---
+    batch = 1
+    prefix_len = 16
+    prompt_tokens = torch.arange(100, 100 + prefix_len + 2, dtype=torch.int64, device=device)
+    prompt_hiddens = _synthetic_target_hidden(tok_embeddings, prompt_tokens, seed=202609)
+    page_table = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+
+    pool.zero_()
+    mtp.absorb(prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0])
+
+    # Fixed caller-owned graph inputs/outputs.
+    g_tok = prompt_tokens[prefix_len : prefix_len + 1].clone()
+    g_hid = prompt_hiddens[prefix_len - 1 : prefix_len].clone()
+    g_pos = torch.tensor([prefix_len - 1], dtype=torch.int64, device=device)
+    g_draft = torch.zeros((batch, 3), dtype=torch.int64, device=device)
+    g_out_hid = torch.zeros((batch, 3, cfg.dim), dtype=torch.bfloat16, device=device)
+
+    # Warmup outside capture.
+    mtp.rollout(g_tok, g_hid, positions=g_pos, page_table=page_table, depth=3, out_draft_tokens=g_draft, out_hidden=g_out_hid)
+    torch.cuda.synchronize(device)
+    eager_draft = g_draft.clone()
+    eager_hid = g_out_hid.clone()
+
+    # Capture CUDA graph.
+    rollout_graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize(device)
+    mem_before_capture = torch.cuda.memory_allocated(device)
+    with torch.cuda.graph(rollout_graph):
+        mtp.rollout(
+            g_tok, g_hid, positions=g_pos, page_table=page_table, depth=3, out_draft_tokens=g_draft, out_hidden=g_out_hid
+        )
+    torch.cuda.synchronize(device)
+    mem_after_capture = torch.cuda.memory_allocated(device)
+
+    # Replay with mutated inputs (different token/hidden) and assert zero allocations + exact match to eager.
+    g_draft.zero_()
+    g_out_hid.zero_()
+    mem_before_replay = torch.cuda.memory_allocated(device)
+    rollout_graph.replay()
+    torch.cuda.synchronize(device)
+    mem_after_replay = torch.cuda.memory_allocated(device)
+    assert mem_after_capture == mem_before_capture, (
+        f"MTP rollout CUDA graph capture allocated {mem_after_capture - mem_before_capture} bytes"
+    )
+    assert mem_after_replay == mem_before_replay, (
+        f"MTP rollout CUDA graph replay allocated {mem_after_replay - mem_before_replay} bytes"
+    )
+    assert torch.equal(g_draft, eager_draft)
+    # b12x W4A8 MoE accumulates top-10 experts via BF16 atomicAdd; verify graph replay matches eager within hardware atomicAdd noise.
+    cos_g0 = F.cosine_similarity(g_out_hid[0, 0].float(), eager_hid[0, 0].float(), dim=0).item()
+    cos_g_all = F.cosine_similarity(g_out_hid.float().flatten(), eager_hid.float().flatten(), dim=0).item()
+    assert cos_g0 > 0.9998, f"Graph replay step-0 hidden cosine too low: {cos_g0}"
+    assert cos_g_all > 0.998, f"Graph replay depth-3 hidden cosine too low: {cos_g_all}"
+
+    # Mutate input token & hidden and confirm graph replay matches fresh eager rollout.
+    g_tok.copy_(prompt_tokens[prefix_len + 1 : prefix_len + 2])
+    g_hid.copy_(prompt_hiddens[prefix_len : prefix_len + 1])
+    rollout_graph.replay()
+    torch.cuda.synchronize(device)
+    replay_draft_2 = g_draft.clone()
+    replay_hid_2 = g_out_hid.clone()
+
+    eager_2 = mtp.rollout(g_tok, g_hid, positions=g_pos, page_table=page_table, depth=3)
+    torch.cuda.synchronize(device)
+    assert torch.equal(replay_draft_2, eager_2.draft_tokens)
+    assert F.cosine_similarity(replay_hid_2[0, 0].float(), eager_2.hidden_states[0, 0].float(), dim=0).item() > 0.9998
+    assert F.cosine_similarity(replay_hid_2.float().flatten(), eager_2.hidden_states.float().flatten(), dim=0).item() > 0.998
+
+    # Benchmark SM120 depth-3 rollout latency (CUDA graph replay, 50 iterations after 10 warmup).
+    for _ in range(10):
+        rollout_graph.replay()
+    torch.cuda.synchronize(device)
+    iters = 50
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    for i in range(iters):
+        starts[i].record()
+        rollout_graph.replay()
+        ends[i].record()
+    torch.cuda.synchronize(device)
+    lat_ms = sorted(s.elapsed_time(e) for s, e in zip(starts, ends))
+    median_ms = lat_ms[iters // 2]
+    mean_ms = sum(lat_ms) / iters
+
+    # --- Part B: 32-layer GDP + conv rollback CUDA graph capture + zero-alloc replay ---
+    num_layers = 32
+    max_seqs = 4
+    max_slots = 6
+    heads = cfg.gdp.n_v_heads
+    H = cfg.gdp.num_householder
+    kd = cfg.gdp.qk_head_dim
+    vd = cfg.gdp.v_head_dim
+    conv_dim = cfg.gdp.conv_dim
+    width = MAX_VERIFY_WIDTH
+
+    spec_state = Mistral5SpeculativeState(
+        cfg,
+        max_seqs=max_seqs,
+        max_state_slots=max_slots,
+        device=device,
+        max_width=width,
+        null_state_index=0,
+    )
+    try:
+        rec_states = [
+            torch.randn((max_slots, heads, vd, kd), dtype=torch.float32, device=device) * 0.1
+            for _ in range(num_layers)
+        ]
+        conv_states = [
+            (torch.randn((max_slots, GDP_CONV_STATE_LEN, conv_dim), device=device) * 0.2).to(torch.bfloat16)
+            for _ in range(num_layers)
+        ]
+        spec_state.bind_recurrent_states(rec_states)
+        spec_state.bind_conv_states(conv_states)
+
+        slots = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
+        nseqs = torch.tensor([max_seqs], dtype=torch.int32, device=device)
+        qsl = torch.arange(0, (max_seqs + 1) * width, width, dtype=torch.int32, device=device)
+        target_hid = torch.randn((max_seqs * width, cfg.dim), dtype=torch.bfloat16, device=device)
+
+        spec_state.source_state_indices.copy_(slots)
+        spec_state.final_state_indices.copy_(slots)
+        spec_state.num_seqs.copy_(nseqs)
+        spec_state.accepted_lens.copy_(torch.tensor([0, 1, 2, 4], dtype=torch.int32, device=device))
+
+        # Populate non-zero recovery caches and verify_inputs.
+        spec_state.gdp_records.delta_cache.normal_(0.0, 0.05)
+        spec_state.gdp_records.k_cache.normal_(0.0, 0.05)
+        spec_state.gdp_records.decay_cache.fill_(0.95)
+        assert spec_state.conv_state.verify_inputs is not None
+        spec_state.conv_state.verify_inputs.normal_(0.0, 0.1)
+
+        # Warmup prepare + commit.
+        spec_state.prepare_verify_round()
+        spec_state.commit_round(target_hidden=target_hid, query_start_loc=qsl)
+        torch.cuda.synchronize(device)
+
+        # Save clean baseline states before capture & replay check.
+        base_rec = [s.clone() for s in rec_states]
+        base_conv = [c.clone() for c in conv_states]
+
+        commit_graph = torch.cuda.CUDAGraph()
+        mem_c0 = torch.cuda.memory_allocated(device)
+        with torch.cuda.graph(commit_graph):
+            spec_state.prepare_verify_round()
+            spec_state.commit_round(target_hidden=target_hid, query_start_loc=qsl)
+        torch.cuda.synchronize(device)
+        mem_c1 = torch.cuda.memory_allocated(device)
+        assert mem_c1 == mem_c0, f"32-layer commit graph capture allocated {mem_c1 - mem_c0} bytes"
+
+        # Replay across mutated accepted_lens = (0, 1, 2, 3) and (4, 3, 2, 0) and compare against eager.
+        for acc_vec in ([0, 1, 2, 3], [4, 3, 2, 0]):
+            for l in range(num_layers):
+                rec_states[l].copy_(base_rec[l])
+                conv_states[l].copy_(base_conv[l])
+            spec_state.accepted_lens.copy_(torch.tensor(acc_vec, dtype=torch.int32, device=device))
+            mem_r0 = torch.cuda.memory_allocated(device)
+            commit_graph.replay()
+            torch.cuda.synchronize(device)
+            mem_r1 = torch.cuda.memory_allocated(device)
+            assert mem_r1 == mem_r0, f"32-layer commit graph replay allocated {mem_r1 - mem_r0} bytes"
+            graph_rec = [s.clone() for s in rec_states]
+            graph_conv = [c.clone() for c in conv_states]
+
+            for l in range(num_layers):
+                rec_states[l].copy_(base_rec[l])
+                conv_states[l].copy_(base_conv[l])
+            spec_state.prepare_verify_round()
+            spec_state.commit_round(target_hidden=target_hid, query_start_loc=qsl)
+            torch.cuda.synchronize(device)
+            for l in range(num_layers):
+                assert torch.equal(graph_rec[l], rec_states[l])
+                assert torch.equal(graph_conv[l], conv_states[l])
+
+        # Benchmark 32-layer commit latency.
+        for _ in range(10):
+            commit_graph.replay()
+        torch.cuda.synchronize(device)
+        c_starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+        c_ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+        for i in range(iters):
+            c_starts[i].record()
+            commit_graph.replay()
+            c_ends[i].record()
+        torch.cuda.synchronize(device)
+        c_lat_ms = sorted(s.elapsed_time(e) for s, e in zip(c_starts, c_ends))
+        c_median_ms = c_lat_ms[iters // 2]
+
+        peak_gib = torch.cuda.max_memory_allocated(device) / (1024**3)
+        print(
+            f"\n[SM120 CUDA Graph Benchmark (B=1)] "
+            f"MTP depth-3 rollout: median={median_ms:.3f} ms (mean={mean_ms:.3f} ms, {median_ms / 3.0:.3f} ms/step); "
+            f"32-layer GDP+conv prepare+commit (B=4): median={c_median_ms:.3f} ms; "
+            f"peak_vram={peak_gib:.3f} GiB"
+        )
+    finally:
+        spec_state.close()
+
+
+def test_mtp_compact_absorb_lane_and_out_of_range_slot_guard(mtp_bundle) -> None:
+    """Verify compact max_absorb_tokens lane matches prefill absorption and skips slot >= total_slots."""
+    device = mtp_bundle["device"]
+    cfg = mtp_bundle["config"]
+    mtp_weights = mtp_bundle["mtp_weights"]
+    embedding = mtp_bundle["tok_embeddings"]
+    lm_head = mtp_bundle["lm_head"]
+
+    pool_compact = MTPPool.allocate(4, device)
+    pool_full = MTPPool.allocate(4, device)
+    with PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        embedding,
+        lm_head,
+        pool_compact,
+        max_batch_size=4,
+        max_prefill_tokens=128,
+        max_absorb_tokens=16,
+        max_pages_per_seq=4,
+        name="m5.mtp.compact",
+    ) as mtp_compact, PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        embedding,
+        lm_head,
+        pool_full,
+        max_batch_size=4,
+        max_prefill_tokens=128,
+        max_pages_per_seq=4,
+        name="m5.mtp.full",
+    ) as mtp_full:
+        assert mtp_compact._absorb is not None and mtp_compact._absorb.rows == 16
+        assert mtp_compact._prefill.metadata.shared_page_table
+        assert mtp_compact._prefill.metadata.indexer_page_table.stride(0) == 0
+
+        torch.manual_seed(91)
+        tokens = torch.randint(100, 10000, (2, 4), dtype=torch.int64, device=device)
+        hidden = torch.randn((2, 4, cfg.dim), dtype=torch.bfloat16, device=device) * 0.25
+        starts = torch.tensor([0, 3], dtype=torch.int64, device=device)
+        counts = torch.tensor([4, 2], dtype=torch.int32, device=device)
+        page_tables = torch.tensor([[0, 1, -1, -1], [2, 3, -1, -1]], dtype=torch.int32, device=device)
+
+        mtp_compact.absorb_batch(tokens, hidden, start_positions=starts, counts=counts, page_tables=page_tables)
+        mtp_full.absorb_batch(tokens, hidden, start_positions=starts, counts=counts, page_tables=page_tables)
+        torch.cuda.synchronize(device)
+
+        assert torch.equal(pool_compact.key_cache, pool_full.key_cache)
+        assert torch.equal(pool_compact.value_cache, pool_full.value_cache)
+        # UnquantizedProjection (idx_wk_weights) may select different BF16 GEMM tiles for
+        # rows=16 vs rows=128, shifting individual pre-quantization values by 1 BF16 ULP;
+        # require exact scales and inactive pages plus FP8 E4M3FN dequantized parity.
+        from hyperflare_recipes.recipes.mistral5.mtp import MTP_PAGE_SIZE
+
+        payload_bytes = MTP_PAGE_SIZE * cfg.dsa.head_dim
+        scales_c = pool_compact.index_k_cache[:, payload_bytes:].view(torch.float32)
+        scales_f = pool_full.index_k_cache[:, payload_bytes:].view(torch.float32)
+        assert torch.equal(scales_c, scales_f)
+        assert torch.equal(pool_compact.index_k_cache[[1, 3]], pool_full.index_k_cache[[1, 3]])
+        fp8_c = pool_compact.index_k_cache[:, :payload_bytes].view(torch.float8_e4m3fn).view(4, MTP_PAGE_SIZE, -1).float() * scales_c.unsqueeze(-1)
+        fp8_f = pool_full.index_k_cache[:, :payload_bytes].view(torch.float8_e4m3fn).view(4, MTP_PAGE_SIZE, -1).float() * scales_f.unsqueeze(-1)
+        assert F.cosine_similarity(fp8_c.flatten(), fp8_f.flatten(), dim=0).item() > 0.9995
+
+        # Out-of-range physical page (page=99 >= num_pages=4) must be skipped safely by kernel bounds guard.
+        before_k = pool_compact.key_cache.clone()
+        before_v = pool_compact.value_cache.clone()
+        before_idx = pool_compact.index_k_cache.clone()
+        bad_tables = torch.tensor([[99, -1, -1, -1], [100, -1, -1, -1]], dtype=torch.int32, device=device)
+        mtp_compact.absorb_batch(tokens, hidden, start_positions=starts, counts=counts, page_tables=bad_tables)
+        torch.cuda.synchronize(device)
+        assert torch.equal(pool_compact.key_cache, before_k)
+        assert torch.equal(pool_compact.value_cache, before_v)
+        assert torch.equal(pool_compact.index_k_cache, before_idx)
