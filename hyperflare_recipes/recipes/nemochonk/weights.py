@@ -361,12 +361,18 @@ def _load_sparse_mqa(reader: _ConsolidatedReader, prefix: str, *, is_mtp: bool) 
         q_rows = int(wq_t.shape[0])
         kv_rows = int(wk_t.shape[0] + wv_t.shape[0])
         idx_k_rows = int(idx_wk_t.shape[0])
-        packed = persistent_copy(
-            torch.cat((wq_t, wk_t, wv_t, idx_wk_t, idx_w_t), dim=0).contiguous()
-        )
+        raw_cat = torch.cat((wq_t, wk_t, wv_t, idx_wk_t, idx_w_t), dim=0)
+        raw_rows = int(raw_cat.shape[0])
+        pad_rows = ((raw_rows + 15) // 16) * 16 - raw_rows
+        if pad_rows > 0:
+            raw_cat = torch.cat(
+                (raw_cat, torch.zeros((pad_rows, raw_cat.shape[1]), dtype=raw_cat.dtype, device=raw_cat.device)),
+                dim=0,
+            )
+        packed = persistent_copy(raw_cat.contiguous())
         qkv_end = q_rows + kv_rows
         wqkv = LinearWeight(weight=packed[:qkv_end], scale=None)
-        idx_wk_w = LinearWeight(weight=packed[qkv_end:], scale=None)
+        idx_wk_w = LinearWeight(weight=packed[qkv_end:raw_rows], scale=None)
         wqkv_idx_wk = LinearWeight(weight=packed, scale=None)
         wkv_cache_only = LinearWeight(weight=packed[q_rows : qkv_end + idx_k_rows], scale=None)
         wkv_includes_idx_k = True

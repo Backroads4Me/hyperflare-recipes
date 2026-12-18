@@ -242,6 +242,7 @@ def test_wide_residual_post_fast_path_parity(hidden_size: int, rows: int, has_re
 @pytest.mark.skipif(not _is_sm100_or_newer(), reason="Requires SM100/SM103 GPU")
 def test_bf16_linear_dispatch_selects_pdl_on_sm103() -> None:
     from flashinfer.gemm import gemm_base
+    from hyperflare_recipes.recipes.nemochonk.linear_dispatch import _BF16_SM103_PLAN_CACHE
 
     clear_dispatch_caches()
     ws = torch.empty(gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device="cuda")
@@ -250,7 +251,11 @@ def test_bf16_linear_dispatch_selects_pdl_on_sm103() -> None:
     out = torch.empty(4, 7168, dtype=torch.bfloat16, device="cuda")
     run_bf16_linear_into(x, w, out, workspace=ws)
     torch.cuda.synchronize()
-    assert _BF16_BACKEND_CACHE[(4, 7168, 5632, 0, torch.bfloat16)] == "cute-dsl"
+    plan = _BF16_SM103_PLAN_CACHE[(4, 7168, 5632, 0)]
+    assert plan is not None
+    runner_kind, tactic = plan
+    assert runner_kind == "warp_splitk"
+    assert isinstance(tactic, tuple) and tactic[0] == 16
 
     ref = torch.matmul(x, w.T)
     assert torch.allclose(out.float(), ref.float(), atol=0.2, rtol=2e-2)

@@ -43,7 +43,18 @@ from hyperflare_recipes.components.gdp_sm103 import (
     Sm103GdpDecodeMtp,
     Sm103GdpPrefill,
 )
+from hyperflare_recipes.components.sm103_fused_epilogue_gemm import (
+    EPILOGUE_WORK_FLOATS,
+    can_use_fused_clamped_relu2_gemm,
+    can_use_fused_wide_res_gemm,
+    run_bf16_gemm_clamped_relu2_into,
+    run_bf16_gemm_wide_res_into,
+    warmup_bf16_gemm_clamped_relu2,
+    warmup_bf16_gemm_wide_res,
+)
+from hyperflare_recipes.components.sm103_indexer_prefill import Sm103PrefillIndexer
 from hyperflare_recipes.components.sm103_mxfp4_csf import PreparedSm103Mxfp4CsfExpand
+from hyperflare_recipes.components.sm103_sparse_mqa_prefill import PreparedSm103SparseMqaPrefill
 from hyperflare_recipes.components.sm103_mxfp4_moe import (
     PreparedLatentMoEPrologue,
     Sm103Mxfp4ClampedRelu2Experts,
@@ -559,7 +570,7 @@ class DecoderScratch:
             ),
             mqa_qkv_packed=(
                 torch.empty(
-                    (rows, q_dim + 512 + 128 + config.dsa_n_heads),
+                    (rows, ((q_dim + 512 + 128 + config.dsa_n_heads + 15) // 16) * 16),
                     dtype=torch.bfloat16,
                     device=device,
                 )
@@ -655,14 +666,14 @@ class _PreparedLatentMoE:
                     )
 
                     # Measured GB300 (152 SMs) optimal FC2 split-K & async-memset schedule:
-                    # split_k=2 fills 120/152 SMs on Nano M=1 and balances Flash M=4 waves;
+                    # split_k=2 fills 120/152 SMs on Nano M=1 and balances M=4/6 waves;
                     # sync memset at M=1 keeps the FC1->FC2 PDL chain uninterrupted.
                     fc2_split_k = (
                         2
                         if use_fused_finalize
                         and (
-                            (cfg.expert_latent_dim <= 768 and rows == 1)
-                            or (cfg.expert_latent_dim >= 1536 and rows == 4)
+                            (cfg.expert_latent_dim <= 768 and rows in (1, 6))
+                            or (cfg.expert_latent_dim >= 1536 and rows in (4, 6))
                         )
                         else 1
                     )
@@ -922,10 +933,122 @@ class PreparedNemoChonkDecoder:
         self._gdp_ws_box = gdp_ws_box
 
         # Build per-block prepared operators in order.
+        dev = scratch.streams_a.device
+        dev_idx = dev.index or 0
+        major, _ = torch.cuda.get_device_capability(dev_idx)
+        is_sm10x_low_m = (
+            major >= 10
+            and not is_prefill
+            and 1 <= rows <= 8
+            and scratch.streams_a.dtype == torch.bfloat16
+        )
+        self._epilogue_work_f32: torch.Tensor | None = None
+        if is_sm10x_low_m and cfg.num_residual_streams == 3:
+            from ignition.preparation.persistent import persistent_zeros
+
+            self._epilogue_work_f32 = persistent_zeros(
+                (EPILOGUE_WORK_FLOATS,), dtype=torch.float32, device=dev
+            )
+
+        def _make_fused_wide_res(
+            x_tensor: torch.Tensor,
+            weight_lw: LinearWeight,
+            streams_in: torch.Tensor,
+            streams_out: torch.Tensor,
+            write_logit: torch.Tensor,
+            retention_logit: torch.Tensor,
+            reads: dict,
+            mix1_buf: torch.Tensor,
+            mix2_buf: torch.Tensor | None,
+        ):
+            if (
+                self._epilogue_work_f32 is None
+                or weight_lw.is_mxfp8
+                or weight_lw.weight.dtype != torch.bfloat16
+                or x_tensor.dtype != torch.bfloat16
+                or reads.get("q1") is not None
+                or reads.get("q2") is not None
+                or reads.get("ln1_q_out") is not None
+                or reads.get("read_logit1") is None
+                or reads.get("weight1") is None
+                or reads.get("out1") is None
+            ):
+                return None
+            k_in = int(weight_lw.weight.shape[1])
+            if int(weight_lw.weight.shape[0]) != dim or not can_use_fused_wide_res_gemm(rows, dim, k_in):
+                return None
+            has_read2 = (
+                reads.get("read_logit2") is not None
+                and reads.get("weight2") is not None
+                and reads.get("out2") is not None
+            )
+            if has_read2 and mix2_buf is None:
+                return None
+            has_ln1 = reads.get("ln1_weight") is not None and reads.get("ln1_out") is not None
+            ln1_has_bias = has_ln1 and reads.get("ln1_bias") is not None
+            ln1_eps = float(reads.get("ln1_eps", cfg.dsa_norm_eps))
+            warmup_bf16_gemm_wide_res(
+                rows,
+                dim,
+                k_in,
+                device_index=dev_idx,
+                has_extra=False,
+                has_read2=has_read2,
+                has_ln1=has_ln1,
+                ln1_has_bias=ln1_has_bias,
+                max_forget=cfg.wide_residual_max_forget,
+                eps1=cfg.norm_eps,
+                eps2=cfg.norm_eps,
+                ln1_eps=ln1_eps,
+            )
+            work_f32 = self._epilogue_work_f32
+            w_t = weight_lw.weight
+            r1_l = reads["read_logit1"]
+            w1_t = reads["weight1"]
+            o1_t = reads["out1"]
+            r2_l = reads.get("read_logit2")
+            w2_t = reads.get("weight2")
+            o2_t = reads.get("out2")
+            ln1_w = reads.get("ln1_weight")
+            ln1_b = reads.get("ln1_bias")
+            ln1_o = reads.get("ln1_out")
+
+            def _run() -> None:
+                run_bf16_gemm_wide_res_into(
+                    x_tensor,
+                    w_t,
+                    streams_in,
+                    streams_out,
+                    write_logit,
+                    retention_logit,
+                    r1_l,
+                    w1_t,
+                    o1_t,
+                    mix1_buf,
+                    work_f32,
+                    read_logit2=r2_l,
+                    weight2=w2_t,
+                    out2=o2_t,
+                    mix2_buf=mix2_buf,
+                    ln1_weight=ln1_w,
+                    ln1_bias=ln1_b,
+                    ln1_out=ln1_o,
+                    max_forget=cfg.wide_residual_max_forget,
+                    eps1=cfg.norm_eps,
+                    eps2=cfg.norm_eps,
+                    ln1_eps=ln1_eps,
+                )
+
+            return _run
+
         self._block_ops: list[dict] = []
         n_blocks = len(weights.blocks)
         gdp_layer_idx = 0
-        shared_idx_schedule: torch.Tensor | None = None
+        shared_idx_schedule: object | None = None
+        use_prefill_indexer = bool(
+            is_prefill
+            and Sm103PrefillIndexer.supports(1, rows, cfg.dsa_topk, cfg.dsa_n_heads, PAGE_TOKENS)
+        )
         self.uses_read_only_gdp_verify = bool(
             (not is_prefill) and steps_per_req > 1 and scratch.gdp_verify_raw_qkv is not None
         )
@@ -943,12 +1066,44 @@ class PreparedNemoChonkDecoder:
 
             if blk.spec.is_dense_ffn:
                 assert blk.dense_ffn is not None
+                fuse_w1_act = False
+                if (
+                    is_sm10x_low_m
+                    and not blk.dense_ffn.w1.is_mxfp8
+                    and not blk.dense_ffn.w2.is_mxfp8
+                    and can_use_fused_clamped_relu2_gemm(
+                        rows, int(blk.dense_ffn.w1.weight.shape[0]), int(blk.dense_ffn.w1.weight.shape[1])
+                    )
+                ):
+                    warmup_bf16_gemm_clamped_relu2(
+                        rows,
+                        int(blk.dense_ffn.w1.weight.shape[0]),
+                        int(blk.dense_ffn.w1.weight.shape[1]),
+                        device_index=dev_idx,
+                        clamp_scale=cfg.clamp_scale,
+                    )
+                    fuse_w1_act = True
                 act = PreparedClampedReLU2(
                     scratch.dense_mid,
                     clamp_scale=cfg.clamp_scale,
                     out=None if blk.dense_ffn.w2.is_mxfp8 else scratch.dense_mid,
                     q_out=scratch.dense_mid_q if blk.dense_ffn.w2.is_mxfp8 else None,
                     scale_out=scratch.dense_mid_sf if blk.dense_ffn.w2.is_mxfp8 else None,
+                )
+                fused_w2_post = (
+                    _make_fused_wide_res(
+                        scratch.dense_mid,
+                        blk.dense_ffn.w2,
+                        cur_s,
+                        nxt_s,
+                        blk.dense_ffn.connection.write_logit,
+                        blk.dense_ffn.connection.retention_logit,
+                        next_reads,
+                        scratch.mix_out,
+                        scratch.shared_out,
+                    )
+                    if rows <= 4
+                    else None
                 )
                 post_step = PreparedWideResidualStep(
                     cur_s,
@@ -965,7 +1120,14 @@ class PreparedNemoChonkDecoder:
                 )
                 flip()
                 self._block_ops.append(
-                    {"kind": "-", "weights": blk.dense_ffn, "act": act, "post_step": post_step}
+                    {
+                        "kind": "-",
+                        "weights": blk.dense_ffn,
+                        "fuse_w1_act": fuse_w1_act,
+                        "act": act,
+                        "fused_w2_post": fused_w2_post,
+                        "post_step": post_step,
+                    }
                 )
                 continue
 
@@ -1121,7 +1283,9 @@ class PreparedNemoChonkDecoder:
                 attn_w = blk.attention
                 kv_cache, idx_cache = pool.sparse_mqa_cache(blk.spec.checkpoint_index)
                 use_packed_qkv = (
-                    attn_w.wqkv_idx_wk is not None and scratch.mqa_qkv_packed is not None
+                    attn_w.wqkv_idx_wk is not None
+                    and scratch.mqa_qkv_packed is not None
+                    and int(scratch.mqa_qkv_packed.shape[1]) == int(attn_w.wqkv_idx_wk.weight.shape[0])
                 )
                 if use_packed_qkv:
                     assert scratch.mqa_qkv_packed is not None
@@ -1129,14 +1293,17 @@ class PreparedNemoChonkDecoder:
                     k_view = scratch.mqa_qkv_packed[:, q_dim : q_dim + 256]
                     v_view = scratch.mqa_qkv_packed[:, q_dim + 256 : q_dim + 512]
                     idx_k_raw = scratch.mqa_qkv_packed[:, q_dim + 512 : q_dim + 512 + 128]
-                    idx_w_raw = scratch.mqa_qkv_packed[:, q_dim + 512 + 128 :]
+                    idx_w_raw = scratch.mqa_qkv_packed[
+                        :, q_dim + 512 + 128 : q_dim + 512 + 128 + cfg.dsa_n_heads
+                    ]
                 else:
                     q_view = scratch.mqa_qkv[:, :q_dim].view(rows, cfg.n_heads, 256)
                     k_view = scratch.mqa_qkv[:, q_dim : q_dim + 256]
                     v_view = scratch.mqa_qkv[:, q_dim + 256 :]
                     idx_k_raw = scratch.idx_wk_w[:, :128]
                     idx_w_raw = scratch.idx_wk_w[:, 128:]
-                indexer = Sm103NemochonkIndexer(
+                indexer_cls = Sm103PrefillIndexer if use_prefill_indexer else Sm103NemochonkIndexer
+                indexer = indexer_cls(
                     scratch.idx_q_proj.view(rows, cfg.dsa_n_heads, 128),
                     idx_w_raw,
                     scratch.idx_k_norm,
@@ -1182,7 +1349,12 @@ class PreparedNemoChonkDecoder:
                     k_norm_eps=cfg.dsa_norm_eps,
                 )
                 wo_mxfp8 = attn_w.wo.is_mxfp8 and scratch.mqa_attn_out_q is not None and scratch.mqa_attn_out_sf is not None
-                sparse_mqa = PreparedFp8SparseMqa(
+                sparse_mqa_cls = (
+                    PreparedSm103SparseMqaPrefill
+                    if (is_prefill and rows > 128 and major >= 10 and cfg.n_heads <= 32)
+                    else PreparedFp8SparseMqa
+                )
+                sparse_mqa = sparse_mqa_cls(
                     q_view,
                     kv_cache,
                     scratch.idx_selected,
@@ -1207,7 +1379,25 @@ class PreparedNemoChonkDecoder:
                 mixer_conn = attn_w.connection
 
             if blk.moe is None:
-                # Standalone GDP block: fuse mixer write with next block's read(s).
+                # Standalone GDP block: fuse mixer write with next block's read(s), and at M=1
+                # fuse wo + wide-residual step directly into one CuTe-DSL launch.
+                fused_wo_post = (
+                    _make_fused_wide_res(
+                        scratch.gdp_norm_out
+                        if mixer_op["type"] == "gdp"
+                        else scratch.mqa_attn_out.view(rows, cfg.n_heads * 256),
+                        mixer_op["weights"].wo,
+                        cur_s,
+                        nxt_s,
+                        mixer_conn.write_logit,
+                        mixer_conn.retention_logit,
+                        next_reads,
+                        scratch.mix_out,
+                        scratch.shared_out,
+                    )
+                    if rows == 1
+                    else None
+                )
                 post_step = PreparedWideResidualStep(
                     cur_s,
                     num_streams=cfg.num_residual_streams,
@@ -1222,10 +1412,41 @@ class PreparedNemoChonkDecoder:
                     **next_reads,
                 )
                 flip()
-                self._block_ops.append({"kind": "M", "mixer": mixer_op, "post_step": post_step})
+                self._block_ops.append(
+                    {
+                        "kind": "M",
+                        "mixer": mixer_op,
+                        "fused_wo_post": fused_wo_post,
+                        "post_step": post_step,
+                    }
+                )
             else:
                 moe_w = blk.moe
                 assert moe_w.ffn_connection is not None
+                mid_reads = dict(
+                    read_logit1=moe_w.ffn_connection.read_logit,
+                    weight1=moe_w.ffn_norm,
+                    out1=scratch.ffn_in,
+                    q1=scratch.ffn_in_q if moe_w.shared_w1.is_mxfp8 else None,
+                    scale1=scratch.ffn_in_sf if moe_w.shared_w1.is_mxfp8 else None,
+                )
+                fused_wo_mid = (
+                    _make_fused_wide_res(
+                        scratch.gdp_norm_out
+                        if mixer_op["type"] == "gdp"
+                        else scratch.mqa_attn_out.view(rows, cfg.n_heads * 256),
+                        mixer_op["weights"].wo,
+                        cur_s,
+                        nxt_s,
+                        mixer_conn.write_logit,
+                        mixer_conn.retention_logit,
+                        mid_reads,
+                        scratch.mix_out,
+                        None,
+                    )
+                    if rows == 1
+                    else None
+                )
                 # Mid-block step: write mixer update + read post-mixer shared expert input (with optional MXFP8 quant).
                 mid_step = PreparedWideResidualStep(
                     cur_s,
@@ -1236,14 +1457,27 @@ class PreparedNemoChonkDecoder:
                     update=scratch.mix_out,
                     write_logit=mixer_conn.write_logit,
                     retention_logit=mixer_conn.retention_logit,
-                    read_logit1=moe_w.ffn_connection.read_logit,
-                    weight1=moe_w.ffn_norm,
-                    out1=scratch.ffn_in,
-                    q1=scratch.ffn_in_q if moe_w.shared_w1.is_mxfp8 else None,
-                    scale1=scratch.ffn_in_sf if moe_w.shared_w1.is_mxfp8 else None,
                     eps1=cfg.norm_eps,
+                    **mid_reads,
                 )
                 flip()
+                fuse_shared_w1_act = False
+                if (
+                    is_sm10x_low_m
+                    and not moe_w.shared_w1.is_mxfp8
+                    and not moe_w.shared_w2.is_mxfp8
+                    and can_use_fused_clamped_relu2_gemm(
+                        rows, int(moe_w.shared_w1.weight.shape[0]), int(moe_w.shared_w1.weight.shape[1])
+                    )
+                ):
+                    warmup_bf16_gemm_clamped_relu2(
+                        rows,
+                        int(moe_w.shared_w1.weight.shape[0]),
+                        int(moe_w.shared_w1.weight.shape[1]),
+                        device_index=dev_idx,
+                        clamp_scale=cfg.clamp_scale,
+                    )
+                    fuse_shared_w1_act = True
                 shared_act = PreparedClampedReLU2(
                     scratch.shared_mid,
                     clamp_scale=cfg.clamp_scale,
@@ -1278,15 +1512,17 @@ class PreparedNemoChonkDecoder:
                     {
                         "kind": blk.spec.kind,
                         "mixer": mixer_op,
+                        "fused_wo_mid": fused_wo_mid,
                         "mid_step": mid_step,
                         "moe_w": moe_w,
+                        "fuse_shared_w1_act": fuse_shared_w1_act,
                         "shared_act": shared_act,
                         "routed_moe": routed_moe,
                         "post_step": post_step,
                     }
                 )
 
-    def _run_mixer(self, op: dict) -> None:
+    def _run_mixer(self, op: dict, *, fused_wo_step=None) -> None:
         s = self.scratch
         cfg = self.config
         rows = s.mix_in.shape[0]
@@ -1300,7 +1536,10 @@ class PreparedNemoChonkDecoder:
                 op["prep"]()
                 op["core"]()
                 op["gated_norm"]()
-            run_linear_into(s.gdp_norm_out, w.wo, s.mix_out, workspace=ws)
+            if fused_wo_step is not None:
+                fused_wo_step()
+            else:
+                run_linear_into(s.gdp_norm_out, w.wo, s.mix_out, workspace=ws)
         else:
             w = op["weights"]
             if op["use_packed_qkv"]:
@@ -1321,14 +1560,17 @@ class PreparedNemoChonkDecoder:
             op["mqa_idx_prep"](cache_only=False)
             op["indexer"].score_and_topk()
             op["sparse_mqa"]()
-            run_linear_into(
-                s.mqa_attn_out.view(rows, cfg.n_heads * 256),
-                w.wo,
-                s.mix_out,
-                x_fp8=s.mqa_attn_out_q if op["wo_mxfp8"] else None,
-                x_sf=s.mqa_attn_out_sf if op["wo_mxfp8"] else None,
-                workspace=ws,
-            )
+            if fused_wo_step is not None:
+                fused_wo_step()
+            else:
+                run_linear_into(
+                    s.mqa_attn_out.view(rows, cfg.n_heads * 256),
+                    w.wo,
+                    s.mix_out,
+                    x_fp8=s.mqa_attn_out_q if op["wo_mxfp8"] else None,
+                    x_sf=s.mqa_attn_out_sf if op["wo_mxfp8"] else None,
+                    workspace=ws,
+                )
 
     def forward_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
         """Execute full 72/92-block NemoChonk trunk on ``embeddings [rows, dim]`` -> ``final_hidden``."""
@@ -1349,13 +1591,24 @@ class PreparedNemoChonkDecoder:
             kind = op["kind"]
             if kind == "-":
                 w = op["weights"]
-                run_linear_into(s.ffn_in, w.w1, s.dense_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws)
-                op["act"]()
-                run_linear_into(s.dense_mid, w.w2, s.mix_out, x_fp8=s.dense_mid_q, x_sf=s.dense_mid_sf, workspace=ws)
-                op["post_step"]()
+                if op["fuse_w1_act"]:
+                    run_bf16_gemm_clamped_relu2_into(
+                        s.ffn_in, w.w1.weight, s.dense_mid, clamp_scale=self.config.clamp_scale
+                    )
+                else:
+                    run_linear_into(s.ffn_in, w.w1, s.dense_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws)
+                    op["act"]()
+                if op["fused_w2_post"] is not None:
+                    op["fused_w2_post"]()
+                else:
+                    run_linear_into(s.dense_mid, w.w2, s.mix_out, x_fp8=s.dense_mid_q, x_sf=s.dense_mid_sf, workspace=ws)
+                    op["post_step"]()
             elif kind == "M":
-                self._run_mixer(op["mixer"])
-                op["post_step"]()
+                if op["fused_wo_post"] is not None:
+                    self._run_mixer(op["mixer"], fused_wo_step=op["fused_wo_post"])
+                else:
+                    self._run_mixer(op["mixer"])
+                    op["post_step"]()
             else:
                 moe_w: LatentMoEWeights = op["moe_w"]
                 if self.side_stream is not None:
@@ -1366,12 +1619,20 @@ class PreparedNemoChonkDecoder:
                         op["routed_moe"](s.shortcut_in, workspace=s.side_gemm_workspace)
                     self.join_event.record(self.side_stream)
 
-                    self._run_mixer(op["mixer"])
-                    op["mid_step"]()
-                    run_linear_into(
-                        s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws
-                    )
-                    op["shared_act"]()
+                    if op["fused_wo_mid"] is not None:
+                        self._run_mixer(op["mixer"], fused_wo_step=op["fused_wo_mid"])
+                    else:
+                        self._run_mixer(op["mixer"])
+                        op["mid_step"]()
+                    if op["fuse_shared_w1_act"]:
+                        run_bf16_gemm_clamped_relu2_into(
+                            s.ffn_in, moe_w.shared_w1.weight, s.shared_mid, clamp_scale=self.config.clamp_scale
+                        )
+                    else:
+                        run_linear_into(
+                            s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws
+                        )
+                        op["shared_act"]()
                     run_linear_into(
                         s.shared_mid,
                         moe_w.shared_w2,
@@ -1382,14 +1643,22 @@ class PreparedNemoChonkDecoder:
                     )
                     main_stream.wait_event(self.join_event)
                 else:
-                    self._run_mixer(op["mixer"])
-                    op["mid_step"]()
+                    if op["fused_wo_mid"] is not None:
+                        self._run_mixer(op["mixer"], fused_wo_step=op["fused_wo_mid"])
+                    else:
+                        self._run_mixer(op["mixer"])
+                        op["mid_step"]()
                     # Run shared expert before routed MoE in sequential prefill so shared_mid
                     # and ffn_in are consumed before routed_moe reuses the shared sub-phase arena.
-                    run_linear_into(
-                        s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws
-                    )
-                    op["shared_act"]()
+                    if op["fuse_shared_w1_act"]:
+                        run_bf16_gemm_clamped_relu2_into(
+                            s.ffn_in, moe_w.shared_w1.weight, s.shared_mid, clamp_scale=self.config.clamp_scale
+                        )
+                    else:
+                        run_linear_into(
+                            s.ffn_in, moe_w.shared_w1, s.shared_mid, x_fp8=s.ffn_in_q, x_sf=s.ffn_in_sf, workspace=ws
+                        )
+                        op["shared_act"]()
                     run_linear_into(
                         s.shared_mid,
                         moe_w.shared_w2,

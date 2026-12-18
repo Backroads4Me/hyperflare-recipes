@@ -135,6 +135,96 @@ __device__ __forceinline__ void store_bf16x8(__nv_bfloat16* ptr, const float (&i
     *reinterpret_cast<uint4*>(ptr) = v;
 }
 
+struct alignas(32) bf16x16_t {
+    uint64_t a, b, c, d;
+};
+
+__device__ __forceinline__ bf16x16_t ldg256_ev(const void* ptr) {
+    bf16x16_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "ld.global.nc.L1::evict_first.L2::evict_first.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];"
+        : "=l"(v.a), "=l"(v.b), "=l"(v.c), "=l"(v.d)
+        : "l"(ptr)
+    );
+#else
+    const uint4* q = reinterpret_cast<const uint4*>(ptr);
+    uint4 lo = __ldg(q);
+    uint4 hi = __ldg(q + 1);
+    uint4* dst = reinterpret_cast<uint4*>(&v);
+    dst[0] = lo;
+    dst[1] = hi;
+#endif
+    return v;
+}
+
+__device__ __forceinline__ bf16x16_t ldg256_cached(const void* ptr) {
+    bf16x16_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "ld.global.nc.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];"
+        : "=l"(v.a), "=l"(v.b), "=l"(v.c), "=l"(v.d)
+        : "l"(ptr)
+    );
+#else
+    const uint4* q = reinterpret_cast<const uint4*>(ptr);
+    uint4 lo = __ldg(q);
+    uint4 hi = __ldg(q + 1);
+    uint4* dst = reinterpret_cast<uint4*>(&v);
+    dst[0] = lo;
+    dst[1] = hi;
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void stg256_cs(void* ptr, const bf16x16_t& v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    asm volatile(
+        "st.global.cs.v4.u64 [%0], {%1,%2,%3,%4};"
+        :: "l"(ptr), "l"(v.a), "l"(v.b), "l"(v.c), "l"(v.d)
+    );
+#else
+    const uint4* src = reinterpret_cast<const uint4*>(&v);
+    uint4* dst = reinterpret_cast<uint4*>(ptr);
+    dst[0] = src[0];
+    dst[1] = src[1];
+#endif
+}
+
+__device__ __forceinline__ void unpack_bf16x16(const bf16x16_t& v, float (&out)[16]) {
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float2 f = __bfloat1622float2(p[i]);
+        out[2 * i + 0] = f.x;
+        out[2 * i + 1] = f.y;
+    }
+}
+
+__device__ __forceinline__ bf16x16_t pack_bf16x16(const float (&in)[16]) {
+    bf16x16_t v;
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&v);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        p[i] = __floats2bfloat162_rn(in[2 * i + 0], in[2 * i + 1]);
+    }
+    return v;
+}
+
+__device__ __forceinline__ bf16x16_t pack_bf16x16_and_sq(const float (&in)[16], float& sq_acc) {
+    bf16x16_t v;
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&v);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        __nv_bfloat162 b2 = __floats2bfloat162_rn(in[2 * i + 0], in[2 * i + 1]);
+        p[i] = b2;
+        float2 f = __bfloat1622float2(b2);
+        sq_acc = fmaf(f.x, f.x, sq_acc);
+        sq_acc = fmaf(f.y, f.y, sq_acc);
+    }
+    return v;
+}
+
 __device__ __forceinline__ int64_t mxfp8_sf_offset(int64_t row, int64_t group, int64_t scale_cols) {
     return (group & 3)
         + (group >> 2) * 512
@@ -509,6 +599,324 @@ wide_residual_step3_post_r12_fast_kernel(
 #endif
 }
 
+// 256-bit vectorized (16 BF16 elements per thread, VECS=1) fast kernels for H in {3072, 5632}.
+// Avoids register spills while saturating Blackwell LDG.256 / STG.256 HBM3e bandwidth.
+template <int THREADS>
+__global__ void __launch_bounds__(THREADS, (THREADS <= 192) ? 4 : 2)
+wide_residual_step3_wr_r1_fast_256_kernel(
+    const __nv_bfloat16* __restrict__ streams,
+    __nv_bfloat16* __restrict__ new_streams,
+    const __nv_bfloat16* __restrict__ update,
+    const __nv_bfloat16* __restrict__ write_logit,
+    const __nv_bfloat16* __restrict__ retention_logit,
+    const __nv_bfloat16* __restrict__ read_logit1,
+    const __nv_bfloat16* __restrict__ weight1,
+    __nv_bfloat16* __restrict__ out1,
+    int64_t streams_row_stride,
+    int64_t new_streams_row_stride,
+    int64_t update_row_stride,
+    int64_t out1_row_stride,
+    int hidden_size,
+    float eps1,
+    float max_forget
+) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const int col0 = tid << 4;
+    constexpr int NUM_WARPS = THREADS / 32;
+
+    float ws[3], ret[3], f1[3];
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        ws[s] = fast_sigmoid(__bfloat162float(__ldg(write_logit + s))) * 2.0f;
+        ret[s] = fmaf(fast_sigmoid(-__bfloat162float(__ldg(retention_logit + s))), -max_forget, 1.0f);
+        f1[s] = bf16_round(fast_sigmoid(__bfloat162float(__ldg(read_logit1 + s))));
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
+
+    const __nv_bfloat16* row_ptr = streams + row * streams_row_stride;
+    __nv_bfloat16* new_row_ptr = new_streams + row * new_streams_row_stride;
+    const __nv_bfloat16* upd_ptr = update + row * update_row_stride;
+
+    float upd[16];
+    unpack_bf16x16(ldg256_ev(upd_ptr + col0), upd);
+    float m1[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) m1[i] = 0.0f;
+
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        float x[16];
+        unpack_bf16x16(ldg256_ev(row_ptr + static_cast<int64_t>(s) * hidden_size + col0), x);
+        bf16x16_t packed;
+        __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&packed);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            __nv_bfloat162 b2 = __floats2bfloat162_rn(
+                fmaf(upd[2 * i + 0], ws[s], x[2 * i + 0] * ret[s]),
+                fmaf(upd[2 * i + 1], ws[s], x[2 * i + 1] * ret[s])
+            );
+            p[i] = b2;
+            float2 r2 = __bfloat1622float2(b2);
+            m1[2 * i + 0] = fmaf(f1[s], r2.x, m1[2 * i + 0]);
+            m1[2 * i + 1] = fmaf(f1[s], r2.y, m1[2 * i + 1]);
+        }
+        stg256_cs(new_row_ptr + static_cast<int64_t>(s) * hidden_size + col0, packed);
+    }
+
+    float sq1 = 0.0f;
+    bf16x16_t mix1_pk = pack_bf16x16_and_sq(m1, sq1);
+
+    __shared__ float s_red[NUM_WARPS];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 16);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 8);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 4);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 2);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 1);
+    if (lane == 0) s_red[warp] = sq1;
+    __syncthreads();
+
+    float total_sq = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < NUM_WARPS; ++w) total_sq += s_red[w];
+    float inv_rms = rsqrtf(total_sq / static_cast<float>(hidden_size) + eps1);
+
+    float mix1[16], wreg[16], y[16];
+    unpack_bf16x16(mix1_pk, mix1);
+    unpack_bf16x16(ldg256_cached(weight1 + col0), wreg);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) y[i] = mix1[i] * inv_rms * wreg[i];
+    stg256_cs(out1 + row * out1_row_stride + col0, pack_bf16x16(y));
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+template <int THREADS, bool HAS_READ2, bool HAS_LN1>
+__global__ void __launch_bounds__(THREADS, (THREADS <= 192) ? 4 : 2)
+wide_residual_step3_post_fast_256_kernel(
+    const __nv_bfloat16* __restrict__ streams,
+    __nv_bfloat16* __restrict__ new_streams,
+    const __nv_bfloat16* __restrict__ update,
+    const __nv_bfloat16* __restrict__ extra_update,
+    const __nv_bfloat16* __restrict__ write_logit,
+    const __nv_bfloat16* __restrict__ retention_logit,
+    const __nv_bfloat16* __restrict__ read_logit1,
+    const __nv_bfloat16* __restrict__ weight1,
+    __nv_bfloat16* __restrict__ out1,
+    const __nv_bfloat16* __restrict__ read_logit2,
+    const __nv_bfloat16* __restrict__ weight2,
+    __nv_bfloat16* __restrict__ out2,
+    const __nv_bfloat16* __restrict__ ln1_weight,
+    const __nv_bfloat16* __restrict__ ln1_bias,
+    __nv_bfloat16* __restrict__ ln1_out,
+    int64_t streams_row_stride,
+    int64_t new_streams_row_stride,
+    int64_t update_row_stride,
+    int64_t extra_update_row_stride,
+    int64_t out1_row_stride,
+    int64_t out2_row_stride,
+    int64_t ln1_out_row_stride,
+    int hidden_size,
+    float eps1,
+    float eps2,
+    float ln1_eps,
+    float max_forget
+) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const int col0 = tid << 4;
+    constexpr int NUM_WARPS = THREADS / 32;
+
+    float ws[3], ret[3], f1[3], f2[3];
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        ws[s] = fast_sigmoid(__bfloat162float(__ldg(write_logit + s))) * 2.0f;
+        ret[s] = fmaf(fast_sigmoid(-__bfloat162float(__ldg(retention_logit + s))), -max_forget, 1.0f);
+        f1[s] = bf16_round(fast_sigmoid(__bfloat162float(__ldg(read_logit1 + s))));
+        if constexpr (HAS_READ2) {
+            f2[s] = bf16_round(fast_sigmoid(__bfloat162float(__ldg(read_logit2 + s))));
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
+
+    const __nv_bfloat16* row_ptr = streams + row * streams_row_stride;
+    __nv_bfloat16* new_row_ptr = new_streams + row * new_streams_row_stride;
+    const __nv_bfloat16* upd_ptr = update + row * update_row_stride;
+
+    float upd[16];
+    unpack_bf16x16(ldg256_ev(upd_ptr + col0), upd);
+    if (extra_update != nullptr) {
+        float ext[16];
+        unpack_bf16x16(ldg256_ev(extra_update + row * extra_update_row_stride + col0), ext);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) upd[i] += ext[i];
+    }
+
+    float m1[16];
+    float m2[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        m1[i] = 0.0f;
+        if constexpr (HAS_READ2) m2[i] = 0.0f;
+    }
+
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        float x[16];
+        unpack_bf16x16(ldg256_ev(row_ptr + static_cast<int64_t>(s) * hidden_size + col0), x);
+        bf16x16_t packed;
+        __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&packed);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            __nv_bfloat162 b2 = __floats2bfloat162_rn(
+                fmaf(upd[2 * i + 0], ws[s], x[2 * i + 0] * ret[s]),
+                fmaf(upd[2 * i + 1], ws[s], x[2 * i + 1] * ret[s])
+            );
+            p[i] = b2;
+            float2 r2 = __bfloat1622float2(b2);
+            m1[2 * i + 0] = fmaf(f1[s], r2.x, m1[2 * i + 0]);
+            m1[2 * i + 1] = fmaf(f1[s], r2.y, m1[2 * i + 1]);
+            if constexpr (HAS_READ2) {
+                m2[2 * i + 0] = fmaf(f2[s], r2.x, m2[2 * i + 0]);
+                m2[2 * i + 1] = fmaf(f2[s], r2.y, m2[2 * i + 1]);
+            }
+        }
+        stg256_cs(new_row_ptr + static_cast<int64_t>(s) * hidden_size + col0, packed);
+    }
+
+    float sq1 = 0.0f;
+    float sq2 = 0.0f;
+    bf16x16_t mix1_pk = pack_bf16x16_and_sq(m1, sq1);
+    bf16x16_t mix2_pk;
+    if constexpr (HAS_READ2) {
+        mix2_pk = pack_bf16x16_and_sq(m2, sq2);
+    }
+
+    __shared__ float s_red[HAS_LN1 ? 4 * NUM_WARPS : (HAS_READ2 ? 2 * NUM_WARPS : NUM_WARPS)];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 16);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 8);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 4);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 2);
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, 1);
+    if constexpr (HAS_READ2) {
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 16);
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 8);
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 4);
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 2);
+        sq2 += __shfl_xor_sync(0xffffffffu, sq2, 1);
+    }
+    if (lane == 0) {
+        s_red[warp] = sq1;
+        if constexpr (HAS_READ2) s_red[NUM_WARPS + warp] = sq2;
+    }
+    __syncthreads();
+
+    float total_sq1 = 0.0f;
+    float total_sq2 = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < NUM_WARPS; ++w) {
+        total_sq1 += s_red[w];
+        if constexpr (HAS_READ2) total_sq2 += s_red[NUM_WARPS + w];
+    }
+    const float inv_h = 1.0f / static_cast<float>(hidden_size);
+    const float inv_rms1 = rsqrtf(total_sq1 * inv_h + eps1);
+
+    // Emit out2 first so mix2_pk dies before ln1 reductions begin (eliminates register spills).
+    if constexpr (HAS_READ2) {
+        const float inv_rms2 = rsqrtf(total_sq2 * inv_h + eps2);
+        float mix2[16], w2_reg[16], y2[16];
+        unpack_bf16x16(mix2_pk, mix2);
+        unpack_bf16x16(ldg256_cached(weight2 + col0), w2_reg);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) y2[i] = mix2[i] * inv_rms2 * w2_reg[i];
+        stg256_cs(out2 + row * out2_row_stride + col0, pack_bf16x16(y2));
+    }
+
+    float mix1[16], w1_reg[16];
+    unpack_bf16x16(mix1_pk, mix1);
+    unpack_bf16x16(ldg256_cached(weight1 + col0), w1_reg);
+    bf16x16_t n1_pk;
+    __nv_bfloat162* p1 = reinterpret_cast<__nv_bfloat162*>(&n1_pk);
+    float l_sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        __nv_bfloat162 b2 = __floats2bfloat162_rn(
+            mix1[2 * i + 0] * inv_rms1 * w1_reg[2 * i + 0],
+            mix1[2 * i + 1] * inv_rms1 * w1_reg[2 * i + 1]
+        );
+        p1[i] = b2;
+        if constexpr (HAS_LN1) {
+            float2 r2 = __bfloat1622float2(b2);
+            l_sum += r2.x + r2.y;
+        }
+    }
+    stg256_cs(out1 + row * out1_row_stride + col0, n1_pk);
+
+    if constexpr (HAS_LN1) {
+        l_sum += __shfl_xor_sync(0xffffffffu, l_sum, 16);
+        l_sum += __shfl_xor_sync(0xffffffffu, l_sum, 8);
+        l_sum += __shfl_xor_sync(0xffffffffu, l_sum, 4);
+        l_sum += __shfl_xor_sync(0xffffffffu, l_sum, 2);
+        l_sum += __shfl_xor_sync(0xffffffffu, l_sum, 1);
+        if (lane == 0) s_red[2 * NUM_WARPS + warp] = l_sum;
+        __syncthreads();
+        float total_mean = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NUM_WARPS; ++w) total_mean += s_red[2 * NUM_WARPS + w];
+        const float mean = total_mean * inv_h;
+
+        float n1_f[16];
+        unpack_bf16x16(n1_pk, n1_f);
+        float l_var = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float c = n1_f[i] - mean;
+            l_var = fmaf(c, c, l_var);
+        }
+        l_var += __shfl_xor_sync(0xffffffffu, l_var, 16);
+        l_var += __shfl_xor_sync(0xffffffffu, l_var, 8);
+        l_var += __shfl_xor_sync(0xffffffffu, l_var, 4);
+        l_var += __shfl_xor_sync(0xffffffffu, l_var, 2);
+        l_var += __shfl_xor_sync(0xffffffffu, l_var, 1);
+        if (lane == 0) s_red[3 * NUM_WARPS + warp] = l_var;
+        __syncthreads();
+        float total_var = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NUM_WARPS; ++w) total_var += s_red[3 * NUM_WARPS + w];
+        const float inv_std = rsqrtf(total_var * inv_h + ln1_eps);
+
+        float lw[16], lb[16], ln_y[16];
+        unpack_bf16x16(ldg256_cached(ln1_weight + col0), lw);
+        if (ln1_bias != nullptr) {
+            unpack_bf16x16(ldg256_cached(ln1_bias + col0), lb);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) lb[i] = 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            ln_y[i] = fmaf((n1_f[i] - mean) * inv_std, lw[i], lb[i]);
+        }
+        stg256_cs(ln1_out + row * ln1_out_row_stride + col0, pack_bf16x16(ln_y));
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
 template <int VECS, bool HAS_READ2, bool HAS_LN1, bool INIT_EMB>
 __global__ void wide_residual_step3_bf16_kernel(
     const __nv_bfloat16* __restrict__ streams,
@@ -700,9 +1108,43 @@ __global__ void wide_residual_step3_bf16_kernel(
         total_sq1 = block_reduce_sum_1sync(sq1, s_red, num_warps);
     }
 
+    // Emit out2 before READ1+LN1 so mix2_pk dies before LN1 reductions begin.
+    if constexpr (HAS_READ2) {
+        float inv_rms2 = rsqrtf(total_sq2 * inv_h + eps2);
+        #pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+            const int vec_idx = tid + v * bdim;
+            const int col0 = vec_idx << 3;
+            if (vec_idx < n_vecs) {
+                float m2[8], w2_reg[8];
+                unpack_bf16x8(mix2_pk[v], m2);
+                load_bf16x8(weight2 + col0, w2_reg);
+                uint4 packed;
+                __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&packed);
+                float n2[8];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __nv_bfloat162 b2 = __floats2bfloat162_rn(
+                        m2[2 * i + 0] * inv_rms2 * w2_reg[2 * i + 0],
+                        m2[2 * i + 1] * inv_rms2 * w2_reg[2 * i + 1]
+                    );
+                    p[i] = b2;
+                    float2 r2 = __bfloat1622float2(b2);
+                    n2[2 * i + 0] = r2.x;
+                    n2[2 * i + 1] = r2.y;
+                }
+                if (flags & FLAG_STORE2) {
+                    *reinterpret_cast<uint4*>(out2 + row * out2_row_stride + col0) = packed;
+                }
+                if (flags & FLAG_QUANT2) {
+                    quantize_mxfp8_vec8(n2, q2, scale2, row, col0, hidden_size, scale_cols);
+                }
+            }
+        }
+    }
+
     if (flags & FLAG_READ1) {
         float inv_rms1 = rsqrtf(total_sq1 * inv_h + eps1);
-        uint4 n1_pk[HAS_LN1 ? VECS : 1];
         float l_sum = 0.0f;
         #pragma unroll
         for (int v = 0; v < VECS; ++v) {
@@ -733,7 +1175,8 @@ __global__ void wide_residual_step3_bf16_kernel(
                     quantize_mxfp8_vec8(tmp_n1, q1, scale1, row, col0, hidden_size, scale_cols);
                 }
                 if constexpr (HAS_LN1) {
-                    n1_pk[v] = packed;
+                    // Reuse mix1_pk in-place instead of allocating a third live register array.
+                    mix1_pk[v] = packed;
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) l_sum += tmp_n1[i];
                 }
@@ -741,15 +1184,15 @@ __global__ void wide_residual_step3_bf16_kernel(
         }
 
         if constexpr (HAS_LN1) {
-            __syncthreads();
-            float mean = block_reduce_sum_1sync(l_sum, s_red, num_warps) * inv_h;
+            __shared__ float s_red_ln[64];
+            float mean = block_reduce_sum_1sync(l_sum, s_red_ln, num_warps) * inv_h;
             float l_var = 0.0f;
             #pragma unroll
             for (int v = 0; v < VECS; ++v) {
                 const int vec_idx = tid + v * bdim;
                 if (vec_idx < n_vecs) {
                     float tmp[8];
-                    unpack_bf16x8(n1_pk[v], tmp);
+                    unpack_bf16x8(mix1_pk[v], tmp);
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         float c = tmp[i] - mean;
@@ -757,15 +1200,14 @@ __global__ void wide_residual_step3_bf16_kernel(
                     }
                 }
             }
-            __syncthreads();
-            float inv_std = rsqrtf(block_reduce_sum_1sync(l_var, s_red, num_warps) * inv_h + ln1_eps);
+            float inv_std = rsqrtf(block_reduce_sum_1sync(l_var, s_red_ln + 32, num_warps) * inv_h + ln1_eps);
             #pragma unroll
             for (int v = 0; v < VECS; ++v) {
                 const int vec_idx = tid + v * bdim;
                 const int col0 = vec_idx << 3;
                 if (vec_idx < n_vecs) {
                     float tmp[8], lw[8], lb[8];
-                    unpack_bf16x8(n1_pk[v], tmp);
+                    unpack_bf16x8(mix1_pk[v], tmp);
                     load_bf16x8(ln1_weight + col0, lw);
                     if (flags & FLAG_LN1_BIAS) {
                         load_bf16x8(ln1_bias + col0, lb);
@@ -793,40 +1235,6 @@ __global__ void wide_residual_step3_bf16_kernel(
                     if (flags & FLAG_QUANT_LN1) {
                         quantize_mxfp8_vec8(ln_y, ln1_q, ln1_scale, row, col0, hidden_size, scale_cols);
                     }
-                }
-            }
-        }
-    }
-
-    if constexpr (HAS_READ2) {
-        float inv_rms2 = rsqrtf(total_sq2 * inv_h + eps2);
-        #pragma unroll
-        for (int v = 0; v < VECS; ++v) {
-            const int vec_idx = tid + v * bdim;
-            const int col0 = vec_idx << 3;
-            if (vec_idx < n_vecs) {
-                float m2[8], w2_reg[8];
-                unpack_bf16x8(mix2_pk[v], m2);
-                load_bf16x8(weight2 + col0, w2_reg);
-                uint4 packed;
-                __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&packed);
-                float n2[8];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    __nv_bfloat162 b2 = __floats2bfloat162_rn(
-                        m2[2 * i + 0] * inv_rms2 * w2_reg[2 * i + 0],
-                        m2[2 * i + 1] * inv_rms2 * w2_reg[2 * i + 1]
-                    );
-                    p[i] = b2;
-                    float2 r2 = __bfloat1622float2(b2);
-                    n2[2 * i + 0] = r2.x;
-                    n2[2 * i + 1] = r2.y;
-                }
-                if (flags & FLAG_STORE2) {
-                    *reinterpret_cast<uint4*>(out2 + row * out2_row_stride + col0) = packed;
-                }
-                if (flags & FLAG_QUANT2) {
-                    quantize_mxfp8_vec8(n2, q2, scale2, row, col0, hidden_size, scale_cols);
                 }
             }
         }
@@ -972,6 +1380,8 @@ void launch_wide_residual_step3_bf16(
 
     // Specialized zero-branch fast path for the common single-write + single-BF16-read boundary.
     constexpr uint32_t FAST_WR_R1_MASK = FLAG_WRITE | FLAG_READ1 | FLAG_STORE1;
+    auto is_aligned_32 = [](int64_t ptr) -> bool { return (ptr & 31) == 0; };
+    auto stride_aligned_16 = [](int64_t s) -> bool { return (s & 15) == 0; };
     if (!init_emb && flags == FAST_WR_R1_MASK && (hidden_size == 3072 || hidden_size == 5632)) {
         cudaLaunchConfig_t fcfg = {};
         fcfg.gridDim = dim3(static_cast<unsigned int>(grid_rows));
@@ -979,6 +1389,35 @@ void launch_wide_residual_step3_bf16(
         fcfg.stream = stream;
         fcfg.attrs = attr;
         fcfg.numAttrs = 1;
+        bool use_256 = (num_tokens > 32)
+            && is_aligned_32(streams_ptr) && is_aligned_32(new_streams_ptr)
+            && is_aligned_32(update_ptr) && is_aligned_32(weight1_ptr) && is_aligned_32(out1_ptr)
+            && stride_aligned_16(streams_row_stride) && stride_aligned_16(new_streams_row_stride)
+            && stride_aligned_16(update_row_stride) && stride_aligned_16(out1_row_stride);
+        if (use_256) {
+            auto launch_fast_256 = [&](auto th_tag) {
+                constexpr int TH = decltype(th_tag)::value;
+                fcfg.blockDim = dim3(TH);
+                cudaError_t err = cudaLaunchKernelEx(
+                    &fcfg,
+                    wide_residual_step3_wr_r1_fast_256_kernel<TH>,
+                    reinterpret_cast<const __nv_bfloat16*>(streams_ptr),
+                    reinterpret_cast<__nv_bfloat16*>(new_streams_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(update_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(write_logit_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(retention_logit_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(read_logit1_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(weight1_ptr),
+                    reinterpret_cast<__nv_bfloat16*>(out1_ptr),
+                    streams_row_stride, new_streams_row_stride, update_row_stride, out1_row_stride,
+                    hidden_size, static_cast<float>(eps1), static_cast<float>(max_forget)
+                );
+                TORCH_CHECK(err == cudaSuccess, "wide_residual_step3_wr_r1_fast_256_kernel launch failed: ", cudaGetErrorString(err));
+            };
+            if (hidden_size == 3072) launch_fast_256(std::integral_constant<int, 192>{});
+            else launch_fast_256(std::integral_constant<int, 352>{});
+            return;
+        }
         auto launch_fast = [&](auto th_tag, auto v_tag) {
             constexpr int TH = decltype(th_tag)::value;
             constexpr int V = decltype(v_tag)::value;
@@ -1009,7 +1448,80 @@ void launch_wide_residual_step3_bf16(
         return;
     }
 
-    // Specialized zero-branch fast path for MoE post-step (write + extra_update + BF16 read1 [+ read2]).
+    // Specialized zero-branch fast path for BF16 post-step / attention-entry boundaries
+    // (write [+ extra_update] + BF16 read1 [+ read2] [+ ln1]).
+    constexpr uint32_t PURE_BF16_ALLOWED = FLAG_WRITE | FLAG_EXTRA_UPD | FLAG_READ1 | FLAG_STORE1
+        | FLAG_READ2 | FLAG_STORE2 | FLAG_HAS_LN1 | FLAG_STORE_LN1 | FLAG_LN1_BIAS;
+    constexpr uint32_t REQUIRED_BF16_CORE = FLAG_WRITE | FLAG_READ1 | FLAG_STORE1;
+    bool pure_bf16_post = !init_emb
+        && (hidden_size == 3072 || hidden_size == 5632)
+        && ((flags & ~PURE_BF16_ALLOWED) == 0)
+        && ((flags & REQUIRED_BF16_CORE) == REQUIRED_BF16_CORE)
+        && (((flags & FLAG_READ2) != 0) == ((flags & FLAG_STORE2) != 0))
+        && (((flags & FLAG_HAS_LN1) != 0) == ((flags & FLAG_STORE_LN1) != 0));
+    if (pure_bf16_post) {
+        bool has_extra = (flags & FLAG_EXTRA_UPD) != 0;
+        bool has_ln1_bias = (flags & FLAG_LN1_BIAS) != 0;
+        bool aligned_256 = is_aligned_32(streams_ptr) && is_aligned_32(new_streams_ptr)
+            && is_aligned_32(update_ptr) && is_aligned_32(weight1_ptr) && is_aligned_32(out1_ptr)
+            && stride_aligned_16(streams_row_stride) && stride_aligned_16(new_streams_row_stride)
+            && stride_aligned_16(update_row_stride) && stride_aligned_16(out1_row_stride)
+            && (!has_extra || (is_aligned_32(extra_update_ptr) && stride_aligned_16(extra_update_row_stride)))
+            && (!has_r2 || (is_aligned_32(weight2_ptr) && is_aligned_32(out2_ptr) && stride_aligned_16(out2_row_stride)))
+            && (!has_ln1 || (is_aligned_32(ln1_weight_ptr) && is_aligned_32(ln1_out_ptr) && stride_aligned_16(ln1_out_row_stride)))
+            && (!has_ln1_bias || is_aligned_32(ln1_bias_ptr));
+        if (aligned_256 && has_ln1) {
+            cudaLaunchConfig_t fcfg = {};
+            fcfg.gridDim = dim3(static_cast<unsigned int>(grid_rows));
+            fcfg.dynamicSmemBytes = 0;
+            fcfg.stream = stream;
+            fcfg.attrs = attr;
+            fcfg.numAttrs = 1;
+            auto launch_256 = [&](auto th_tag, auto r2_tag, auto ln1_tag) {
+                constexpr int TH = decltype(th_tag)::value;
+                constexpr bool R2 = decltype(r2_tag)::value;
+                constexpr bool LN1 = decltype(ln1_tag)::value;
+                fcfg.blockDim = dim3(TH);
+                cudaError_t err = cudaLaunchKernelEx(
+                    &fcfg,
+                    wide_residual_step3_post_fast_256_kernel<TH, R2, LN1>,
+                    reinterpret_cast<const __nv_bfloat16*>(streams_ptr),
+                    reinterpret_cast<__nv_bfloat16*>(new_streams_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(update_ptr),
+                    has_extra ? reinterpret_cast<const __nv_bfloat16*>(extra_update_ptr) : nullptr,
+                    reinterpret_cast<const __nv_bfloat16*>(write_logit_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(retention_logit_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(read_logit1_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(weight1_ptr),
+                    reinterpret_cast<__nv_bfloat16*>(out1_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(read_logit2_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(weight2_ptr),
+                    reinterpret_cast<__nv_bfloat16*>(out2_ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(ln1_weight_ptr),
+                    has_ln1_bias ? reinterpret_cast<const __nv_bfloat16*>(ln1_bias_ptr) : nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(ln1_out_ptr),
+                    streams_row_stride, new_streams_row_stride, update_row_stride, extra_update_row_stride,
+                    out1_row_stride, out2_row_stride, ln1_out_row_stride,
+                    hidden_size,
+                    static_cast<float>(eps1), static_cast<float>(eps2), static_cast<float>(ln1_eps),
+                    static_cast<float>(max_forget)
+                );
+                TORCH_CHECK(err == cudaSuccess, "wide_residual_step3_post_fast_256_kernel launch failed: ", cudaGetErrorString(err));
+            };
+            auto dispatch_flags = [&](auto th_tag) {
+                if (has_r2) {
+                    launch_256(th_tag, std::true_type{}, std::true_type{});
+                } else {
+                    launch_256(th_tag, std::false_type{}, std::true_type{});
+                }
+            };
+            if (hidden_size == 3072) dispatch_flags(std::integral_constant<int, 192>{});
+            else dispatch_flags(std::integral_constant<int, 352>{});
+            return;
+        }
+    }
+
+    // Specialized zero-branch 128-bit fast path for decode MoE post-step (write + extra_update + BF16 read1 [+ read2]).
     constexpr uint32_t FAST_POST_R1_MASK = FLAG_WRITE | FLAG_EXTRA_UPD | FLAG_READ1 | FLAG_STORE1;
     constexpr uint32_t FAST_POST_R12_MASK = FAST_POST_R1_MASK | FLAG_READ2 | FLAG_STORE2;
     if (!init_emb && (flags == FAST_POST_R1_MASK || flags == FAST_POST_R12_MASK) && (hidden_size == 3072 || hidden_size == 5632)) {

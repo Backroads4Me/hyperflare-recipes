@@ -276,8 +276,9 @@ class NemoChonkScratchArena:
 
             # Sub-phase U2: Sparse MQA + DSA indexer (mutually exclusive with GDP)
             arena.reset(sub_mark)
+            mqa_packed_cols = ((q_dim + 512 + 128 + config.dsa_n_heads + 15) // 16) * 16
             mqa_qkv_packed: torch.Tensor | None = (
-                arena.alloc((p_rows, q_dim + 512 + 128 + config.dsa_n_heads), torch.bfloat16)
+                arena.alloc((p_rows, mqa_packed_cols), torch.bfloat16)
                 if not mxfp8
                 else None
             )
@@ -736,8 +737,9 @@ class NemoChonkScratchArena:
         out["gdp_beta_u"] = arena.alloc((b, s, 3, config.gdp_n_v_heads), torch.bfloat16)
         out["gdp_raw_out"] = arena.alloc((b, s, config.gdp_n_v_heads, 64), torch.bfloat16)
         out["gdp_norm_out"] = arena.alloc((rows, gate_dim), torch.bfloat16)
+        mqa_packed_cols = ((q_dim + 512 + 128 + config.dsa_n_heads + 15) // 16) * 16
         out["mqa_qkv_packed"] = (
-            arena.alloc((rows, q_dim + 512 + 128 + config.dsa_n_heads), torch.bfloat16)
+            arena.alloc((rows, mqa_packed_cols), torch.bfloat16)
             if not mxfp8
             else None
         )

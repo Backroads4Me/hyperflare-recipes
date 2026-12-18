@@ -46,6 +46,18 @@ def _measure_us(fn, *, warmup: int = 3, iters: int = 12) -> float:
 
 
 @lru_cache(maxsize=8)
+def _ws_bf16_runner(device_index: int):
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return gemm_base._cute_dsl_warp_splitk_bf16_gemm_runner(major * 10 + minor, False)
+
+
+@lru_cache(maxsize=8)
+def _direct_bf16_runner(device_index: int):
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return gemm_base._cute_dsl_direct_bf16_gemm_runner(major * 10 + minor, False)
+
+
+@lru_cache(maxsize=8)
 def _ll_mxfp8_runner(device_index: int):
     major, minor = torch.cuda.get_device_capability(device_index)
     return gemm_base._cutedsl_low_latency_blockscaled_gemm_runner(major * 10 + minor, True)
@@ -58,6 +70,7 @@ def _cd_mxfp8_runner(device_index: int):
 
 
 _BF16_BACKEND_CACHE: dict[tuple[int, int, int, int, torch.dtype], str] = {}
+_BF16_SM103_PLAN_CACHE: dict[tuple[int, int, int, int], tuple[str, object] | None] = {}
 _MXFP8_LL_TACTIC_CACHE: dict[tuple[int, int, int, int], object] = {}
 _MXFP8_CD_TACTIC_CACHE: dict[tuple[int, int, int, int], object] = {}
 
@@ -65,8 +78,94 @@ _MXFP8_CD_TACTIC_CACHE: dict[tuple[int, int, int, int], object] = {}
 def clear_dispatch_caches() -> None:
     """Clear cached backend/tactic selections (for tests)."""
     _BF16_BACKEND_CACHE.clear()
+    _BF16_SM103_PLAN_CACHE.clear()
     _MXFP8_LL_TACTIC_CACHE.clear()
     _MXFP8_CD_TACTIC_CACHE.clear()
+
+
+def _select_sm103_low_m_bf16_plan(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    workspace: torch.Tensor | None,
+) -> tuple[str, object] | None:
+    """Select an SM100/SM103 cold-HBM-optimal CuTe-DSL sub-runner and tactic for ``1 <= rows <= 8``.
+
+    Eliminates 152-SM wave quantization caused by FlashInfer's default ``tile_n = 32`` /
+    ``target_residency = 2`` heuristic on ``N in {3072, 4608, 5632, 7168}`` by dispatching
+    ``warp_splitk`` with ``select_sm103_tactic`` (3 CTAs/SM residency on ``tile_n = 16``) and
+    using ``direct`` for large-N ``M = 1`` projections (``N >= 16384``).
+    """
+    rows, k = int(x.shape[0]), int(x.shape[1])
+    n = int(weight.shape[0])
+    if (
+        not (1 <= rows <= 8)
+        or out.dtype != torch.bfloat16
+        or workspace is None
+        or not workspace.is_contiguous()
+        or workspace.nbytes < gemm_base.DEFAULT_WORKSPACE_SIZE
+        or k % 128 != 0
+        or n % 16 != 0
+    ):
+        return None
+    dev_idx = x.device.index or 0
+    key = (rows, n, k, dev_idx)
+    if key in _BF16_SM103_PLAN_CACHE:
+        return _BF16_SM103_PLAN_CACHE[key]
+
+    major, _ = torch.cuda.get_device_capability(dev_idx)
+    if major < 10:
+        _BF16_SM103_PLAN_CACHE[key] = None
+        return None
+
+    w_t = weight.T
+    inputs = [x, w_t, None, True, out, workspace]
+
+    # For large-N M=1 GEMVs (e.g. GDP in_proj N=18528/30880, Dense w1 N=22528), direct beats warp_splitk.
+    if rows == 1 and n >= 16384:
+        try:
+            runner = _direct_bf16_runner(dev_idx)
+            if not hasattr(runner, "supports_inputs") or runner.supports_inputs(inputs):
+                valid = set(runner.get_valid_tactics(inputs, None))
+                for cand in ((64, 1, 1), (96, 4, 1), (32, 2, 1), -1):
+                    if cand == -1 or cand in valid:
+                        plan = ("direct", cand)
+                        if not torch.cuda.is_current_stream_capturing():
+                            _BF16_SM103_PLAN_CACHE[key] = plan
+                        return plan
+        except Exception:
+            pass
+
+    # For K <= 16384, warp_splitk with SM103 multi-wave tactic eliminates tail waves on 152 SMs.
+    if k <= 16384:
+        try:
+            from hyperflare_recipes.components.sm103_fused_epilogue_gemm import (
+                select_sm103_tactic,
+            )
+
+            tac = select_sm103_tactic(rows, n, k, device_index=dev_idx)
+            t_tuple = (
+                tac.output_tile,
+                tac.token_tile,
+                tac.k_tile,
+                tac.stages,
+                tac.b_loader_warps,
+            )
+            runner = _ws_bf16_runner(dev_idx)
+            if not hasattr(runner, "supports_inputs") or runner.supports_inputs(inputs):
+                valid = set(runner.get_valid_tactics(inputs, None))
+                chosen = t_tuple if t_tuple in valid else -1
+                if chosen != -1:
+                    plan = ("warp_splitk", chosen)
+                    if not torch.cuda.is_current_stream_capturing():
+                        _BF16_SM103_PLAN_CACHE[key] = plan
+                    return plan
+        except Exception:
+            pass
+
+    if not torch.cuda.is_current_stream_capturing():
+        _BF16_SM103_PLAN_CACHE[key] = None
+    return None
 
 
 def _select_bf16_backend(
@@ -298,6 +397,13 @@ def run_bf16_linear_into(
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         torch.matmul(x, weight.T, out=out)
         return
+    plan = _select_sm103_low_m_bf16_plan(x, weight, out, workspace)
+    if plan is not None:
+        runner_kind, tactic = plan
+        dev_idx = x.device.index or 0
+        runner = _direct_bf16_runner(dev_idx) if runner_kind == "direct" else _ws_bf16_runner(dev_idx)
+        runner(inputs=[x, weight.T, None, True, out, workspace], tactic=tactic)
+        return
     backend = _select_bf16_backend(x, weight, out, workspace)
     if backend in ("cute-dsl", "tgv"):
         mm_bf16(
@@ -446,7 +552,10 @@ class PreparedMxfp8DraftHead:
         self.dim = int(dim)
         self.device = device
         self._workspace = workspace
-        self._cd_runner = _cd_mxfp8_runner(device.index or 0)
+        dev_idx = device.index or 0
+        self._cd_runner = _cd_mxfp8_runner(dev_idx)
+        self._ll_runner = _ll_mxfp8_runner(dev_idx) if self.batch <= 8 else None
+        self._ll_tactic: object | None = None
 
         pad_m, pad_c = swizzled_mxfp8_scale_shape(self.batch, self.dim)
         self._pad_m = pad_m
@@ -470,18 +579,27 @@ class PreparedMxfp8DraftHead:
         dummy_out = torch.empty(
             (self.batch, int(draft_weight.weight.shape[0])), dtype=torch.bfloat16, device=device
         )
-        self._cd_runner(
-            inputs=[
-                self._x_q,
-                self.draft_weight.weight.T,
-                self._x_sf,
-                self.draft_weight.scale,
-                torch.bfloat16,
-                dummy_out,
-                self._workspace,
-            ],
-            tactic=-1,
-        )
+        warm_inputs = [
+            self._x_q,
+            self.draft_weight.weight.T,
+            self._x_sf,
+            self.draft_weight.scale,
+            torch.bfloat16,
+            dummy_out,
+            self._workspace,
+        ]
+        if self._ll_runner is not None:
+            try:
+                valid = set(self._ll_runner.get_valid_tactics(warm_inputs, None))
+                for cand in ((128, 6, 1, 4), (128, 4, 1, 4), (128, 5, 1, 4)):
+                    if cand in valid:
+                        self._ll_runner(inputs=warm_inputs, tactic=cand)
+                        self._ll_tactic = cand
+                        break
+            except Exception:
+                self._ll_tactic = None
+        if self._ll_tactic is None:
+            self._cd_runner(inputs=warm_inputs, tactic=-1)
         del dummy_x, dummy_out
 
     def run_into(self, h_normed: torch.Tensor, out_bf16: torch.Tensor) -> torch.Tensor:
@@ -494,16 +612,17 @@ class PreparedMxfp8DraftHead:
             num_warps=self._num_warps,
             **self._quant_opts,
         )
-        self._cd_runner(
-            inputs=[
-                self._x_q,
-                self.draft_weight.weight.T,
-                self._x_sf,
-                self.draft_weight.scale,
-                torch.bfloat16,
-                out_bf16,
-                self._workspace,
-            ],
-            tactic=-1,
-        )
+        inputs = [
+            self._x_q,
+            self.draft_weight.weight.T,
+            self._x_sf,
+            self.draft_weight.scale,
+            torch.bfloat16,
+            out_bf16,
+            self._workspace,
+        ]
+        if self._ll_runner is not None and self._ll_tactic is not None:
+            self._ll_runner(inputs=inputs, tactic=self._ll_tactic)
+        else:
+            self._cd_runner(inputs=inputs, tactic=-1)
         return out_bf16

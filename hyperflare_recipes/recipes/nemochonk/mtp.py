@@ -357,7 +357,9 @@ class PreparedNemoChonkMtp:
         self._shared_w1_mxfp8 = False
         if not cache_only:
             use_packed_qkv = (
-                attn_w.wqkv_idx_wk is not None and decoder_scratch.mqa_qkv_packed is not None
+                attn_w.wqkv_idx_wk is not None
+                and decoder_scratch.mqa_qkv_packed is not None
+                and int(decoder_scratch.mqa_qkv_packed.shape[1]) == int(attn_w.wqkv_idx_wk.weight.shape[0])
             )
             self._use_packed_qkv = use_packed_qkv
             if use_packed_qkv:
@@ -366,7 +368,9 @@ class PreparedNemoChonkMtp:
                 k_view = decoder_scratch.mqa_qkv_packed[:, q_dim : q_dim + 256]
                 v_view = decoder_scratch.mqa_qkv_packed[:, q_dim + 256 : q_dim + 512]
                 idx_k_raw = decoder_scratch.mqa_qkv_packed[:, q_dim + 512 : q_dim + 512 + 128]
-                idx_w_raw = decoder_scratch.mqa_qkv_packed[:, q_dim + 512 + 128 :]
+                idx_w_raw = decoder_scratch.mqa_qkv_packed[
+                    :, q_dim + 512 + 128 : q_dim + 512 + 128 + cfg.mtp_dsa_n_heads
+                ]
             else:
                 q_view = decoder_scratch.mqa_qkv[:, :q_dim].view(rows, cfg.n_heads, 256)
                 k_view = decoder_scratch.mqa_qkv[:, q_dim : q_dim + 256]
@@ -503,6 +507,30 @@ class PreparedNemoChonkMtp:
                     **self._ffn_opts,
                 )
 
+            self._fuse_shared_w1_act = False
+            if (
+                not moe_w.shared_w1.is_mxfp8
+                and not moe_w.shared_w2.is_mxfp8
+                and 1 <= rows <= 8
+                and decoder_scratch.ffn_in.dtype == torch.bfloat16
+            ):
+                from hyperflare_recipes.components.sm103_fused_epilogue_gemm import (
+                    can_use_fused_clamped_relu2_gemm,
+                    warmup_bf16_gemm_clamped_relu2,
+                )
+
+                inter_n, in_k = int(moe_w.shared_w1.weight.shape[0]), int(moe_w.shared_w1.weight.shape[1])
+                dev_idx = decoder_scratch.ffn_in.device.index or 0
+                major, _ = torch.cuda.get_device_capability(dev_idx)
+                if major >= 10 and can_use_fused_clamped_relu2_gemm(rows, inter_n, in_k):
+                    warmup_bf16_gemm_clamped_relu2(
+                        rows,
+                        inter_n,
+                        in_k,
+                        device_index=dev_idx,
+                        clamp_scale=cfg.clamp_scale,
+                    )
+                    self._fuse_shared_w1_act = True
             self.shared_act = PreparedClampedReLU2(
                 decoder_scratch.shared_mid,
                 clamp_scale=cfg.clamp_scale,
@@ -680,15 +708,27 @@ class PreparedNemoChonkMtp:
             routed_src = ds.shortcut_in if self.shortcut_norm is not None else ds.ffn_in
             self.routed_moe(routed_src, workspace=ws)
 
-        run_linear_into(
-            ds.ffn_in,
-            moe_w.shared_w1,
-            ds.shared_mid,
-            x_fp8=ds.ffn_in_q if self._shared_w1_mxfp8 else None,
-            x_sf=ds.ffn_in_sf if self._shared_w1_mxfp8 else None,
-            workspace=ws,
-        )
-        self.shared_act()
+        if self._fuse_shared_w1_act:
+            from hyperflare_recipes.components.sm103_fused_epilogue_gemm import (
+                run_bf16_gemm_clamped_relu2_into,
+            )
+
+            run_bf16_gemm_clamped_relu2_into(
+                ds.ffn_in,
+                moe_w.shared_w1.weight,
+                ds.shared_mid,
+                clamp_scale=self.config.clamp_scale,
+            )
+        else:
+            run_linear_into(
+                ds.ffn_in,
+                moe_w.shared_w1,
+                ds.shared_mid,
+                x_fp8=ds.ffn_in_q if self._shared_w1_mxfp8 else None,
+                x_sf=ds.ffn_in_sf if self._shared_w1_mxfp8 else None,
+                workspace=ws,
+            )
+            self.shared_act()
         run_linear_into(
             ds.shared_mid,
             moe_w.shared_w2,
