@@ -115,6 +115,17 @@ documentation.
     CLI flags ([CLI design](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md)).
     Test variables (such as `FLARE_RUN_CUDA_TESTS`) must not alter code under
     test.
+  - Cooperative kernels must be clamp-safe under
+    `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS` (deriving worker or
+    producer-consumer splits from `gridDim`/`tl.num_programs` rather than
+    compile-time CTA counts, recording only their true minimum SM floor in
+    `min_compute_sms`, and testing the same compiled kernel across reduced launch
+    grids) so cores exported on larger SKUs load cleanly on smaller-SM SKUs and
+    CUDA Green Context partitions. Use `declare_cooperative_grid_policy` or
+    `record_cooperative_kernel_capture` from
+    `ignition.runtime_patches.static_triton` and reserve
+    `COOPERATIVE_GRID_POLICY_FIXED` strictly for algorithms that cannot tolerate
+    grid reduction.
 
 ## CUDA kernel and model optimization authorship
 

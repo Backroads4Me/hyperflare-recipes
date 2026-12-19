@@ -150,6 +150,27 @@ independently without a shared model framework:
   before active metadata and prefill target residuals through feedback
   absorption; recurrent correction/compressor records through accepted-state
   commit; DeepSeek bounded decoder suffix disjoint from full prefill).
+- **Cooperative kernels and SM-count portability:** Cores exported on a larger
+  GPU SKU (for example, a 48-SM GB10) must load on smaller-SM SKUs of the same
+  architecture (for example, 40-SM SM121 parts) and under Helios CUDA Green
+  Context SM partitions (persistent workers and GPU KV compression). Any kernel
+  launched with `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` must:
+  1. Derive persistent worker or producer-consumer role splits at runtime from
+     `gridDim` / `tl.num_programs(0)` rather than compiling export-device CTA or
+     SM counts as `tl.constexpr` constants.
+  2. Size the captured grid from `active_sms * blocks_per_sm` (keeping lockstep
+     or non-cooperative fallback prewarmed when residency drops below the
+     kernel's minimum floor).
+  3. Register `policy="clamp_largest_axis"` and only the kernel's true minimum
+     SM floor in `min_compute_sms` via `declare_cooperative_grid_policy` or
+     `record_cooperative_kernel_capture` from
+     `ignition.runtime_patches.static_triton` (never pinning `min_compute_sms`
+     to the export device's full SM count unless the algorithm is provably
+     non-clampable).
+  4. Verify CUDA parity on the **same compiled kernel specialization** across
+     reduced launch grids (including smaller-SM SKU CTA counts, Green Context
+     partition sizes, and the kernel's minimum CTA floor) alongside CPU contract
+     tests asserting the recorded policy and `min_compute_sms`.
 
 ## Sampling and frontend assets
 
