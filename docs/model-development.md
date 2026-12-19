@@ -158,9 +158,10 @@ independently without a shared model framework:
   1. Derive persistent worker or producer-consumer role splits at runtime from
      `gridDim` / `tl.num_programs(0)` rather than compiling export-device CTA or
      SM counts as `tl.constexpr` constants.
-  2. Size the captured grid from `active_sms * blocks_per_sm` (keeping lockstep
-     or non-cooperative fallback prewarmed when residency drops below the
-     kernel's minimum floor).
+  2. Cap or size the captured grid from `active_sms * blocks_per_sm` (launching
+     fewer CTAs when a bounded-work kernel has fewer tasks than resident slots,
+     and keeping lockstep or non-cooperative fallback prewarmed when residency
+     drops below the kernel's minimum floor).
   3. Register `policy="clamp_largest_axis"` and only the kernel's true minimum
      SM floor in `min_compute_sms` via `declare_cooperative_grid_policy` or
      `record_cooperative_kernel_capture` from
