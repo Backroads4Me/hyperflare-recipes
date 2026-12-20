@@ -55,7 +55,7 @@ def _synthetic_catalog(
     include_mtp: bool = True,
     world_size: int = 1,
     max_concurrency: int = 4,
-    prefill_chunk: int = 2048,
+    prefill_chunk: int = 4096,
 ):
     model_cfg = Mistral5Config.load(snapshot)
     shard = TensorParallelShard(0, world_size)
@@ -704,6 +704,8 @@ def test_speculative_validation_masks_inactive_rows_and_checks_draft_tables_cpu(
         batch.capacity = requests.capacity
         batch.blocks = int(inputs.page_tables.shape[1])
         batch.validate_prefill = None
+        batch.shards = None
+        batch.page_tokens = PAGE_TOKENS
         return batch
 
     meta_dec = Mistral5Metadata.allocate(2, 2, blocks, device)
@@ -712,7 +714,12 @@ def test_speculative_validation_masks_inactive_rows_and_checks_draft_tables_cpu(
     draft_tables[0, 0] = 2
 
     round_op = _PreparedSpeculativeRound.__new__(_PreparedSpeculativeRound)
-    round_op.ctx = SimpleNamespace(requests=requests, inputs=inputs, draft_tables=draft_tables)
+    round_op.ctx = SimpleNamespace(
+        requests=requests,
+        inputs=inputs,
+        draft_tables=draft_tables,
+        page_tokens=PAGE_TOKENS,
+    )
     round_op.batch = 2
     round_op.width = 4
     round_op.validator = batch_dec
@@ -936,10 +943,803 @@ def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draf
 
 
 def test_selected_attention_contract_semantic_version_cpu() -> None:
-    """PreparedSelectedAttention.CONTRACT uses semantic_version 2 after adding block scale query fields."""
+    """PreparedSelectedAttention.CONTRACT uses semantic_version 5 with direct tactics (>=64 CTAs) and return_lse."""
+    import inspect
+
+    from b12x.attention.qsa import compile_sparse_paged_gqa, launch_sparse_paged_gqa
+
     from hyperflare_recipes.components import selected_attention
 
-    assert selected_attention.CONTRACT.semantic_version == 2
+    assert selected_attention.CONTRACT.semantic_version == 5
+    assert "return_lse" in selected_attention.CONTRACT.query_fields
+    assert "output_contiguous" in selected_attention.CONTRACT.query_fields
+    assert "return_lse" in inspect.signature(compile_sparse_paged_gqa).parameters
+    assert "output_lse" in inspect.signature(launch_sparse_paged_gqa).parameters
+    assert "direct" in inspect.signature(launch_sparse_paged_gqa).parameters
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_context_shards_mapping_cpu(world: int) -> None:
+    """ContextShards partitions logical pages across ranks with exact local counts and slots on CPU."""
+    from hyperflare_recipes.recipes.mistral5.dcp import ContextShards
+
+    device = torch.device("cpu")
+    shards = [ContextShards.on(rank, world, device) for rank in range(world)]
+    assert all(s.page_tokens == PAGE_TOKENS * world for s in shards)
+
+    lengths = torch.tensor([0, 1, 5, 64, 127, 128, 129, 300], dtype=torch.int64)
+    totals = sum(s.local_tokens(lengths) for s in shards)
+    assert torch.equal(totals, lengths)
+
+    # Every global token position maps to exactly one rank with consistent page/slot indexing.
+    pt = PAGE_TOKENS * world
+    pages = torch.tensor([[3, 7, 11]], dtype=torch.int32)
+    positions = torch.arange(pt * 2 + 13, dtype=torch.int64)
+    for rank, shard in enumerate(shards):
+        slots = shard.token_slots(positions, pages)
+        for pos in range(positions.numel()):
+            owner = pos % world
+            if owner == rank:
+                logical_page = pos // pt
+                local_in_page = (pos % pt) // world
+                expected = int(pages[0, logical_page].item()) * PAGE_TOKENS + local_in_page
+                assert int(slots[pos].item()) == expected
+            else:
+                assert int(slots[pos].item()) == -1
+
+
+def test_state_pool_dcp_partial_page_snapshot_restore_cpu() -> None:
+    """Mistral5StatePool snapshot/restore indexes partial pages by configured DCP page_tokens."""
+    from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
+
+    cfg = _tiny_mistral5_config()
+    cfg = replace(cfg, moe=replace(cfg.moe, expert_hidden_dim=256))
+    pool = Mistral5StatePool.for_model(
+        cfg,
+        slots=5,
+        pages=8,
+        device="cpu",
+        shard=TensorParallelShard(0, 2),
+        speculative_tokens=3,
+        include_mtp=True,
+        mtp_trailing_pages=True,
+        page_tokens=128,
+    )
+    assert pool.page_tokens == 128
+    # Populate distinct bytes in physical pages 1 (logical 0) and 4 (logical 2).
+    for _, plane in pool.target_partial_pages():
+        plane[1].reshape(-1).view(torch.uint8).fill_(3)
+        plane[4].reshape(-1).view(torch.uint8).fill_(7)
+    page_tables = torch.full((2, 4), -1, dtype=torch.int32)
+    page_tables[0, 0] = 1  # consumed=100 -> logical page 0 under page_tokens=128 (NOT page 1)
+    page_tables[1, 2] = 4  # consumed=300 -> logical page 2 under page_tokens=128 (NOT page 4)
+
+    pool.snapshot_slots([1, 2], [3, 4], page_tables=page_tables, consumed_tokens=[100, 300])
+    for _, plane in pool.target_partial_pages():
+        plane[1].reshape(-1).view(torch.uint8).zero_()
+        plane[4].reshape(-1).view(torch.uint8).zero_()
+    pool.restore_slots([3, 4], [1, 2], page_tables=page_tables, consumed_tokens=[100, 300])
+    for _, plane in pool.target_partial_pages():
+        assert torch.all(plane[1].reshape(-1).view(torch.uint8) == 3)
+        assert torch.all(plane[4].reshape(-1).view(torch.uint8) == 7)
+
+
+def test_dcp_scratch_single_vs_multi_slice_buffers_cpu() -> None:
+    """Single-slice capacities (<= SLICE_ROWS) allocate 1 DCP buffer; multi-slice capacities allocate 2."""
+    from hyperflare_recipes.recipes.mistral5.attention import (
+        DSAIndexerScratch,
+        SparseMQAScratch,
+    )
+    from hyperflare_recipes.recipes.mistral5.dcp import SLICE_ROWS
+
+    cfg = _tiny_mistral5_config()
+    idx_single = DSAIndexerScratch.allocate(16, cfg.dim, cfg.dsa, "cpu", context_world=2)
+    idx_multi = DSAIndexerScratch.allocate(SLICE_ROWS + 16, cfg.dim, cfg.dsa, "cpu", context_world=2)
+    assert idx_single.packed_scores is not None and idx_single.packed_scores.shape[0] == 1
+    assert idx_single.gathered_scores is not None and idx_single.gathered_scores.shape[0] == 1
+    assert idx_multi.packed_scores is not None and idx_multi.packed_scores.shape[0] == 2
+    assert idx_multi.gathered_scores is not None and idx_multi.gathered_scores.shape[0] == 2
+
+    mqa_single = SparseMQAScratch.allocate(16, cfg, "cpu", world_size=2, context_parallel=True)
+    mqa_multi = SparseMQAScratch.allocate(SLICE_ROWS + 16, cfg, "cpu", world_size=2, context_parallel=True)
+    assert mqa_single.query_slice is not None and mqa_single.query_slice.shape[0] == 1
+    assert mqa_single.partial_attn_out is not None and mqa_single.partial_attn_out.shape[0] == 1
+    assert mqa_multi.query_slice is not None and mqa_multi.query_slice.shape[0] == 2
+    assert mqa_multi.partial_attn_out is not None and mqa_multi.partial_attn_out.shape[0] == 2
+
+    from hyperflare_recipes.recipes.mistral5.attention import SparseMQAMetadata
+    from hyperflare_recipes.recipes.mistral5.decoder import Mistral5Metadata
+
+    meta_plain = SparseMQAMetadata.allocate(16, 1, 4, "cpu", shared_page_table=True)
+    meta_dcp = SparseMQAMetadata.allocate(16, 1, 4, "cpu", shared_page_table=True, use_local_positions=True)
+    assert meta_plain.local_positions is None
+    assert meta_dcp.local_positions is not None and meta_dcp.local_positions.shape == (16,)
+    assert torch.all(meta_dcp.local_positions == -1)
+
+    dec_plain = Mistral5Metadata.allocate(16, 1, 4, "cpu", shared_page_table=True)
+    dec_dcp = Mistral5Metadata.allocate(16, 1, 4, "cpu", shared_page_table=True, use_local_positions=True)
+    assert dec_plain.sparse_mqa.local_positions is None
+    assert dec_dcp.sparse_mqa.local_positions is not None and dec_dcp.sparse_mqa.local_positions.shape == (16,)
+
+
+def test_preparation_config_and_recipe_dcp_planning_cpu() -> None:
+    """PreparationConfig page_tokens, alignment, and RECIPE planning reflect TP1/TP2/TP4 DCP."""
+    from hyperflare_recipes.parameters import ContextParallelParameters
+
+    cfg_tp1 = PreparationConfig(devices=(0,))
+    assert cfg_tp1.context_parallel is False
+    assert cfg_tp1.page_tokens == 64
+    assert cfg_tp1.preparation_pages >= -(-cfg_tp1.prefill_chunk_size // 64) + 2
+
+    cfg_tp2 = PreparationConfig(devices=(0, 1))
+    assert cfg_tp2.context_parallel is True
+    assert cfg_tp2.page_tokens == 128
+
+    cfg_tp4 = PreparationConfig(devices=(0, 1, 2, 3))
+    assert cfg_tp4.context_parallel is True
+    assert cfg_tp4.page_tokens == 256
+
+    cfg_tp2_off = PreparationConfig(
+        devices=(0, 1),
+        parameters=replace(RECIPE.parameters, context_parallel=ContextParallelParameters(enabled=False)),
+    )
+    assert cfg_tp2_off.context_parallel is False
+    assert cfg_tp2_off.page_tokens == 64
+
+    with pytest.raises(ValueError, match="128-aligned"):
+        PreparationConfig(devices=(0, 1), context=192)
+    with pytest.raises(ValueError, match="256-aligned"):
+        PreparationConfig(devices=(0, 1, 2, 3), context=384)
+
+    for world_size, expected_dcp_pt in ((2, 128), (4, 256)):
+        gpus = tuple(
+            planning.Gpu(
+                index=i,
+                name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+                capability=(12, 0),
+                total_bytes=96 << 30,
+                free_bytes=94 << 30,
+                uuid=f"GPU-00000000-0000-0000-0000-00000000000{i}",
+            )
+            for i in range(world_size)
+        )
+        plan_dcp = planning.plan(
+            RECIPE,
+            RECIPE.checkpoints[0],
+            gpus,
+            selected=tuple(range(world_size)),
+        )
+        plan_nodcp = planning.plan(
+            RECIPE,
+            RECIPE.checkpoints[0],
+            gpus,
+            selected=tuple(range(world_size)),
+            parameters=replace(RECIPE.parameters, context_parallel=ContextParallelParameters(enabled=False)),
+        )
+        assert plan_dcp.page_tokens == expected_dcp_pt
+        assert plan_nodcp.page_tokens == 64
+
+
+def test_uses_quantized_dense_activation_gating_cpu(monkeypatch) -> None:
+    """Shared auto-MXFP8 predicate gates on activation_mode, row threshold, native flag, and SM103."""
+    from hyperflare_recipes.components import sm103_projection
+    from hyperflare_recipes.components.dense_epilogues import (
+        SWIGLU_QUANT_MIN_AUTO_ROWS,
+        uses_quantized_dense_activation,
+    )
+
+    monkeypatch.setattr(sm103_projection, "is_sm103", lambda dev: str(dev) == "cuda:1")
+    default_session = SimpleNamespace(native_dense_activations=False)
+    native_session = SimpleNamespace(native_dense_activations=True)
+
+    assert uses_quantized_dense_activation(64, activation_mode="a16", session=default_session, device="cuda:0") is False
+    assert (
+        uses_quantized_dense_activation(64, activation_mode="quantized", session=default_session, device="cuda:0")
+        is True
+    )
+    assert (
+        uses_quantized_dense_activation(1, activation_mode="quantized", session=default_session, device="cuda:0")
+        is True
+    )
+    assert (
+        uses_quantized_dense_activation(
+            SWIGLU_QUANT_MIN_AUTO_ROWS - 1,
+            activation_mode="auto",
+            session=default_session,
+            device="cuda:0",
+        )
+        is False
+    )
+    assert (
+        uses_quantized_dense_activation(
+            SWIGLU_QUANT_MIN_AUTO_ROWS,
+            activation_mode="auto",
+            session=default_session,
+            device="cuda:0",
+        )
+        is True
+    )
+    assert uses_quantized_dense_activation(1, activation_mode="auto", session=native_session, device="cuda:0") is True
+    assert (
+        uses_quantized_dense_activation(128, activation_mode="auto", session=native_session, device="cuda:1")
+        is False
+    )
+    assert (
+        uses_quantized_dense_activation(128, activation_mode="quantized", session=native_session, device="cuda:1")
+        is False
+    )
+
+
+def test_decoder_and_ungated_mlp_scratch_rows_cpu() -> None:
+    """Shared scratch slicing handles optional w2_mx/intermediate and logit_rows=None (including meta)."""
+    from hyperflare_recipes.recipes.mistral5.decoder import DecoderScratch
+    from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPScratch
+
+    cfg = _tiny_mistral5_config()
+
+    # Fused scratch omits dead BF16 intermediate when w2_mx is allocated.
+    fused_mlp = UngatedMLPScratch.allocate(64, 128, 256, "cpu", allocate_w2_mx=True)
+    assert fused_mlp.w2_mx is not None
+    assert fused_mlp.intermediate is None
+    sub_mlp = fused_mlp.rows(16)
+    assert sub_mlp.projected.shape == (16, 256)
+    assert sub_mlp.intermediate is None
+    assert sub_mlp.output.shape == (16, 128)
+    assert sub_mlp.w2_mx is not None
+    assert sub_mlp.w2_mx.values.shape == (16, 256)
+    assert sub_mlp.w2_mx.values.data_ptr() == fused_mlp.w2_mx.values.data_ptr()
+
+    # Non-fused scratch retains BF16 intermediate and slices it.
+    plain_mlp = UngatedMLPScratch.allocate(64, 128, 256, "cpu", allocate_w2_mx=False)
+    assert plain_mlp.w2_mx is None
+    assert plain_mlp.intermediate is not None
+    assert plain_mlp.rows(16).intermediate.shape == (16, 256)
+
+    # DecoderScratch.rows slices local_logits & logits when logit_rows=None, preserving TP1 alias.
+    sc_all = DecoderScratch.allocate(64, cfg, "cpu", world_size=1, logit_rows=None, compute_logits=True, allocate_w2_mx=True)
+    assert sc_all.dense_ffn.intermediate is None
+    assert sc_all.moe.shared.intermediate is None
+    sub_all = sc_all.rows(16)
+    assert sub_all.selected_hidden is sub_all.final_hidden
+    assert sub_all.local_logits is not None and sub_all.local_logits.shape == (16, cfg.vocab_size)
+    assert sub_all.logits is sub_all.local_logits
+
+    # TP2 with logit_rows=None slices both local_logits and gathered logits independently.
+    sc_tp2 = DecoderScratch.allocate(64, cfg, "cpu", world_size=2, logit_rows=None, compute_logits=True, allocate_w2_mx=False)
+    sub_tp2 = sc_tp2.rows(16)
+    assert sub_tp2.local_logits is not None and sub_tp2.local_logits.shape == (16, cfg.vocab_size // 2)
+    assert sub_tp2.logits is not None and sub_tp2.logits.shape == (16, cfg.vocab_size)
+
+    # Fixed logit_rows=1 stays unsliced, including on meta tensors where data_ptr() == 0.
+    sc_meta = DecoderScratch.allocate(64, cfg, "meta", world_size=1, logit_rows=1, compute_logits=True, allocate_w2_mx=True)
+    sub_meta = sc_meta.rows(16)
+    assert sub_meta.selected_hidden.shape == (1, cfg.dim)
+    assert sub_meta.local_logits is not None and sub_meta.local_logits.shape == (1, cfg.vocab_size)
+    assert sub_meta.logits is sub_meta.local_logits
+
+
+def test_moe_workspace_required_bytes_skips_serialized_decoders_cpu() -> None:
+    """_moe_workspace_required_bytes sizes workspaces.moe only from stream_overlap=True decoders."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _moe_workspace_required_bytes
+
+    def _fake_decoder(overlap: bool, scratch_bytes: int):
+        plan = SimpleNamespace(memory_requirements=lambda: SimpleNamespace(scratch_nbytes=scratch_bytes))
+        block = SimpleNamespace(moe=SimpleNamespace(experts=SimpleNamespace(plan=plan)))
+        return SimpleNamespace(stream_overlap=overlap, blocks=(block,))
+
+    prefill_serial = _fake_decoder(False, 512 * 1024 * 1024)
+    decode_overlap = _fake_decoder(True, 32 * 1024 * 1024)
+    verify_overlap = _fake_decoder(True, 48 * 1024 * 1024)
+    assert _moe_workspace_required_bytes((prefill_serial, decode_overlap, verify_overlap)) == 48 * 1024 * 1024
+    assert _moe_workspace_required_bytes((prefill_serial,)) == 0
+
+
+def test_speculative_round_close_resources_deregisters_side_stream_task_cpu(monkeypatch) -> None:
+    """PreparedModel close_resources includes speculative rounds and cleans side_streams._TASKS."""
+    from hyperflare_recipes.components import side_streams
+    from hyperflare_recipes.recipes.mistral5.bootstrap import (
+        _PreparedSpeculativeRound,
+        _collect_close_resources,
+    )
+
+    monkeypatch.setattr(side_streams, "side_stream", lambda *args, **kwargs: SimpleNamespace(cuda_stream=7))
+    task = side_streams.register(lambda inputs, outputs: None, "mistral5-spec-state", torch.device("cpu"))
+    handle = task.handle
+    assert handle in side_streams._TASKS
+
+    round_op = _PreparedSpeculativeRound.__new__(_PreparedSpeculativeRound)
+    round_op.commit_task = task
+    closed: list[str] = []
+
+    class _Closable:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def close(self) -> None:
+            closed.append(self.label)
+
+    decoder = _Closable("decoder")
+    collective = _Closable("collective")
+
+    resources = _collect_close_resources((decoder,), (round_op,), None, collective)
+    assert round_op in resources
+    for resource in resources:
+        resource.close()
+
+    assert handle not in side_streams._TASKS
+    assert round_op.commit_task is None
+    assert closed == ["decoder", "collective"]
+    # Second close is idempotent.
+    round_op.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
+@pytest.mark.parametrize(("tokens", "width"), [(37, 256), (131, 1024)])
+def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None:
+    """_clamped_relu2_mxfp8_kernel matches clamped_relu2 + b12x quantize_dense_rows bit-for-bit."""
+    from b12x.quantization import mxfp8
+
+    from hyperflare_recipes.recipes.mistral5.mlp import _clamped_relu2_mxfp8_kernel, clamped_relu2
+    from hyperflare_recipes.recipes.mistral5.wide_residual import allocate_mxfp8_activation
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    x = torch.randn((tokens, width), dtype=torch.bfloat16, device=device) * 8.0
+    x[0, :32] = 0.0  # Zero block edge case.
+    clamp_scale = 16.0
+
+    ref_inter = clamped_relu2(x, clamp_scale)
+    ref_mx = allocate_mxfp8_activation(tokens, width, device)
+    ref_mx.scale_mma.zero_()
+    ref_encoded = ref_mx.as_mxfp8_rows()
+    plan = mxfp8.plan(
+        mxfp8.query_from_call(
+            ref_inter,
+            ref_encoded.values,
+            ref_encoded.scale_rows,
+            ref_encoded.scale_mma,
+        )
+    )
+    mxfp8.quantize_dense_rows(ref_inter, *ref_mx.bases, plan=plan)
+
+    fused_mx = allocate_mxfp8_activation(tokens, width, device)
+    fused_mx.scale_mma.zero_()
+    block_cols = 1024 if width % 1024 == 0 else (512 if width % 512 == 0 else 128)
+    k_tiles = width // 128
+    padded_rows = ((tokens + 127) // 128) * 128
+    _clamped_relu2_mxfp8_kernel[(padded_rows, width // block_cols, 1)](
+        x,
+        fused_mx.values,
+        fused_mx.scale_rows,
+        fused_mx.scale_mma,
+        int(x.stride(0)),
+        tokens,
+        clamp_scale,
+        1.0 / clamp_scale,
+        WIDTH=width,
+        K_TILES=k_tiles,
+        BLOCK_COLS=block_cols,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(fused_mx.values.view(torch.uint8), ref_mx.values.view(torch.uint8))
+    assert torch.equal(fused_mx.scale_rows, ref_mx.scale_rows)
+    sf_k = width // 32
+    ref_mma = ref_mx.scale_mma.view(-1)
+    fused_mma = fused_mx.scale_mma.view(-1)
+    for r in range(tokens):
+        for g in range(sf_k):
+            off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
+            assert int(fused_mma[off].item()) == int(ref_mma[off].item())
+    for r in range(tokens, padded_rows):
+        for g in range(k_tiles * 4):
+            off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
+            assert int(fused_mma[off].item()) == 127
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
+@pytest.mark.parametrize("accepted_len", [0, 1, 2, 3, 4, 5, 6, 7])
+def test_rollback_conv_tail_inplace_vs_copy_parity_cuda(accepted_len: int) -> None:
+    """In-place rollback (k=0..7, including k == 1 fast path) matches cross-slot copy and snapshot layout."""
+    from hyperflare_recipes.recipes.mistral5.speculative_state import _rollback_conv_tail_32l_kernel
+
+    device = torch.device("cuda")
+    torch.manual_seed(1 + accepted_len)
+    slots, conv_dim, width = 4, 128, 10
+    state_in = torch.randn((slots, conv_dim, width), dtype=torch.bfloat16, device=device)
+    state_copy = state_in.clone()
+    snapshot = torch.randn((1, 1, 3, conv_dim), dtype=torch.bfloat16, device=device)
+    accepted = torch.tensor([accepted_len], dtype=torch.int32, device=device)
+    num_seqs = torch.tensor([1], dtype=torch.int32, device=device)
+
+    for state, src, dst in ((state_in, 1, 1), (state_copy, 1, 2)):
+        addrs = torch.tensor([state.data_ptr()], dtype=torch.int64, device=device)
+        strides = torch.tensor([state.stride(0)], dtype=torch.int64, device=device)
+        _rollback_conv_tail_32l_kernel[(1, 1, 1)](
+            addrs,
+            strides,
+            snapshot,
+            torch.tensor([src], dtype=torch.int64, device=device),
+            torch.tensor([dst], dtype=torch.int64, device=device),
+            accepted,
+            num_seqs,
+            snapshot.stride(0),
+            snapshot.stride(1),
+            snapshot.stride(2),
+            NUM_LAYERS=1,
+            MAX_SEQS=1,
+            MAX_WIDTH=8,
+            CONV_DIM=conv_dim,
+            STATE_LEN=3,
+            POS_STRIDE=state.stride(2),
+            CHAN_STRIDE=state.stride(1),
+            HAS_NULL_SLOT=True,
+            NULL_SLOT=0,
+            BLOCK_C=128,
+            num_warps=4,
+        )
+    torch.cuda.synchronize()
+    assert torch.equal(state_in[1, :, :3], state_copy[2, :, :3])
+    if accepted_len == 0:
+        assert torch.equal(state_in[1, :, :3], snapshot[0, 0].transpose(0, 1))
+
+
+def test_shared_verify_scratch_logit_rows_and_mixed_intermediate_cpu() -> None:
+    """Shared verify DecoderScratch slices explicit logit_rows and retains mixed BF16+MXFP8 scratch."""
+    from hyperflare_recipes.recipes.mistral5.decoder import DecoderScratch
+
+    cfg = _tiny_mistral5_config()
+
+    # TP1 verify scratch with both w2_mx (for >=29 tok shapes) and intermediate (for <29 tok shapes).
+    ver_tp1 = DecoderScratch.allocate(
+        64,
+        cfg,
+        "cpu",
+        world_size=1,
+        logit_rows=64,
+        compute_logits=True,
+        allocate_w2_mx=True,
+        allocate_intermediate=True,
+    )
+    assert ver_tp1.selected_hidden is not ver_tp1.final_hidden
+    assert ver_tp1.dense_ffn.w2_mx is not None and ver_tp1.dense_ffn.intermediate is not None
+    assert ver_tp1.moe.shared.w2_mx is not None and ver_tp1.moe.shared.intermediate is not None
+    sub_tp1 = ver_tp1.rows(16, logit_rows=16)
+    assert sub_tp1.selected_hidden.shape == (16, cfg.dim)
+    assert sub_tp1.local_logits is not None and sub_tp1.local_logits.shape == (16, cfg.vocab_size)
+    assert sub_tp1.logits is sub_tp1.local_logits
+    assert sub_tp1.dense_ffn.intermediate is not None and sub_tp1.dense_ffn.intermediate.shape == (16, cfg.hidden_dim)
+    assert sub_tp1.dense_ffn.w2_mx is not None and sub_tp1.dense_ffn.w2_mx.values.shape == (16, cfg.hidden_dim)
+
+    # TP2 verify scratch slices local_logits and gathered logits independently without aliasing.
+    ver_tp2 = DecoderScratch.allocate(
+        64,
+        cfg,
+        "cpu",
+        world_size=2,
+        logit_rows=64,
+        compute_logits=True,
+        allocate_w2_mx=True,
+        allocate_intermediate=True,
+    )
+    assert ver_tp2.logits is not ver_tp2.local_logits
+    sub_tp2 = ver_tp2.rows(24, logit_rows=24)
+    assert sub_tp2.selected_hidden.shape == (24, cfg.dim)
+    assert sub_tp2.local_logits is not None and sub_tp2.local_logits.shape == (24, cfg.vocab_size // 2)
+    assert sub_tp2.logits is not None and sub_tp2.logits.shape == (24, cfg.vocab_size)
+    assert sub_tp2.logits is not sub_tp2.local_logits
+
+    with pytest.raises(ValueError, match="logit_rows exceed allocated capacity"):
+        ver_tp1.rows(16, logit_rows=65)
+
+
+def test_wide_residual_num_warps_32_cpu() -> None:
+    """Wide-residual kernels select 32 warps for block_size >= 4096 and tokens >= 1024."""
+    from hyperflare_recipes.recipes.mistral5.wide_residual import _num_warps_for_block
+
+    assert _num_warps_for_block(4096, 1024) == 32
+    assert _num_warps_for_block(4096, 8192) == 32
+    assert _num_warps_for_block(4096, 512) == 16
+    assert _num_warps_for_block(4096, 64) == 16
+    assert _num_warps_for_block(2048, 1024) == 8
+
+
+def test_decoder_close_deregisters_mqa_kv_side_stream_task_cpu(monkeypatch) -> None:
+    """PreparedMistral5Decoder.close() closes PreparedSparseMQA._kv_task and cleans side_streams._TASKS."""
+    from hyperflare_recipes.components import side_streams
+    from hyperflare_recipes.recipes.mistral5.attention import MQA_KV_STREAM_PURPOSE, PreparedSparseMQA
+    from hyperflare_recipes.recipes.mistral5.decoder import PreparedMistral5Decoder
+
+    monkeypatch.setattr(side_streams, "side_stream", lambda *args, **kwargs: SimpleNamespace(cuda_stream=11))
+    task = side_streams.register(lambda inputs, outputs: None, MQA_KV_STREAM_PURPOSE, torch.device("cpu"))
+    handle = task.handle
+    assert handle in side_streams._TASKS
+
+    mixer = PreparedSparseMQA.__new__(PreparedSparseMQA)
+    mixer._kv_task = task
+
+    decoder = PreparedMistral5Decoder.__new__(PreparedMistral5Decoder)
+    decoder.blocks = (SimpleNamespace(routed_task=None, mixer=mixer),)
+
+    decoder.close()
+    assert handle not in side_streams._TASKS
+    assert mixer._kv_task is None
+    # Second close is idempotent.
+    decoder.close()
+
+
+def test_preparation_config_max_draft_tokens_up_to_7_cpu() -> None:
+    """Mistral 5 keeps draft_tokens=3 default while allowing opt-in recurrent drafts up to 7 (width <= 8)."""
+    from dataclasses import replace
+
+    from ignition.parameters import SpeculationParameters
+
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+
+    default_spec = RECIPE.parameters.speculation
+    assert default_spec is not None
+    assert default_spec.draft_tokens == 3
+    assert default_spec.max_draft_tokens == 7
+    assert default_spec.token_capacity == 64
+
+    params_7 = replace(
+        RECIPE.parameters,
+        speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=64),
+    )
+    cfg_7 = PreparationConfig(parameters=params_7)
+    assert cfg_7.max_draft_tokens == 7
+    assert max(cfg_7.speculative_widths) == 8
+
+    params_8 = replace(
+        RECIPE.parameters,
+        speculation=SpeculationParameters(draft_tokens=8, max_draft_tokens=8, token_capacity=64),
+    )
+    with pytest.raises(ValueError, match="at most seven draft tokens"):
+        PreparationConfig(parameters=params_8)
+
+
+def test_w2_weight_and_decoder_fused_mxfp8_gating_cpu() -> None:
+    """BF16 Tensor weights and non-CUDA devices never enable fused MXFP8 scratch elision."""
+    from hyperflare_recipes.recipes.mistral5.decoder import decoder_weights_support_fused_w2_mxfp8
+    from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPWeights, w2_weight_supports_fused_mxfp8
+
+    bf16_w2 = torch.zeros((256, 512), dtype=torch.bfloat16)
+    assert w2_weight_supports_fused_mxfp8(bf16_w2, "cpu", 512) is False
+    assert w2_weight_supports_fused_mxfp8(bf16_w2, "cuda:0", 512) is False
+
+    cfg = _tiny_mistral5_config()
+    fake_weights = SimpleNamespace(
+        config=cfg,
+        shard=TensorParallelShard(0, 1),
+        blocks=(SimpleNamespace(ffn=UngatedMLPWeights(w1=bf16_w2, w2=bf16_w2)),),
+    )
+    assert decoder_weights_support_fused_w2_mxfp8(fake_weights, "cpu") is False
+    assert decoder_weights_support_fused_w2_mxfp8(fake_weights, "cuda:0") is False
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
+def test_wide_residual_num_warps_32_parity_cuda() -> None:
+    """32-warp wide_residual prefill kernel matches 16-warp BF16 and MXFP8 outputs on CUDA."""
+    from hyperflare_recipes.recipes.mistral5.wide_residual import (
+        PreparedWideWriteDualRead,
+        write_and_dual_read_norm,
+    )
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(0)
+    tokens, num_streams, hidden = 1024, 3, 3072
+    streams = torch.randn((tokens, num_streams, hidden), dtype=torch.bfloat16, device=dev)
+    upd = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=dev)
+    wl = torch.randn((num_streams,), dtype=torch.float32, device=dev)
+    rl = torch.randn((num_streams,), dtype=torch.float32, device=dev)
+    r1 = torch.randn((num_streams,), dtype=torch.float32, device=dev)
+    r2 = torch.randn((num_streams,), dtype=torch.float32, device=dev)
+    w1 = torch.randn((hidden,), dtype=torch.bfloat16, device=dev)
+    w2 = torch.randn((hidden,), dtype=torch.bfloat16, device=dev)
+
+    pw = PreparedWideWriteDualRead(
+        streams,
+        r1,
+        w1,
+        update=upd,
+        write_logit=wl,
+        retention_logit=rl,
+        read_logit_2=r2,
+        norm_weight_2=w2,
+        emit_mxfp8_1=True,
+    )
+    assert pw.options["num_warps"] == 32
+    ns32, (o1_32, mx1_32), (o2_32, _) = write_and_dual_read_norm(
+        streams, upd, wl, rl, r1, w1, read_logit_2=r2, norm_weight_2=w2, emit_mxfp8_1=True
+    )
+    ns16, (o1_16, mx1_16), (o2_16, _) = write_and_dual_read_norm(
+        streams[:512], upd[:512], wl, rl, r1, w1, read_logit_2=r2, norm_weight_2=w2, emit_mxfp8_1=True
+    )
+    assert torch.equal(ns32[:512], ns16)
+    assert (o1_32[:512] - o1_16).abs().max().item() <= 0.032
+    assert (o2_32[:512] - o2_16).abs().max().item() <= 0.032
+    assert mx1_32 is not None and mx1_16 is not None
+
+    def _dequant(mx, n_rows: int) -> torch.Tensor:
+        scales = torch.pow(2.0, mx.scale_rows[0, :n_rows].to(torch.float32) - 127.0).repeat_interleave(32, dim=1)
+        return mx.values[:n_rows].to(torch.float32) * scales
+
+    dq32 = _dequant(mx1_32, 512)
+    dq16 = _dequant(mx1_16, 512)
+    assert torch.allclose(dq32, dq16, atol=0.125, rtol=0.0625)
+    # Exercise a non-128-multiple row count with 32 warps (1030 rows -> padded to 1152).
+    streams_pad = torch.cat((streams, streams[:6]), dim=0)
+    upd_pad = torch.cat((upd, upd[:6]), dim=0)
+    _, (_, mx_pad), _ = write_and_dual_read_norm(
+        streams_pad, upd_pad, wl, rl, r1, w1, read_logit_2=r2, norm_weight_2=w2, emit_mxfp8_1=True
+    )
+    assert mx_pad is not None
+    k_tiles = hidden // 128
+    mma = mx_pad.scale_mma.view(-1)
+    for r in range(1030, 1152):
+        for g in range(k_tiles * 4):
+            off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
+            assert int(mma[off].item()) == 127
+
+
+def test_selected_attention_direct_tactics_prefer_4_warps_cpu() -> None:
+    """Direct-route selected attention defaults to 4 KV warps and adds direct FP8-TC when eligible."""
+    from hyperflare_recipes.components import selected_attention
+
+    q_facts = ((4096, 16, 256), (4096, 256, 1), "bfloat16")
+    kv_facts = ((64, 64, 1, 256), (16384, 256, 256, 1), "float8_e4m3fn")
+    scale_facts = ((64, 64, 1, 2), (128, 2, 2, 1), "float32")
+    req_facts = ((4096,), (1,), "int32")
+    sel_facts = ((4096, 2048), (2048, 1), "int32")
+
+    per_tensor_query = selected_attention.Query(operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts))
+    assert per_tensor_query.direct is True
+    assert per_tensor_query.supports_fp8_direct is True
+    assert selected_attention._tactics(per_tensor_query) == ((1, 4, False), (1, 2, False), (1, 1, False), (1, 2, True))
+
+    block128_query = selected_attention.Query(
+        operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+    )
+    assert block128_query.supports_fp8_direct is True
+    assert selected_attention._tactics(block128_query) == ((1, 4, False), (1, 2, False), (1, 1, False), (1, 2, True))
+
+    lse_query = selected_attention.Query(
+        operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+        return_lse=True,
+    )
+    assert lse_query.supports_fp8_direct is False
+    assert selected_attention._tactics(lse_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    # Ineligible geometries (BF16 KV, head_dim != 256, multi-group selection, >16 heads/KV head)
+    # must not include the direct FP8-TC tactic.
+    bf16_kv_facts = ((64, 64, 1, 256), (16384, 256, 256, 1), "bfloat16")
+    bf16_query = selected_attention.Query(operands=(q_facts, bf16_kv_facts, bf16_kv_facts, req_facts, sel_facts))
+    assert bf16_query.supports_fp8_direct is False
+    assert selected_attention._tactics(bf16_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    q192_facts = ((4096, 8, 192), (1536, 192, 1), "bfloat16")
+    kv192_facts = ((16, 128, 1, 192), (24576, 192, 192, 1), "float8_e4m3fn")
+    head192_query = selected_attention.Query(operands=(q192_facts, kv192_facts, kv192_facts, req_facts, sel_facts))
+    assert head192_query.supports_fp8_direct is False
+    assert selected_attention._tactics(head192_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    sel2_facts = ((4096, 2, 2048), (4096, 2048, 1), "int32")
+    multi_group_query = selected_attention.Query(operands=(q_facts, kv_facts, kv_facts, req_facts, sel2_facts))
+    assert multi_group_query.supports_fp8_direct is False
+    assert selected_attention._tactics(multi_group_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    q32_facts = ((4096, 32, 256), (8192, 256, 1), "bfloat16")
+    wide_gqa_query = selected_attention.Query(operands=(q32_facts, kv_facts, kv_facts, req_facts, sel_facts))
+    assert wide_gqa_query.supports_fp8_direct is False
+    assert selected_attention._tactics(wide_gqa_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    q_split_facts = ((4, 16, 256), (4096, 256, 1), "bfloat16")
+    req_split_facts = ((4,), (1,), "int32")
+    sel_split_facts = ((4, 2048), (2048, 1), "int32")
+    split_query = selected_attention.Query(operands=(q_split_facts, kv_facts, kv_facts, req_split_facts, sel_split_facts))
+    assert split_query.direct is False
+    assert split_query.allows_direct is False
+    assert split_query.supports_fp8_direct is False
+    assert selected_attention._tactics(split_query) == tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
+
+    # Below split_row_limit(1)=128, M=64..128 (rows * kv_heads >= 64) retains the split default
+    # first and appends direct tactics (including FP8-TC) for autotuning.
+    for rows in (64, 96, 128):
+        q_mid = ((rows, 16, 256), (4096, 256, 1), "bfloat16")
+        req_mid = ((rows,), (1,), "int32")
+        sel_mid = ((rows, 2048), (2048, 1), "int32")
+        mid_query = selected_attention.Query(
+            operands=(q_mid, kv_facts, kv_facts, req_mid, sel_mid),
+            key_scales=scale_facts,
+            value_scales=scale_facts,
+        )
+        assert mid_query.direct is False
+        assert mid_query.allows_direct is True
+        assert mid_query.supports_fp8_direct is True
+        assert selected_attention._tactics(mid_query) == (
+            (4, 2, False),
+            (8, 2, False),
+            (16, 2, False),
+            (32, 2, False),
+            (64, 2, False),
+            (1, 4, False),
+            (1, 2, False),
+            (1, 1, False),
+            (1, 2, True),
+        )
+        mid_lse_query = selected_attention.Query(
+            operands=(q_mid, kv_facts, kv_facts, req_mid, sel_mid),
+            key_scales=scale_facts,
+            value_scales=scale_facts,
+            return_lse=True,
+        )
+        assert mid_lse_query.direct is False
+        assert mid_lse_query.allows_direct is True
+        assert mid_lse_query.supports_fp8_direct is False
+        assert selected_attention._tactics(mid_lse_query) == (
+            (4, 2, False),
+            (8, 2, False),
+            (16, 2, False),
+            (32, 2, False),
+            (64, 2, False),
+            (1, 4, False),
+            (1, 2, False),
+            (1, 1, False),
+        )
+
+    # Non-contiguous query or output must not expose direct tactics when rows <= split_row_limit.
+    q_noncontig = ((64, 16, 256), (8192, 256, 1), "bfloat16")
+    req_64 = ((64,), (1,), "int32")
+    sel_64 = ((64, 2048), (2048, 1), "int32")
+    noncontig_q_query = selected_attention.Query(
+        operands=(q_noncontig, kv_facts, kv_facts, req_64, sel_64),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+    )
+    assert noncontig_q_query.allows_direct is False
+    assert noncontig_q_query.supports_fp8_direct is False
+    assert selected_attention._tactics(noncontig_q_query) == tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
+
+    q_64 = ((64, 16, 256), (4096, 256, 1), "bfloat16")
+    noncontig_out_query = selected_attention.Query(
+        operands=(q_64, kv_facts, kv_facts, req_64, sel_64),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+        output_contiguous=False,
+    )
+    assert noncontig_out_query.allows_direct is False
+    assert noncontig_out_query.supports_fp8_direct is False
+    assert selected_attention._tactics(noncontig_out_query) == tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
+
+    # Multi-KV-head queries (kv_heads=2) reach 64 CTAs at M=32.
+    kv2_facts = ((64, 64, 2, 256), (32768, 512, 256, 1), "float8_e4m3fn")
+    scale2_facts = ((64, 64, 2, 2), (256, 4, 2, 1), "float32")
+    q_32 = ((32, 16, 256), (4096, 256, 1), "bfloat16")
+    req_32 = ((32,), (1,), "int32")
+    sel_32 = ((32, 2048), (2048, 1), "int32")
+    kv2_query = selected_attention.Query(
+        operands=(q_32, kv2_facts, kv2_facts, req_32, sel_32),
+        key_scales=scale2_facts,
+        value_scales=scale2_facts,
+    )
+    assert kv2_query.direct is False
+    assert kv2_query.allows_direct is True
+    assert kv2_query.supports_fp8_direct is True
+    assert (1, 2, True) in selected_attention._tactics(kv2_query)
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 4])
@@ -1591,12 +2391,14 @@ def test_tp2_sharded_fp32_vocab_sampling_and_logprobs_parity_cuda(tmp_path) -> N
 
 @pytest.mark.parametrize("prefill_chunk", [512, 768, 1024, 4096, 16384])
 @pytest.mark.parametrize("include_mtp", [False, True])
+@pytest.mark.parametrize("language_model_only", [False, True])
 def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
     monkeypatch,
     prefill_chunk: int,
     include_mtp: bool,
+    language_model_only: bool,
 ) -> None:
-    """Single-host PCIe allocates DMA for >=1024-token prefills and right-sizes one-shot staging."""
+    """Single-host PCIe shares one DMA ring across >=1024-token prefills and Pixtral vision reductions."""
     from hyperflare_recipes.components.collectives import DMA_PREFILL_TOKENS
     from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
 
@@ -1604,6 +2406,7 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
         RECIPE.parameters,
         max_concurrency=8,
         prefill_chunk=prefill_chunk,
+        vision=replace(RECIPE.parameters.vision, language_model_only=language_model_only),
         speculation=RECIPE.parameters.speculation if include_mtp else None,
     )
     cfg = PreparationConfig(parameters=params, devices=(0, 1))
@@ -1611,6 +2414,8 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
     sample_rows = m5_bootstrap._sample_rows(cfg, slots)
     vocab_gather_rows = m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=2)
     model_cfg = SimpleNamespace(dim=3072, unemb_logits_in_fp32=True)
+    vision_tokens = m5_bootstrap._vision_all_reduce_tokens(cfg, model_cfg)
+    assert vision_tokens == (0 if language_model_only else 8067)
     ipc = object()
     group = object()
     cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
@@ -1638,7 +2443,7 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
         lambda _group, _device, **kw: gather_calls.append(kw) or gather_rt,
     )
 
-    collective, prefill_collective, vocabulary_collective = m5_bootstrap._collective_runtimes(
+    collective, prefill_collective, vocabulary_collective, vision_collective = m5_bootstrap._collective_runtimes(
         cfg,
         model_cfg,
         slots=slots,
@@ -1652,16 +2457,30 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
 
     assert collective is oneshot_rt
     assert vocabulary_collective is gather_rt
+    assert vision_collective is (None if language_model_only else dma_rt)
     assert gather_calls == [
         {"max_rows": vocab_gather_rows, "columns": 2 * frontend.VOCABULARY, "ipc": ipc}
     ]
-    if prefill_chunk >= DMA_PREFILL_TOKENS:
-        assert prefill_collective is dma_rt
+    uses_prefill_dma = prefill_chunk >= DMA_PREFILL_TOKENS
+    expected_dma_tokens = max(max(prefill_chunk, sample_rows) if uses_prefill_dma else 0, vision_tokens)
+    if expected_dma_tokens > 0:
         assert dma_calls == [
-            {"max_tokens": max(prefill_chunk, sample_rows), "hidden_size": 3072, "ipc": ipc}
+            {
+                "max_tokens": expected_dma_tokens,
+                "hidden_size": 3072,
+                "ipc": ipc,
+                "async_transfer_enabled": False,
+            }
         ]
-        assert oneshot_calls == [{"max_tokens": 512, "hidden_size": 3072, "ipc": ipc}]
         assert cleanup.collectives == [dma_rt, oneshot_rt, gather_rt]
+    else:
+        assert dma_calls == []
+        assert cleanup.collectives == [oneshot_rt, gather_rt]
+    if uses_prefill_dma:
+        assert prefill_collective is dma_rt
+        if not language_model_only:
+            assert vision_collective is prefill_collective
+        assert oneshot_calls == [{"max_tokens": 512, "hidden_size": 3072, "ipc": ipc}]
         for cap in cfg.prefill_capacities:
             routed = m5_bootstrap._prefill_collective_runtime(cap, collective, prefill_collective)
             if cap >= DMA_PREFILL_TOKENS:
@@ -1671,13 +2490,81 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
                 assert cap <= int(oneshot_calls[0]["max_tokens"])
     else:
         assert prefill_collective is None
-        assert dma_calls == []
         assert oneshot_calls == [
             {"max_tokens": max(prefill_chunk, sample_rows), "hidden_size": 3072, "ipc": ipc}
         ]
-        assert cleanup.collectives == [oneshot_rt, gather_rt]
         for cap in cfg.prefill_capacities:
             assert m5_bootstrap._prefill_collective_runtime(cap, collective, prefill_collective) is oneshot_rt
+
+
+def test_collective_runtimes_disables_prefill_dma_under_tiered_offload_cpu(monkeypatch) -> None:
+    """When tiered MoE offload is enabled, peer DMA prefill is suppressed and one-shot sizes for full prefill."""
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+
+    base_params = RECIPE.parameters
+    offload_params = replace(
+        base_params,
+        max_concurrency=4,
+        prefill_chunk=4096,
+        tiered_moe_offload=replace(base_params.tiered_moe_offload, enabled=True, offload_only=True),
+    )
+    cfg = m5_bootstrap.PreparationConfig(parameters=offload_params, devices=(0, 1))
+    slots = cfg.request_capacity
+    sample_rows = m5_bootstrap._sample_rows(cfg, slots)
+    model_cfg = SimpleNamespace(dim=5632, unemb_logits_in_fp32=True)
+    ipc = object()
+    group = object()
+    oneshot_rt = SimpleNamespace(close=lambda: None)
+    gather_rt = SimpleNamespace(close=lambda: None)
+    cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
+    oneshot_calls: list[dict[str, object]] = []
+    dma_calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_reduce_runtime",
+        lambda _group, _device, **kw: oneshot_calls.append(kw) or oneshot_rt,
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_prefill_dma_all_reduce_runtime",
+        lambda _group, _device, **kw: dma_calls.append(kw) or None,
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_gather_runtime",
+        lambda _group, _device, **kw: gather_rt,
+    )
+
+    collective, prefill_collective, vocabulary_collective, vision_collective = m5_bootstrap._collective_runtimes(
+        cfg,
+        model_cfg,
+        slots=slots,
+        world_size=2,
+        group=group,
+        device=torch.device("cpu"),
+        coordinator=SimpleNamespace(spans_hosts=False),
+        core_storage=SimpleNamespace(peer_storage=ipc),
+        cleanup=cleanup,
+    )
+
+    vision_tokens = m5_bootstrap._vision_all_reduce_tokens(cfg, model_cfg)
+    expected_tokens = max(4096, sample_rows, vision_tokens)
+    assert collective is oneshot_rt
+    assert prefill_collective is None
+    assert vocabulary_collective is gather_rt
+    assert vision_collective is oneshot_rt
+    assert dma_calls == [
+        {
+            "max_tokens": expected_tokens,
+            "hidden_size": 5632,
+            "ipc": ipc,
+            "async_transfer_enabled": True,
+        }
+    ]
+    assert oneshot_calls == [{"max_tokens": expected_tokens, "hidden_size": 5632, "ipc": ipc}]
+    assert cleanup.collectives == [oneshot_rt, gather_rt]
 
 
 def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatch) -> None:
@@ -1701,9 +2588,9 @@ def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatc
         device=torch.device("cpu"),
         coordinator=None,
         core_storage=None,
-    ) == (None, None, None)
+    ) == (None, None, None, None)
 
-    # Multi-host RoCE shares one runtime with one-shot max_tokens=512 and pipe_tokens=4096.
+    # Multi-host RoCE shares one runtime; with vision enabled pipe_tokens covers vision12100 (8067 rows).
     roce_calls: list[dict[str, object]] = []
     roce_rt = SimpleNamespace(kind="roce", world_size=2)
     monkeypatch.setattr(
@@ -1712,7 +2599,7 @@ def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatc
         lambda _group, _device, **kw: roce_calls.append(kw) or roce_rt,
     )
     roce_cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
-    c, p_c, v_c = m5_bootstrap._collective_runtimes(
+    c, p_c, v_c, vis_c = m5_bootstrap._collective_runtimes(
         cfg,
         model_cfg,
         slots=slots,
@@ -1723,11 +2610,35 @@ def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatc
         core_storage=None,
         cleanup=roce_cleanup,
     )
-    assert c is roce_rt and p_c is roce_rt and v_c is roce_rt
+    assert c is roce_rt and p_c is roce_rt and v_c is roce_rt and vis_c is roce_rt
     assert roce_cleanup.collectives == [roce_rt]
     assert len(roce_calls) == 1
     assert roce_calls[0]["max_tokens"] == 512
-    assert roce_calls[0]["pipe_tokens"] == 4096
+    assert roce_calls[0]["pipe_tokens"] == 8067
+
+    # With language_model_only=True, RoCE omits the vision collective and keeps pipe_tokens=4096.
+    lm_only_cfg = PreparationConfig(
+        parameters=replace(params, vision=replace(params.vision, language_model_only=True)),
+        devices=(0, 1),
+    )
+    lm_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_roce_runtime",
+        lambda _group, _device, **kw: lm_calls.append(kw) or roce_rt,
+    )
+    c_lm, p_lm, v_lm, vis_lm = m5_bootstrap._collective_runtimes(
+        lm_only_cfg,
+        model_cfg,
+        slots=slots,
+        world_size=2,
+        group=object(),
+        device=torch.device("cpu"),
+        coordinator=SimpleNamespace(spans_hosts=True),
+        core_storage=None,
+    )
+    assert c_lm is roce_rt and p_lm is roce_rt and v_lm is roce_rt and vis_lm is None
+    assert lm_calls[0]["pipe_tokens"] == 4096
     assert roce_calls[0]["hidden_size"] == 3072
     assert roce_calls[0]["gather_bytes"] == max(
         m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=2)
@@ -1901,7 +2812,7 @@ def _mistral5_tp2_dma_prefill_parity_rank(rank: int, rendezvous: str) -> None:
         storage = CoreStorage(rank=rank, world=2, device=rank)
         try:
             with storage:
-                one_shot, prefill_dma, vocab_rt = _collective_runtimes(
+                one_shot, prefill_dma, vocab_rt, vision_rt = _collective_runtimes(
                     cfg,
                     model_cfg,
                     slots=cfg.request_capacity,
@@ -1915,6 +2826,7 @@ def _mistral5_tp2_dma_prefill_parity_rank(rank: int, rendezvous: str) -> None:
                 assert one_shot is not None
                 assert prefill_dma is not None
                 assert vocab_rt is not None
+                assert vision_rt is prefill_dma
                 rt_small = _prefill_collective_runtime(512, one_shot, prefill_dma)
                 rt_large = _prefill_collective_runtime(prefill_chunk, one_shot, prefill_dma)
                 assert rt_small is one_shot
@@ -1933,6 +2845,7 @@ def _mistral5_tp2_dma_prefill_parity_rank(rank: int, rendezvous: str) -> None:
                         ("oneshot.512x3072", 512, hidden, rt_small),
                         ("dma.4096x3072", prefill_chunk, hidden, rt_large),
                         ("dma.4096x768", prefill_chunk, latent, rt_large),
+                        ("dma.vision.12100x2048", 12100, 2048, vision_rt),
                     ]
                     ops = []
                     for name, rows, cols, rt in cases:
@@ -2612,3 +3525,23 @@ def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int)
     assert ns_mx == {"gdp_quantization": "mxfp8"}
     assert t_bf != t_mx
     assert id_bf != id_mx
+
+
+def test_vision_all_reduce_tokens_uses_parsed_vision_hidden_size():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from ignition.parameters import VisionParameters
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig, _vision_all_reduce_tokens
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+
+    cfg = PreparationConfig()
+    cfg_lm_only = PreparationConfig(
+        parameters=replace(RECIPE.parameters, vision=VisionParameters(language_model_only=True))
+    )
+    model_default = SimpleNamespace(dim=3072, vision=SimpleNamespace(hidden_size=2048))
+    model_wider = SimpleNamespace(dim=3072, vision=SimpleNamespace(hidden_size=4096))
+    model_fallback = SimpleNamespace(dim=3072, vision=None)
+    assert _vision_all_reduce_tokens(cfg, model_default) == 8067
+    assert _vision_all_reduce_tokens(cfg, model_wider) == 16134
+    assert _vision_all_reduce_tokens(cfg, model_fallback) == 8067
+    assert _vision_all_reduce_tokens(cfg_lm_only, model_wider) == 0

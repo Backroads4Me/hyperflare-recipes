@@ -39,6 +39,28 @@ class MXFP8Activation:
 
         return mxfp8.dense_rows_from_bases(self.values, self.scale_rows, self.scale_mma)
 
+    def rows(self, tokens: int) -> MXFP8Activation:
+        if type(tokens) is not int or not 0 < tokens <= self.values.shape[0]:
+            raise ValueError("MXFP8Activation rows exceed allocated capacity")
+        from b12x.quantization import mxfp8
+
+        hidden = int(self.values.shape[1])
+        v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(tokens, hidden)
+        v_n = 1
+        for d in v_shape:
+            v_n *= d
+        r_n = 1
+        for d in r_shape:
+            r_n *= d
+        m_n = 1
+        for d in m_shape:
+            m_n *= d
+        return MXFP8Activation(
+            values=self.values.view(-1)[:v_n].view(v_shape),
+            scale_rows=self.scale_rows.view(-1)[:r_n].view(r_shape),
+            scale_mma=self.scale_mma.view(-1)[:m_n].view(m_shape),
+        )
+
 
 def allocate_mxfp8_activation(
     tokens: int,
@@ -46,6 +68,7 @@ def allocate_mxfp8_activation(
     device: torch.device | str,
     *,
     allocator=None,
+    scale_mma_allocator=None,
 ) -> MXFP8Activation:
     """Allocate contiguous MXFP8 activation buffers compatible with ``QuantizedProjection``.
 
@@ -57,8 +80,9 @@ def allocate_mxfp8_activation(
     n_tokens = int(tokens)
     values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(n_tokens, int(hidden))
     make = (lambda shape, dtype: torch.empty(shape, dtype=dtype, device=device)) if allocator is None else allocator
-    scale_mma = make(mma_shape, torch.uint8)
-    if n_tokens % 128 != 0:
+    make_scale_mma = make if scale_mma_allocator is None else scale_mma_allocator
+    scale_mma = make_scale_mma(mma_shape, torch.uint8)
+    if n_tokens % 128 != 0 and scale_mma.device.type != "meta":
         scale_mma.zero_()
     return MXFP8Activation(
         values=make(values_shape, torch.float8_e4m3fn),
@@ -374,7 +398,9 @@ def _validate_streams(streams: torch.Tensor) -> tuple[int, int, int, int, int]:
     return tokens, num_streams, hidden, int(streams.stride(0)), int(streams.stride(1))
 
 
-def _num_warps_for_block(block_size: int) -> int:
+def _num_warps_for_block(block_size: int, tokens: int = 1) -> int:
+    if block_size >= 4096 and tokens >= 1024:
+        return 32
     return min(max(block_size // 256, 4), 16)
 
 
@@ -404,7 +430,7 @@ def expand_embedding(
         HIDDEN_SIZE=hidden,
         NUM_STREAMS=num_streams,
         BLOCK_SIZE=block_size,
-        num_warps=_num_warps_for_block(block_size),
+        num_warps=_num_warps_for_block(block_size, tokens),
     )
     args = (x, out, x.stride(0), out.stride(0), out.stride(1))
     if torch.compiler.is_compiling():
@@ -455,7 +481,7 @@ def write_stream(
         NUM_STREAMS=num_streams,
         BLOCK_SIZE=block_size,
         EXTRA_UPDATE=extra_update is not None,
-        num_warps=_num_warps_for_block(block_size),
+        num_warps=_num_warps_for_block(block_size, tokens),
         enable_fp_fusion=False,
     )
     args = (
@@ -651,7 +677,7 @@ def _launch_fused_wide(
         QUANTIZE2=quantize2,
         WRITE=write,
         EXTRA_UPDATE=extra_update is not None,
-        num_warps=_num_warps_for_block(block_size),
+        num_warps=_num_warps_for_block(block_size, tokens),
         enable_fp_fusion=False,
     )
     grid = (num_rows, 1, 1)
@@ -842,7 +868,7 @@ class PreparedWideWriteDualRead:
             QUANTIZE2=self.emit_mxfp8_2,
             WRITE=self.write,
             EXTRA_UPDATE=self.extra_update,
-            num_warps=_num_warps_for_block(block_size),
+            num_warps=_num_warps_for_block(block_size, tokens),
             enable_fp_fusion=False,
         )
 

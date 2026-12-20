@@ -238,8 +238,18 @@ class GDPScratch:
         gated = make((tokens, output_dim), torch.bfloat16) if include_bf16_gated else None
         local_out = make((tokens, hidden), torch.bfloat16) if output is None else output
         reduced_out = local_out if world_size == 1 else make((tokens, hidden), torch.bfloat16)
+        # _gated_rms_norm_mxfp8 launches only `rows` programs and never rewrites padded
+        # M-tail rows [rows, ceil(rows / 128) * 128), so scale_mma must not alias
+        # overlay_slab (where sparse_mqa / dense_ffn can write 0xFF UE8M0 NaN bytes).
+        make_scale_mma = make if buffers is None else getattr(buffers, "dedicated_zeros", make)
         gated_mx = (
-            allocate_mxfp8_activation(tokens, output_dim, device, allocator=make)
+            allocate_mxfp8_activation(
+                tokens,
+                output_dim,
+                device,
+                allocator=make,
+                scale_mma_allocator=make_scale_mma,
+            )
             if include_mxfp8_gated
             else None
         )
@@ -259,14 +269,12 @@ class GDPScratch:
     def rows(self, tokens: int) -> GDPScratch:
         if type(tokens) is not int or not 0 < tokens <= self.projected_qkv_gate.shape[0]:
             raise ValueError("GDPScratch rows exceed allocated capacity")
-        if self.gated_mx is not None and tokens != self.projected_qkv_gate.shape[0]:
-            raise ValueError("GDPScratch.rows() cannot slice a scratch carrying packed MXFP8 gated_mx")
         sliced = {
             f.name: (None if getattr(self, f.name) is None else getattr(self, f.name)[:tokens])
             for f in fields(self)
             if f.name != "gated_mx"
         }
-        sliced["gated_mx"] = self.gated_mx
+        sliced["gated_mx"] = None if self.gated_mx is None else self.gated_mx.rows(tokens)
         return GDPScratch(**sliced)
 
 
