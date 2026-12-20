@@ -1091,7 +1091,6 @@ class Mistral5WeightLoader(DirectWeightLoader):
         *,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
-        draft_head: object | None = None,
         temporary: bool = False,
     ) -> MTPWeights:
         """Load the 1-layer Mistral 5 MTP drafter weights."""
@@ -1139,5 +1138,5 @@ class Mistral5WeightLoader(DirectWeightLoader):
             attention=attention,
             ffn_norm=ffn_norm,
             ffn=ffn,
-            draft_head=draft_head,
+            draft_head=None,
         )

@@ -226,7 +226,7 @@ def test_nvfp4_draft_head_scale_search_and_norm_importance_reduce_logit_error():
     gen = torch.Generator(device=device).manual_seed(202612)
     vocab, hidden, tokens = 1024, 512, 32
     weight = (torch.randn((vocab, hidden), generator=gen, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
-    # Add realistic sparse weight outliers and 20x activation channel outliers aligned with norm_weight.
+    # Add sparse weight outliers adjacent to 8x RMS (64x squared importance) activation outliers aligned with norm_weight.
     outlier_cols = torch.tensor([5, 37, 101, 211, 333, 449], device=device)
     weight[:, outlier_cols + 1] *= 4.0
 

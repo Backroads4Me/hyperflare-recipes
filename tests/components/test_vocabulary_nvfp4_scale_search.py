@@ -150,10 +150,16 @@ def test_nvfp4_block_scale_search_beats_rtn_and_is_chunk_invariant(monkeypatch) 
     norm_w = torch.full((cols,), 2.0, dtype=torch.bfloat16)
     norm_w[[3, 19, 35, 67]] = 12.0
     imp = norm_channel_importance(norm_w)
+    # Exercise non-contiguous 1D FP32 channel_importance slice (reshape, not view).
+    imp_noncontig = torch.empty(cols * 2, dtype=torch.float32)
+    imp_noncontig[0::2] = imp
+    imp_noncontig[1::2] = 0.0
+    imp_slice = imp_noncontig[::2]
+    assert not imp_slice.is_contiguous()
     w_packed = _quantize_nvfp4_blocks(
         rows, cols, device=weight.device, rows_per_chunk=48, max_abs=max_abs,
         read_chunk=lambda s, e: weight[s:e].float(),
-        channel_importance=imp,
+        channel_importance=imp_slice,
     )
     w_deq = _dequantize_packed_nvfp4(w_packed.values, w_packed.scales, w_packed.global_scale).view(rows, cols)
     weighted_mse_opt = ((opt_deq - weight.float()).pow(2) * imp.unsqueeze(0)).mean().item()
@@ -227,8 +233,7 @@ def test_mistral5_quantize_draft_head_forwards_norm_importance(monkeypatch) -> N
         def load_block(self, *args, **kwargs):
             return SimpleNamespace()
 
-        def load_mtp(self, layer_idx=0, *, prepare_b12x=True, draft_head=None):
-            assert draft_head is None
+        def load_mtp(self, layer_idx=0, *, prepare_b12x=True):
             return fake_mtp
 
     monkeypatch.setattr(m5_weights, "Mistral5WeightLoader", _FakeLoader)
