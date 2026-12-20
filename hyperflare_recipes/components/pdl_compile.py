@@ -22,11 +22,14 @@ def supports_triton_pdl(device: torch.device | str | int | None) -> bool:
         return False
     try:
         resolved = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RuntimeError):
         return False
     if resolved.type != "cuda" or not torch.cuda.is_available():
         return False
-    major, _ = torch.cuda.get_device_capability(resolved)
+    try:
+        major, _ = torch.cuda.get_device_capability(resolved)
+    except (AssertionError, RuntimeError, ValueError):
+        return False
     return major >= _MIN_PDL_MAJOR
 
 
@@ -34,10 +37,13 @@ def pdl_compile_options(
     device: torch.device | str | int | None,
     base: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Return Inductor compile options enabling ``triton.enable_pdl`` on CC >= 9.0 CUDA devices.
+    """Return Inductor compile-option overrides enabling ``triton.enable_pdl`` on CC >= 9.0 CUDA devices.
 
-    Caller-supplied ``base`` entries are preserved without mutating ``base``. An explicit
-    ``"triton.enable_pdl"`` entry in ``base`` takes precedence over the hardware default.
+    ``ignition.preparation.capture.ForwardCache`` merges returned overrides over
+    ``ignition.preparation.compilation._OPTIONS`` for both compilation and cache
+    keying. Caller-supplied ``base`` entries are preserved without mutating
+    ``base``, and an explicit ``"triton.enable_pdl"`` entry in ``base`` takes
+    precedence over the hardware default.
     """
     merged = dict(base) if base is not None else None
     if merged is not None and "triton.enable_pdl" in merged:

@@ -687,3 +687,17 @@
     `hyperflare_recipes/recipes/deepseek41/dcp.py` once `flashinfer#622` is on
     `flashinfer@main`, and close once wired DCP export and native serving pass
     parity checks on supported SM120 topologies.
+
+[ ] Qualify default-on same-stream Triton PDL (`triton.enable_pdl=True` via
+    `hyperflare_recipes/components/pdl_compile.py`) across the remaining
+    supported architectures and compiled recipe configurations: SM103 and SM121
+    exported-core execution, MLA (`deepseek4`, `deepseek41`, `glm53`, `kimi3`,
+    `kimi31`), W4A8 (`mistral5`), and the remaining compiled recipes, multi-GPU
+    TP exports, vision graphs, and `--autotune-effort default` parity and
+    performance once the pre-existing b12x race-context issue in
+    `flashinfer/experimental/b12x/preparation/_measurement.py` is resolved.
+    SM120 `inkling-2-mini` TP1 exported-core native `flare run` serving
+    (`--autotune-effort off --language-model-only`) and SM >= 9.0 CUDA
+    `capture_forwards` programmatic-edge and replay checks are verified. Close
+    once SM103/SM121 and the remaining compiled recipe families pass
+    exported-core parity and native serving qualification.

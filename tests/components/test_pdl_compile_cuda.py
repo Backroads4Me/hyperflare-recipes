@@ -80,35 +80,37 @@ def test_capture_forwards_with_pdl_compile_options_emits_programmatic_edges_and_
 
     stream_base = torch.cuda.Stream(device=device)
     pool_base = torch.cuda.graph_pool_handle()
-    graphs_base, _ = capture_forwards(
-        {"decode1": _DecodeStep(src, scale, out_base)},
-        signatures,
-        session=session,
-        device=device,
-        stream=stream_base,
-        pool=pool_base,
-        compile_decoder=True,
-        cache_root=tmp_path / "cache",
-        retain_graphs=True,
-        compile_options=None,
-    )
-
     stream_pdl = torch.cuda.Stream(device=device)
     pool_pdl = torch.cuda.graph_pool_handle()
-    graphs_pdl, _ = capture_forwards(
-        {"decode1": _DecodeStep(src, scale, out_pdl)},
-        signatures,
-        session=session,
-        device=device,
-        stream=stream_pdl,
-        pool=pool_pdl,
-        compile_decoder=True,
-        cache_root=tmp_path / "cache",
-        retain_graphs=True,
-        compile_options=pdl_compile_options(device),
-    )
+    graphs_base = None
+    graphs_pdl = None
 
     try:
+        graphs_base, _ = capture_forwards(
+            {"decode1": _DecodeStep(src, scale, out_base)},
+            signatures,
+            session=session,
+            device=device,
+            stream=stream_base,
+            pool=pool_base,
+            compile_decoder=True,
+            cache_root=tmp_path / "cache",
+            retain_graphs=True,
+            compile_options=None,
+        )
+        graphs_pdl, _ = capture_forwards(
+            {"decode1": _DecodeStep(src, scale, out_pdl)},
+            signatures,
+            session=session,
+            device=device,
+            stream=stream_pdl,
+            pool=pool_pdl,
+            compile_decoder=True,
+            cache_root=tmp_path / "cache",
+            retain_graphs=True,
+            compile_options=pdl_compile_options(device),
+        )
+
         base_edges = _graph_edges(graphs_base["decode1"].raw_cuda_graph())
         pdl_edges = _graph_edges(graphs_pdl["decode1"].raw_cuda_graph())
 
@@ -130,5 +132,7 @@ def test_capture_forwards_with_pdl_compile_options_emits_programmatic_edges_and_
             f"PDL replay differed from baseline: max abs {(out_base.float() - out_pdl.float()).abs().max().item()}"
         )
     finally:
-        reset_captured_graphs(graphs_base)
-        reset_captured_graphs(graphs_pdl)
+        if graphs_base:
+            reset_captured_graphs(graphs_base)
+        if graphs_pdl:
+            reset_captured_graphs(graphs_pdl)
