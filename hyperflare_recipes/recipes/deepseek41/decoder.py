@@ -3566,6 +3566,11 @@ class PreparedLayer:
             )
             if (self.row_shard_dma or self.row_shard_roce) and self.engram.row_shard is None:
                 raise ValueError("row-sharded prefill requires full-projection Engram all-gather")
+        self._engram_inplace_kw = (
+            {"inplace": True}
+            if (self.mode == "prefill" and getattr(self.engram, "supports_inplace_mix", False))
+            else {}
+        )
         source = s.engram_residual if self.engram is not None else s.residual
         options = dict(
             rms_eps=text["rms_norm_eps"],
@@ -6128,7 +6133,7 @@ class PreparedLayer:
         if steering is not None and token_scale is None:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
         if self.engram is not None:
-            eng_ip_kw = {"inplace": True} if getattr(self.engram, "supports_inplace_mix", False) else {}
+            eng_ip_kw = getattr(self, "_engram_inplace_kw", {})
             if engram_gathered is not None:
                 incoming = (
                     self.engram.mix(
@@ -6313,6 +6318,7 @@ class PreparedLayer:
             if async_csf_enabled and pending_csf_a is None:
                 pending_csf_a = self.experts.start_async_csf_w1(anchor_tensor)
 
+        eng_ip_kw = getattr(self, "_engram_inplace_kw", {})
         if self.engram is not None:
             if incoming_post is not None and self.pipelined_attn_hc:
                 if len(incoming) == 8:
@@ -6544,7 +6550,6 @@ class PreparedLayer:
                                 proj_a, proj_b = self.engram.stream_project_dual(full, **stream_kw)
                                 engram_prefetched_blk0 = engram_prefetched_blk1 = None
                                 full = None
-                                eng_ip_kw = {"inplace": True} if getattr(self.engram, "supports_inplace_mix", False) else {}
                                 if deferred_post_a and getattr(self.engram, "supports_fused_post_mix_half", False):
                                     src_a = self.engram.mix_half_from_post(
                                         prev_mlp_a,
@@ -6618,7 +6623,6 @@ class PreparedLayer:
                                 proj_a, proj_b = self.engram.stream_project_dual(full, **stream_plain_kw)
                                 engram_prefetched_blk0 = engram_prefetched_blk1 = None
                                 full = None
-                                eng_ip_kw = {"inplace": True} if getattr(self.engram, "supports_inplace_mix", False) else {}
                                 if deferred_post_a and getattr(self.engram, "supports_fused_post_mix_half", False):
                                     src_a = self.engram.mix_half_from_post(
                                         prev_mlp_a,
@@ -6643,7 +6647,6 @@ class PreparedLayer:
                                 out_b = None
                                 incoming = (src_a, src_b)
                         else:
-                            eng_ip_kw = {"inplace": True} if getattr(self.engram, "supports_inplace_mix", False) else {}
                             out_a = _ensure_out_a()
                             ga, gb = self.engram.split_gathered_halves(engram_gathered)
                             mlp_b = _finish_engram_mlp_b(p_mlp_b, gb)
@@ -6686,14 +6689,12 @@ class PreparedLayer:
                         )
                         deferred_engram = True
                 else:
-                    eng_ip_kw = {"inplace": True} if getattr(self.engram, "supports_inplace_mix", False) else {}
                     out_a = _ensure_out_a()
                     mlp_b = _finish_engram_mlp_b(p_mlp_b, out_a)
                     out_b = incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b)
                     mixed = self.engram(torch.cat((out_a, out_b), dim=0), metadata, **eng_ip_kw)
                     incoming = (mixed[:s_tok], mixed[s_tok:])
             else:
-                eng_ip_kw = {"inplace": True} if getattr(self.engram, "supports_inplace_mix", False) else {}
                 if len(incoming) == 2 and incoming[1] is None and deferred_src_b is not None:
                     incoming = (incoming[0], _resolve_src_b(None, incoming[0]))
                 res_cat = torch.cat(incoming, dim=0)
@@ -6833,7 +6834,6 @@ class PreparedLayer:
             else:
                 proj = self.engram.project_gathered_half(engram_gathered_b, **proj_kw)
                 engram_gathered_b = None
-            eng_ip_kw = {"inplace": True} if getattr(self.engram, "supports_inplace_mix", False) else {}
             return self.engram.mix_half(out_half, proj, metadata, half_idx, **eng_ip_kw)
 
         _attn_hc_emit = bool(getattr(self, "attn_hc_emit_mxfp8", False))
@@ -9738,11 +9738,7 @@ class PreparedLayer:
             _launch_engram_side(incoming[0])
         if self.engram is not None:
             blk0_kw = {"prefetched_blk0": engram_prefetched_blk0} if engram_prefetched_blk0 is not None else {}
-            eng_ip_kw = (
-                {"inplace": True}
-                if (self.mode == "prefill" and getattr(self.engram, "supports_inplace_mix", False))
-                else {}
-            )
+            eng_ip_kw = getattr(self, "_engram_inplace_kw", {})
             if engram_gathered is not None:
                 incoming = (
                     self.engram.mix(
