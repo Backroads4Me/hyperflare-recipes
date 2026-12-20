@@ -71,8 +71,8 @@ Copyright (c) 2023 DeepSeek
 The MIT license supplied with the DeepSeek recipe assets is retained at
 hyperflare_recipes/recipes/deepseek41/assets/LICENSE.
 
-Fraser Price (SM120 persistent DeepSeek-V4.1 decode and vocabulary-parallel sampling)
-------------------------------------------------------------------------------------
+Fraser Price (vocabulary-parallel sampling)
+-------------------------------------------
 Copyright 2026 Fraser Price
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 Source: https://huggingface.co/fraserprice/DeepSeek-4.1-Flash-1017-BRRR (revision e23ec13ccbe2)
@@ -84,15 +84,3 @@ revision e23ec13ccbe2). Hyperflare Recipes extends the design with FP32
 probabilities throughout, deferred two-position correction tiles, raw generation
 logprobs, and grammar masks for Flare's speculative execution contract. The
 upstream copyright notice is retained in that source file.
-
-hyperflare_recipes/components/ds41_mxfp4_megakernel.py,
-hyperflare_recipes/components/ds41_trellismx_megakernel.py, and the
-DeepSeek-V4.1 decode megakernel wiring in
-hyperflare_recipes/recipes/deepseek41/{decoder.py,tp3_policy.py} invoke the
-SM120 persistent post-attention decoder megakernels in
-local-inference-lab/flashinfer (b12x), whose fused post-attention pipeline
-architecture, 40x128 chunk-pipelined PCIe AllReduce overlap, mHC/Sinkhorn-20
-stages, and lock-free route-table coalescing derive from Fraser Price's
-persistent SM120 DeepSeek-V4.1 decoder implementation
-(src/brrr/kernels/decoder.cu, revision e23ec13ccbe2), rewritten in CuTe DSL and
-extended in b12x.
