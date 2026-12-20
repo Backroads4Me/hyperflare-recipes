@@ -80,6 +80,16 @@ def _b12x_engram_mix_blocks4_fn():
     return fn if callable(fn) else None
 
 
+def _b12x_cute_engram_fn(name: str):
+    """Return a native b12x CuTe Engram kernel that caches ``state`` in registers before storing, or None."""
+    try:
+        from b12x.norm.hyperconnection import _cute as _hc_cute
+    except Exception:
+        return None
+    fn = getattr(_hc_cute, name, None)
+    return fn if callable(fn) else None
+
+
 def _runtime_supports_scratch_views(runtime) -> bool:
     return bool(
         callable(getattr(runtime, "all_gather_to_scratch", None))
@@ -2355,10 +2365,179 @@ def _fake_engram_mix_blocks4_op(state, b0, b1, b2, b3, norm_weight, mask, out, e
     pass
 
 
+@triton.jit
+def _engram_mix_flat_inplace_kernel(
+    STATE, PROJ, NORM_W, MASK, EPS,
+    HIDDEN: tl.constexpr, STREAMS: tl.constexpr, TILE: tl.constexpr, HAS_MASK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    token = row // STREAMS
+    stream_id = row % STREAMS
+    state_base = row * HIDDEN
+    weight_base = stream_id * HIDDEN
+    proj_k_base = token * ((STREAMS + 1) * HIDDEN) + stream_id * HIDDEN
+    proj_v_base = token * ((STREAMS + 1) * HIDDEN) + STREAMS * HIDDEN
+    tiles_per_hidden: tl.constexpr = HIDDEN // TILE
+    idx = tl.arange(0, TILE)
+
+    h_sq = tl.zeros((TILE,), dtype=tl.float32)
+    k_sq = tl.zeros((TILE,), dtype=tl.float32)
+    dot_acc = tl.zeros((TILE,), dtype=tl.float32)
+    for t in tl.static_range(tiles_per_hidden):
+        col = t * TILE + idx
+        h = tl.load(STATE + state_base + col).to(tl.float32)
+        w = tl.load(NORM_W + weight_base + col).to(tl.float32)
+        k = tl.load(PROJ + proj_k_base + col).to(tl.float32)
+        h_sq += h * h
+        k_sq += k * k
+        dot_acc += (h * w) * k
+
+    inv_hidden = 1.0 / float(HIDDEN)
+    rstd = tl.rsqrt(tl.sum(h_sq, axis=0) * inv_hidden + EPS) * tl.rsqrt(tl.sum(k_sq, axis=0) * inv_hidden + EPS)
+    dot = tl.sum(dot_acc, axis=0) * rstd * (float(HIDDEN) ** -0.5)
+    magnitude = tl.sqrt(tl.maximum(tl.abs(dot), 1.0e-6))
+    mag_bits = magnitude.to(tl.uint32, bitcast=True)
+    dot_bits = dot.to(tl.uint32, bitcast=True)
+    signed = ((mag_bits & 0x7FFFFFFF) | (dot_bits & 0x80000000)).to(tl.float32, bitcast=True)
+    gate = tl.sigmoid(signed)
+    if HAS_MASK:
+        tok_ok = tl.load(MASK + token).to(tl.int1)
+        gate = tl.where(tok_ok, gate, 0.0)
+
+    for t in tl.static_range(tiles_per_hidden):
+        col = t * TILE + idx
+        h = tl.load(STATE + state_base + col).to(tl.float32)
+        v = tl.load(PROJ + proj_v_base + col).to(tl.float32)
+        tl.store(STATE + state_base + col, (h + gate * v).to(tl.bfloat16))
+
+
+def _engram_mix_flat_cpu(state, projected, norm_weight, mask, out, eps: float) -> None:
+    tokens = state.shape[0]
+    hidden = state.shape[1] // 4
+    proj = projected.view(tokens, 5, hidden).to(torch.float32)
+    h = state.view(tokens, 4, hidden).to(torch.float32)
+    w = norm_weight.view(4, hidden).to(torch.float32)
+    k = proj[:, :4, :]
+    v = proj[:, 4:5, :]
+    rstd = torch.rsqrt((h * h).mean(dim=-1) + eps) * torch.rsqrt((k * k).mean(dim=-1) + eps)
+    dot = ((h * w.unsqueeze(0)) * k).sum(dim=-1) * rstd * (hidden**-0.5)
+    magnitude = torch.sqrt(dot.abs().clamp_min(1.0e-6))
+    signed = torch.copysign(magnitude, dot)
+    gate = torch.sigmoid(signed)
+    if mask is not None:
+        gate = torch.where(mask[:, None], gate, torch.zeros_like(gate))
+    mixed = (h + gate.unsqueeze(-1) * v).to(state.dtype)
+    out.copy_(mixed.view(tokens, 4 * hidden))
+
+
+@torch.library.custom_op("flare::engram_mix_inplace", mutates_args=("state",))
+def _engram_mix_inplace_op(
+    state: torch.Tensor,
+    projected: torch.Tensor,
+    norm_weight: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+) -> None:
+    tokens = state.shape[0]
+    if tokens == 0:
+        return
+    hidden = state.shape[1] // 4
+    if state.is_cuda:
+        cute_fn = _b12x_cute_engram_fn("engram_mix")
+        if cute_fn is not None:
+            cute_fn(
+                state, projected, norm_weight, mask, state,
+                eps=float(eps), streams=4, hidden_size=hidden,
+            )
+            return
+        if hidden % 256 == 0:
+            _engram_mix_flat_inplace_kernel[(tokens * 4,)](
+                state, projected, norm_weight, state if mask is None else mask, float(eps),
+                HIDDEN=hidden, STREAMS=4, TILE=256, HAS_MASK=mask is not None, num_warps=8,
+            )
+            return
+    _engram_mix_flat_cpu(state, projected, norm_weight, mask, state, float(eps))
+
+
+@_engram_mix_inplace_op.register_fake
+def _fake_engram_mix_inplace_op(state, projected, norm_weight, mask, eps):
+    pass
+
+
+@torch.library.custom_op("flare::engram_mix_blocks4_inplace", mutates_args=("state",))
+def _engram_mix_blocks4_inplace_op(
+    state: torch.Tensor,
+    b0: torch.Tensor, b1: torch.Tensor, b2: torch.Tensor, b3: torch.Tensor,
+    norm_weight: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+    use_cute: bool = True,
+) -> None:
+    tokens = state.shape[0]
+    if tokens == 0:
+        return
+    hidden = state.shape[1] // 4
+    block_out = b0.shape[1]
+    if state.is_cuda:
+        if use_cute:
+            cute_fn = _b12x_cute_engram_fn("engram_mix_blocks4")
+            if cute_fn is not None:
+                cute_fn(
+                    state, b0, b1, b2, b3, norm_weight, mask, state,
+                    eps=float(eps), streams=4, hidden_size=hidden,
+                )
+                return
+        if hidden % 256 == 0 and block_out % 256 == 0:
+            _engram_mix_blocks4_kernel[(tokens * 4,)](
+                state, b0, b1, b2, b3, norm_weight, state if mask is None else mask, state, float(eps),
+                HIDDEN=hidden, BLOCK_OUT=block_out, STREAMS=4, TILE=256, HAS_MASK=mask is not None, num_warps=8,
+            )
+            return
+    _engram_mix_blocks4_cpu(state, b0, b1, b2, b3, norm_weight, mask, state, float(eps))
+
+
+@_engram_mix_blocks4_inplace_op.register_fake
+def _fake_engram_mix_blocks4_inplace_op(state, b0, b1, b2, b3, norm_weight, mask, eps, use_cute=True):
+    pass
+
+
+@torch.library.custom_op("flare::fused_post_engram_mix_blocks4_inplace", mutates_args=("prev_res",))
+def _fused_post_engram_mix_blocks4_inplace_op(
+    x: torch.Tensor,
+    prev_res: torch.Tensor,
+    prev_post: torch.Tensor,
+    prev_comb: torch.Tensor,
+    b0: torch.Tensor, b1: torch.Tensor, b2: torch.Tensor, b3: torch.Tensor,
+    norm_weight: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+) -> None:
+    cute_fn = _b12x_cute_engram_fn("fused_post_engram_mix_blocks4")
+    if cute_fn is None:
+        raise RuntimeError("b12x CuTe fused_post_engram_mix_blocks4 kernel is unavailable")
+    cute_fn(
+        x, prev_res, prev_post, prev_comb, b0, b1, b2, b3, norm_weight, mask, prev_res,
+        eps=float(eps),
+    )
+
+
+@_fused_post_engram_mix_blocks4_inplace_op.register_fake
+def _fake_fused_post_engram_mix_blocks4_inplace_op(
+    x, prev_res, prev_post, prev_comb, b0, b1, b2, b3, norm_weight, mask, eps
+):
+    pass
+
+
 def _engram_mix_blocks4(
     state: torch.Tensor, blocks: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     norm_weight: torch.Tensor, mask: torch.Tensor | None, *, eps: float, plan=None, use_cute: bool = True,
+    inplace: bool = False,
 ) -> torch.Tensor:
+    if inplace and state.is_contiguous() and state.dtype == torch.bfloat16:
+        _engram_mix_blocks4_inplace_op(
+            state, blocks[0], blocks[1], blocks[2], blocks[3], norm_weight, mask, float(eps), bool(use_cute)
+        )
+        return state
     out = torch.empty_like(state)
     if use_cute and state.is_cuda:
         cute_fn = _b12x_engram_mix_blocks4_fn()
@@ -2775,6 +2954,7 @@ class _GatheredRankBlockProjection:
 
 class PreparedEngram:
     SIDE_PURPOSE = "ds41-engram"
+    supports_inplace_mix = True
 
     def __init__(
         self,
@@ -3503,6 +3683,12 @@ class PreparedEngram:
                     session=session, name=name + ".projection", workspace=workspace, activation_mode="auto",
                     examples=examples, example_role="engram.projection",
                 ).functional(session=session)
+                if self.row_shard_indices is not None and self.shard_rows >= 256 and 2 * self.shard_rows == mix_tokens:
+                    self.projection_half = QuantizedProjection(
+                        gathered[: self.shard_rows], weights["projection_full"], projected[: self.shard_rows],
+                        session=session, name=name + ".projection_half", workspace=workspace, activation_mode="auto",
+                        examples=examples, example_role="engram.projection_half",
+                    ).functional(session=session)
             self.reduce = None
         else:
             self.projection = QuantizedProjection(
@@ -4391,16 +4577,27 @@ class PreparedEngram:
             return self.projection(full, rank_bufs=self.gather_projection_rank_blocks())
         return self.projection(full)
 
+    def project_gathered_half(self, half_gathered, *, proj_weight_chunks=None, rank_bufs=None):
+        if self.projection_half is None:
+            raise RuntimeError("project_gathered_half requires a half-chunk Engram projection")
+        if self.use_projection_gather:
+            if rank_bufs is not None:
+                return self.projection_half(half_gathered, rank_bufs=rank_bufs)
+            if proj_weight_chunks:
+                return self.projection_half(half_gathered, weight_chunks=proj_weight_chunks)
+            return self.projection_half(half_gathered, rank_bufs=self.gather_projection_rank_blocks())
+        return self.projection_half(half_gathered)
+
     def project(self, source, metadata):
         local = self.lookup_local(source, metadata)
         return self.projection(local)
 
-    def mix(self, source, projected, metadata):
+    def mix(self, source, projected, metadata, *, inplace: bool = False):
         mask = (metadata.positions >= 0) & (metadata.token_ids < 129280)
         if self.row_shard_indices is not None:
             mask = torch.index_select(mask, 0, self.row_shard_indices)
+        rows = source.shape[0]
         if isinstance(projected, tuple):
-            rows = source.shape[0]
             if (
                 len(projected) == 4
                 and projected[0].shape == (rows, 6400)
@@ -4414,17 +4611,21 @@ class PreparedEngram:
                     eps=self.eps,
                     plan=self.mix_blocks4_plan,
                     use_cute=self.use_cute_blocks4_mix,
+                    inplace=inplace,
                 )
                 return mixed.view_as(source)
             projected = torch.cat(projected, dim=1)
+        if inplace and source.is_contiguous() and source.dtype == torch.bfloat16:
+            _engram_mix_inplace_op(source.view(rows, -1), projected, self.norm_weight, mask, float(self.eps))
+            return source
         output = torch.empty_like(source)
         hyperconnection.run_engram_mix(
-            source.view(source.shape[0], -1), projected, self.norm_weight,
-            eps=self.eps, plan=self.mix_plan, out=output.view(source.shape[0], -1), token_mask=mask,
+            source.view(rows, -1), projected, self.norm_weight,
+            eps=self.eps, plan=self.mix_plan, out=output.view(rows, -1), token_mask=mask,
         )
         return output
 
-    def mix_half(self, source, projected, metadata, half_idx):
+    def mix_half(self, source, projected, metadata, half_idx, *, inplace: bool = False):
         if self.row_shard_indices is None:
             raise ValueError("half-chunk Engram mixing requires row-sharded Engram")
         shard_rows = source.shape[0]
@@ -4436,9 +4637,13 @@ class PreparedEngram:
                 mixed = _engram_mix_blocks4(
                     source.view(shard_rows, -1), projected, self.norm_weight, mask,
                     eps=self.eps, plan=self.mix_blocks4_plan, use_cute=self.use_cute_blocks4_mix,
+                    inplace=inplace,
                 )
                 return mixed.view_as(source)
             projected = torch.cat(projected, dim=1)
+        if inplace and source.is_contiguous() and source.dtype == torch.bfloat16:
+            _engram_mix_inplace_op(source.view(shard_rows, -1), projected, self.norm_weight, mask, float(self.eps))
+            return source
         output = torch.empty_like(source)
         hyperconnection.run_engram_mix(
             source.view(shard_rows, -1), projected, self.norm_weight,
@@ -4447,7 +4652,8 @@ class PreparedEngram:
         return output
 
     def mix_half_from_post(
-        self, mlp_out, prev_res, prev_post, prev_comb, projected, metadata, half_idx, *, fallback_post
+        self, mlp_out, prev_res, prev_post, prev_comb, projected, metadata, half_idx, *, fallback_post,
+        inplace: bool = False,
     ):
         """Fused ``incoming_post + mix_half`` via native b12x CuTe kernel when supported, else clean fallback."""
         if (
@@ -4468,6 +4674,18 @@ class PreparedEngram:
             sl = slice(0, shard_rows) if half_idx == 0 else slice(shard_rows, 2 * shard_rows)
             mask = (metadata.positions >= 0) & (metadata.token_ids < 129280)
             mask = torch.index_select(mask, 0, self.row_shard_indices[sl])
+            if (
+                inplace
+                and prev_res.is_contiguous()
+                and prev_res.dtype == torch.bfloat16
+                and _b12x_cute_engram_fn("fused_post_engram_mix_blocks4") is not None
+            ):
+                _fused_post_engram_mix_blocks4_inplace_op(
+                    mlp_out, prev_res, prev_post, prev_comb,
+                    projected[0], projected[1], projected[2], projected[3],
+                    self.norm_weight, mask, float(self.eps),
+                )
+                return prev_res
             output = torch.empty_like(prev_res)
             torch.ops.b12x.hyperconnection_fused_post_engram_mix_blocks4(
                 mlp_out, prev_res, prev_post, prev_comb,
@@ -4476,13 +4694,13 @@ class PreparedEngram:
             )
             return output
         out_half = fallback_post(mlp_out, prev_res, prev_post, prev_comb)
-        return self.mix_half(out_half, projected, metadata, half_idx)
+        return self.mix_half(out_half, projected, metadata, half_idx, inplace=inplace)
 
-    def __call__(self, source, metadata, *, projected=None, prefetched_blk0=None):
+    def __call__(self, source, metadata, *, projected=None, prefetched_blk0=None, inplace: bool = False):
         if projected is not None:
             if len(self.bounds) != 1:
                 raise ValueError("a precomputed Engram projection needs a single-chunk Engram layer")
-            return self.mix(source, projected, metadata)
+            return self.mix(source, projected, metadata, inplace=inplace)
         if self.use_all_gather:
             local = self.lookup_local(source, metadata)
             chunks = [
@@ -4490,24 +4708,30 @@ class PreparedEngram:
                 for (begin, end), part in zip(self.gather_bounds, self.gather_parts, strict=True)
             ]
             projected = self.project_gathered(chunks, prefetched_blk0=prefetched_blk0)
-            return self.mix(source, projected, metadata)
+            return self.mix(source, projected, metadata, inplace=inplace)
         if self.chunked:
             local_full = self.lookup_local(source, metadata)
-            parts = []
+            can_inplace = inplace and source.is_contiguous() and source.dtype == torch.bfloat16
+            parts = None if can_inplace else []
             for begin, end in self.bounds:
                 sub = local_full[begin:end]
                 p = self.projection(sub)
                 if self.sharded:
                     p = self.reduce(p.view(-1, 5120)).view(end - begin, 25600)
                 mask = (metadata.positions[begin:end] >= 0) & (metadata.token_ids[begin:end] < 129280)
-                out_c = torch.empty_like(source[begin:end])
-                hyperconnection.run_engram_mix(
-                    source[begin:end].view(end - begin, -1), p, self.norm_weight,
-                    eps=self.eps, plan=self.mix_plan, out=out_c.view(end - begin, -1), token_mask=mask,
-                )
-                parts.append(out_c)
-            return torch.cat(parts, dim=0)
+                if can_inplace:
+                    _engram_mix_inplace_op(
+                        source[begin:end].view(end - begin, -1), p, self.norm_weight, mask, float(self.eps)
+                    )
+                else:
+                    out_c = torch.empty_like(source[begin:end])
+                    hyperconnection.run_engram_mix(
+                        source[begin:end].view(end - begin, -1), p, self.norm_weight,
+                        eps=self.eps, plan=self.mix_plan, out=out_c.view(end - begin, -1), token_mask=mask,
+                    )
+                    parts.append(out_c)
+            return source if can_inplace else torch.cat(parts, dim=0)
         projected = self.project(source, metadata)
         if self.sharded:
             projected = self.reduce(projected.view(-1, 5120)).view(source.shape[0], 25600)
-        return self.mix(source, projected, metadata)
+        return self.mix(source, projected, metadata, inplace=inplace)
