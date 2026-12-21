@@ -16,6 +16,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from ignition.components.sampling import RUNNING
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
@@ -33,9 +34,17 @@ ALLOWED_MARKOV_BATCHED_OPTS = (0, 1, 2, 3)
 DEFAULT_MARKOV_BATCHED_OPT = 3
 
 _TARGET_DOMAIN = TARGET_RNG_DOMAIN
+_GUMBEL_COUNTER_DOMAIN = 0x47554D42
 _INV_2POW32 = 2.3283064365386963e-10
+_MAX_UNIFORM_F32 = 0.9999999403953552
 _DEFAULT_BLOCK = 256
 _BATCHED_MARKOV_BLOCK = 128
+
+
+def _launch_op(op, args: tuple) -> None:
+    # Skip reading op.compiled during compilation so AOT guard serialization never captures CompiledKernel.
+    compiled = None if torch.compiler.is_compiling() else op.compiled
+    launch_triton(op.kernel, compiled, args, op.grid, **op.options)
 
 
 def verification_summary_words(width: int) -> int:
@@ -74,20 +83,20 @@ def _draw_reservation(width: int) -> int:
     return max(4, ((int(width) + 3) // 4) * 4)
 
 
-def _philox_uniform_f32(seed, lo_u32, hi_u32, lane_u32, domain_u32):
-    """Return a uniform FP32 draw in (0, 1) from Philox4x32-10."""
-    bits, _, _, _ = tl.philox(seed, lo_u32, hi_u32, lane_u32, domain_u32)
-    return (bits.to(tl.float32) + 0.5) * _INV_2POW32
-
-
-_philox_uniform_f32 = triton.jit(_philox_uniform_f32)
+@triton.jit
+def _philox_uniform_f32(seed, c0_u32, c1_u32, c2_u32, c3_u32):
+    """Return a uniform FP32 draw in (0, 1] from Philox4x32-10."""
+    bits, _, _, _ = tl.philox(seed, c0_u32, c1_u32, c2_u32, c3_u32)
+    return (
+        (bits >> 16).to(tl.float32) * 65536.0 + (bits & 65535).to(tl.float32) + 0.5
+    ) * _INV_2POW32
 
 
 @triton.jit
-def _philox_gumbel_f32(seed, lo_u32, hi_u32, lane_u32, domain_u32):
-    """Return a standard Gumbel(0, 1) draw -log(-log(u)) from Philox4x32-10."""
-    u = _philox_uniform_f32(seed, lo_u32, hi_u32, lane_u32, domain_u32)
-    return -tl.log(-tl.log(u))
+def _philox_gumbel_f32(seed, c0_u32, c1_u32, c2_u32, c3_u32):
+    """Return a finite Gumbel(0, 1) draw -log(-log1p(-u)) from Philox4x32-10."""
+    u = tl.minimum(_philox_uniform_f32(seed, c0_u32, c1_u32, c2_u32, c3_u32), _MAX_UNIFORM_F32)
+    return -tl.log(-libdevice.log1p(-u))
 
 
 @triton.jit
@@ -335,13 +344,23 @@ def _score_tiles(
 
     raw_x = tl.load(logit_ptr, mask=in_vocab, other=-float("inf")).to(tl.float32)
 
+    slot = tl.load(Slots + row).to(tl.int64)
+    safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
+
     if HAS_RAW_LSE:
-        raw_max = tl.max(tl.where(in_vocab, raw_x, -float("inf")), axis=0)
-        raw_safe = tl.where((raw_max == raw_max) & (raw_max > -float("inf")), raw_max, 0.0)
-        raw_w = tl.where(in_vocab & (raw_x > -float("inf")), tl.exp(raw_x - raw_safe), 0.0)
+        want_raw = tl.full((), 1, tl.int1)
+        if LogprobRequested is not None:
+            want_raw = tl.load(LogprobRequested + safe) != 0
         rbase = out_idx.to(tl.int64) * 2 * BLOCKS + tile
-        tl.store(RawPartials + rbase + 0 * BLOCKS, raw_max)
-        tl.store(RawPartials + rbase + 1 * BLOCKS, tl.sum(raw_w, axis=0))
+        if want_raw:
+            raw_max = tl.max(tl.where(in_vocab, raw_x, -float("inf")), axis=0)
+            raw_safe = tl.where((raw_max == raw_max) & (raw_max > -float("inf")), raw_max, 0.0)
+            raw_w = tl.where(in_vocab & (raw_x > -float("inf")), tl.exp(raw_x - raw_safe), 0.0)
+            tl.store(RawPartials + rbase + 0 * BLOCKS, raw_max)
+            tl.store(RawPartials + rbase + 1 * BLOCKS, tl.sum(raw_w, axis=0))
+        else:
+            tl.store(RawPartials + rbase + 0 * BLOCKS, -float("inf"))
+            tl.store(RawPartials + rbase + 1 * BLOCKS, 0.0)
 
     score = raw_x
     if MARKOV:
@@ -369,8 +388,6 @@ def _score_tiles(
             acc = acc * row_scale
         score = tl.where(in_vocab, raw_x + acc, -float("inf"))
 
-    slot = tl.load(Slots + row).to(tl.int64)
-    safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
     temp = tl.load(Params + safe * PARAMETERS + 0)
     rep = tl.load(Params + safe * PARAMETERS + 3)
     pres = tl.load(Params + safe * PARAMETERS + 4)
@@ -444,7 +461,13 @@ def _score_tiles(
             draw = tl.load(Offsets + row).to(tl.uint64) + (4 * STEP)
             lo = draw.to(tl.uint32)
             hi = (draw >> 32).to(tl.uint32)
-            gumbel = _philox_gumbel_f32(seed, lo, hi, global_tok.to(tl.uint32), tl.full((), 0, tl.uint32))
+            gumbel = _philox_gumbel_f32(
+                seed,
+                global_tok.to(tl.uint32),
+                lo,
+                hi,
+                tl.full((), _GUMBEL_COUNTER_DOMAIN, tl.uint32),
+            )
             key = tl.where(in_vocab & (clean_score > -float("inf")), clean_score + gumbel, -float("inf"))
         else:
             key = clean_score
@@ -606,7 +629,13 @@ def _score_tiles_markov_batched_impl(
                         draw = tl.load(Offsets + row).to(tl.uint64) + (4 * STEP)
                         lo = draw.to(tl.uint32)
                         hi = (draw >> 32).to(tl.uint32)
-                        gumbel = _philox_gumbel_f32(seed, lo, hi, global_tok.to(tl.uint32), tl.full((), 0, tl.uint32))
+                        gumbel = _philox_gumbel_f32(
+                            seed,
+                            global_tok.to(tl.uint32),
+                            lo,
+                            hi,
+                            tl.full((), _GUMBEL_COUNTER_DOMAIN, tl.uint32),
+                        )
                         key = tl.where(in_vocab & (clean_score > -float("inf")), clean_score + gumbel, -float("inf"))
                     else:
                         key = clean_score
@@ -719,7 +748,8 @@ def _softmax_records(
     Partials, Summary, StepGate, RawPartials, LogprobRequested, Slots, LiveRows,
     BLOCKS: tl.constexpr, PAD: tl.constexpr,
     HAS_GATE: tl.constexpr = False, HAS_CONFIDENCE: tl.constexpr = False,
-    HAS_RAW_LSE: tl.constexpr = False,
+    HAS_RAW_LSE: tl.constexpr = False, WIDTH: tl.constexpr = 1,
+    CAPACITY: tl.constexpr = 1,
 ):
     """Reduce per-tile softmax partials into per-rank 32-word summary rows."""
     if HAS_GATE:
@@ -731,17 +761,29 @@ def _softmax_records(
         BLOCKS=BLOCKS, PAD=PAD, HAS_CONFIDENCE=HAS_CONFIDENCE,
     )
     if HAS_RAW_LSE:
-        tiles = tl.arange(0, PAD)
-        in_t = tiles < BLOCKS
-        rbase = out_idx.to(tl.int64) * 2 * BLOCKS
-        rmax_t = tl.load(RawPartials + rbase + tiles, mask=in_t, other=-float("inf"))
-        rsum_t = tl.load(RawPartials + rbase + BLOCKS + tiles, mask=in_t, other=0.0)
-        r_max = tl.max(rmax_t, axis=0)
-        safe = tl.where((r_max == r_max) & (r_max > -float("inf")), r_max, 0.0)
-        r_sum = tl.sum(tl.where(in_t & (rmax_t > -float("inf")), rsum_t * tl.exp(rmax_t - safe), 0.0), axis=0)
+        want_raw = tl.full((), 1, tl.int1)
+        if (LogprobRequested is not None) and (Slots is not None):
+            r_row = out_idx // WIDTH
+            r_slot = tl.load(Slots + r_row).to(tl.int64)
+            r_safe = tl.minimum(tl.maximum(r_slot, 0), CAPACITY - 1)
+            want_raw = tl.load(LogprobRequested + r_safe) != 0
+            if LiveRows is not None:
+                want_raw = want_raw & (r_row < tl.load(LiveRows))
         sbase = out_idx.to(tl.int64) * SUMMARY_WORDS
-        tl.store(Summary + sbase + 6, r_max)
-        tl.store(Summary + sbase + 7, r_sum)
+        if want_raw:
+            tiles = tl.arange(0, PAD)
+            in_t = tiles < BLOCKS
+            rbase = out_idx.to(tl.int64) * 2 * BLOCKS
+            rmax_t = tl.load(RawPartials + rbase + tiles, mask=in_t, other=-float("inf"))
+            rsum_t = tl.load(RawPartials + rbase + BLOCKS + tiles, mask=in_t, other=0.0)
+            r_max = tl.max(rmax_t, axis=0)
+            safe = tl.where((r_max == r_max) & (r_max > -float("inf")), r_max, 0.0)
+            r_sum = tl.sum(tl.where(in_t & (rmax_t > -float("inf")), rsum_t * tl.exp(rmax_t - safe), 0.0), axis=0)
+            tl.store(Summary + sbase + 6, r_max)
+            tl.store(Summary + sbase + 7, r_sum)
+        else:
+            tl.store(Summary + sbase + 6, -float("inf"))
+            tl.store(Summary + sbase + 7, 0.0)
 
 
 @triton.jit
@@ -866,8 +908,9 @@ def _finish_distribution(
         REJECT_FILTERS=REJECT_FILTERS,
     )
     temp = tl.load(Params + safe * PARAMETERS + 0)
+    temp_ok = (temp == temp) & (tl.abs(temp) < float("inf"))
     finite = (g_max == g_max) & (tl.abs(g_max) < float("inf")) & (g_sum == g_sum) & (g_sum > 0.0) & (g_sum < float("inf"))
-    row_valid = is_live & in_limit & phys_ok & filter_ok & (~any_bad) & finite
+    row_valid = is_live & in_limit & phys_ok & filter_ok & temp_ok & (~any_bad) & finite
 
     vocab_offset = tl.load(Offset).to(tl.int32)
     local_col = tile * BLOCK + tl.arange(0, BLOCK)
@@ -959,8 +1002,9 @@ def _finalize_distribution_stats(
         REJECT_FILTERS=REJECT_FILTERS,
     )
     temp = tl.load(Params + safe * PARAMETERS + 0)
+    temp_ok = (temp == temp) & (tl.abs(temp) < float("inf"))
     finite = (g_max == g_max) & (tl.abs(g_max) < float("inf")) & (g_sum == g_sum) & (g_sum > 0.0) & (g_sum < float("inf"))
-    row_valid = is_live & in_limit & filter_ok & (~any_bad) & finite
+    row_valid = is_live & in_limit & filter_ok & temp_ok & (~any_bad) & finite
 
     vocab_offset = tl.load(Offset).to(tl.int32)
     rank_id = vocab_offset // LOCAL
@@ -1005,10 +1049,32 @@ def _finalize_distribution_stats(
 
 
 @triton.jit
+def _stage_pending_markov(
+    Pending, Embedding, Staged,
+    Slots, Generations, LiveRows, Generation, Status,
+    VOCAB: tl.constexpr = 256, CAPACITY: tl.constexpr = 1, BATCH: tl.constexpr = 1,
+    RUNNING: tl.constexpr = 1, RANK: tl.constexpr = 64, EMBED_PAD: tl.constexpr = 64,
+):
+    """Stage step-0 predecessor Markov embeddings from Pending into Staged[0]."""
+    row = tl.program_id(0)
+    is_live, _ = _row_live_state(
+        Slots, Generations, LiveRows, Generation, Status, row,
+        CAPACITY=CAPACITY, BATCH=BATCH, RUNNING_STATE=RUNNING,
+    )
+    tok = tl.where(is_live, tl.load(Pending + row).to(tl.int64), 0)
+    safe_tok = tl.minimum(tl.maximum(tok, 0), VOCAB - 1)
+    k = tl.arange(0, EMBED_PAD)
+    in_k = k < RANK
+    emb = tl.load(Embedding + safe_tok * RANK + k, mask=in_k, other=0.0)
+    tl.store(Staged + row.to(tl.int64) * RANK + k, emb, mask=in_k)
+
+
+@triton.jit
 def _extract_and_stage_markov(
     Records, Valid, Tokens, NextTokens, Drafts, Embedding,
     Slots, Generations, LiveRows, Generation, Status,
     Staged, Offset, NormStats, Confidence, Params,
+    TokenLimits=None, StepGate=None, TopK=None,
     VOCAB: tl.constexpr = 256, WIDTH: tl.constexpr = 1, STEP: tl.constexpr = 0,
     WORLD: tl.constexpr = 1, CAPACITY: tl.constexpr = 1, BATCH: tl.constexpr = 1,
     RUNNING: tl.constexpr = 1, RANK_PAD: tl.constexpr = 1,
@@ -1016,7 +1082,7 @@ def _extract_and_stage_markov(
     EMBED_PAD: tl.constexpr = 1, LOCAL: tl.constexpr = 1,
     WRITE_NORM_STATS: tl.constexpr = False, HAS_CONFIDENCE: tl.constexpr = False,
     HAS_LIMITS: tl.constexpr = False, HAS_GATE: tl.constexpr = False,
-    PARAMETERS: tl.constexpr = 6, TokenLimits=None, StepGate=None,
+    PARAMETERS: tl.constexpr = 6, REJECT_FILTERS: tl.constexpr = False,
 ):
     """Extract sampled draft tokens, optional deferred stats, and stage next Markov embedding."""
     if HAS_GATE:
@@ -1037,8 +1103,18 @@ def _extract_and_stage_markov(
         Records, row, WORLD=WORLD, RANK_PAD=RANK_PAD,
         HAS_CONFIDENCE=HAS_CONFIDENCE, HAS_RAW_LSE=False,
     )
+    filter_ok = tl.full((), 1, tl.int1)
+    temp_ok = tl.full((), 1, tl.int1)
+    temp = tl.full((), 1.0, tl.float32)
+    if Params is not None:
+        filter_ok = _check_filter_policy(
+            Params, TopK, safe, VOCAB=VOCAB, PARAMETERS=PARAMETERS,
+            REJECT_FILTERS=REJECT_FILTERS,
+        )
+        temp = tl.load(Params + safe * PARAMETERS + 0)
+        temp_ok = (temp == temp) & (tl.abs(temp) < float("inf"))
     finite = (g_max == g_max) & (tl.abs(g_max) < float("inf")) & (g_sum == g_sum) & (g_sum > 0.0) & (g_sum < float("inf"))
-    row_valid = is_live & in_limit & (~any_bad) & finite
+    row_valid = is_live & in_limit & filter_ok & temp_ok & (~any_bad) & finite
     tok_i64 = tl.where(row_valid, g_tok.to(tl.int64), 0)
 
     tl.store(Valid + logical_idx, row_valid)
@@ -1053,7 +1129,6 @@ def _extract_and_stage_markov(
         lbase = (row.to(tl.int64) * WORLD + rank_id) * SUMMARY_WORDS
         l_max = tl.load(Records + lbase + 0)
         l_sum = tl.load(Records + lbase + 1)
-        temp = tl.load(Params + safe * PARAMETERS + 0)
         if row_valid:
             if temp <= 0.0:
                 best_i32 = g_tok.to(tl.int32)
@@ -1081,25 +1156,30 @@ def _extract_and_stage_markov(
         in_k = k < RANK
         safe_tok = tl.minimum(tl.maximum(tok_i64, 0), VOCAB - 1)
         emb = tl.load(Embedding + safe_tok * RANK + k, mask=in_k, other=0.0)
-        tl.store(Staged + (STEP * BATCH + row).to(tl.int64) * RANK + k, emb, mask=in_k)
+        tl.store(Staged + ((STEP + 1) * BATCH + row).to(tl.int64) * RANK + k, emb, mask=in_k)
 
 
 @triton.jit
 def _finish_distribution_batched(
     Offset, Scores, GatheredSteps, Valid, Tokens, TileMasses, Confidence, RawLse,
     Slots, Generations, LiveRows, Generation, Status, Params, TokenLimits, active_steps,
+    StepGates=None, TopK=None,
     LOCAL: tl.constexpr = 256, WIDTH: tl.constexpr = 1, WORLD: tl.constexpr = 1,
     CAPACITY: tl.constexpr = 1, BATCH: tl.constexpr = 1, RUNNING: tl.constexpr = 1,
     BLOCK: tl.constexpr = 256, BLOCKS: tl.constexpr = 1, RANK_PAD: tl.constexpr = 1,
     HAS_MASSES: tl.constexpr = False, HAS_CONFIDENCE: tl.constexpr = False,
     HAS_LIMITS: tl.constexpr = False, PARAMETERS: tl.constexpr = 6,
-    VOCAB: tl.constexpr = 0,
+    VOCAB: tl.constexpr = 0, HAS_GATE: tl.constexpr = False,
+    REJECT_FILTERS: tl.constexpr = False,
 ):
     """Normalize all proposal steps in one batched pass from per-step gathered records."""
     tile = tl.program_id(0)
     pid1 = tl.program_id(1)
     step = pid1 // BATCH
     row = pid1 % BATCH
+    if HAS_GATE:
+        if tl.load(StepGates + step * 4) == 0:
+            return
     logical_idx = row.to(tl.int64) * WIDTH + step
 
     is_live, safe = _row_live_state(
@@ -1117,9 +1197,14 @@ def _finish_distribution_batched(
         GatheredSteps, rec_idx, WORLD=WORLD, RANK_PAD=RANK_PAD,
         HAS_CONFIDENCE=HAS_CONFIDENCE, HAS_RAW_LSE=False,
     )
+    filter_ok = _check_filter_policy(
+        Params, TopK, safe, VOCAB=VOCAB, PARAMETERS=PARAMETERS,
+        REJECT_FILTERS=REJECT_FILTERS,
+    )
     temp = tl.load(Params + safe * PARAMETERS + 0)
+    temp_ok = (temp == temp) & (tl.abs(temp) < float("inf"))
     finite = (g_max == g_max) & (tl.abs(g_max) < float("inf")) & (g_sum == g_sum) & (g_sum > 0.0) & (g_sum < float("inf"))
-    row_valid = is_live & in_limit & (~any_bad) & finite
+    row_valid = is_live & in_limit & filter_ok & temp_ok & (~any_bad) & finite
 
     vocab_offset = tl.load(Offset).to(tl.int32)
     local_col = tile * BLOCK + tl.arange(0, BLOCK)
@@ -1156,9 +1241,9 @@ def _finish_distribution_batched(
 @triton.jit
 def _distribution_masses(
     TargetProbs, DraftProbs, Partials, TokenLimits,
-    LOCAL: tl.constexpr, WIDTH: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr,
-    HAS_LIMITS: tl.constexpr = False, HAS_INDICES: tl.constexpr = False,
     SampleIndices=None, SampleLimits=None,
+    LOCAL: tl.constexpr = 256, WIDTH: tl.constexpr = 1, BLOCKS: tl.constexpr = 1, BLOCK: tl.constexpr = 256,
+    HAS_LIMITS: tl.constexpr = False, HAS_INDICES: tl.constexpr = False,
 ):
     """Accumulate per-tile probability masses for target and draft shards."""
     tile = tl.program_id(0)
@@ -1393,13 +1478,12 @@ def _compute_prefix_ratio(
 def _correction_tiles(
     Offset, TargetProbs, DraftProbs, Selected, Partials, TokenLimits,
     Seeds, RngGeneration, RngOffset, Slots, Generations,
-    SampleIndices, SampleLimits,
-    CAPACITY: tl.constexpr, LOCAL: tl.constexpr, VOCAB: tl.constexpr,
-    WIDTH: tl.constexpr, POS_PAD: tl.constexpr, WORLD: tl.constexpr,
-    RANK_PAD: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr,
+    SampleIndices, SampleLimits, Drafts=None,
+    CAPACITY: tl.constexpr = 1, LOCAL: tl.constexpr = 256, VOCAB: tl.constexpr = 256,
+    WIDTH: tl.constexpr = 1, POS_PAD: tl.constexpr = 1, WORLD: tl.constexpr = 1,
+    RANK_PAD: tl.constexpr = 1, BLOCKS: tl.constexpr = 1, BLOCK: tl.constexpr = 256,
     HAS_LIMITS: tl.constexpr = False, HAS_INDICES: tl.constexpr = False,
     WORDS: tl.constexpr = 32, POINT_MASS_PROPOSAL: tl.constexpr = False,
-    Drafts=None,
 ):
     """Score residual correction tiles max(0, prefix * p - q) with Philox Gumbel-Max."""
     tile = tl.program_id(0)
@@ -1484,14 +1568,14 @@ def _correction_tiles_deferred(
     Offset, TargetScores, DraftScores, TargetNormStats, DraftNormStats,
     TargetValid, DraftValid, Params, Selected, Partials, TokenLimits,
     Seeds, RngGeneration, RngOffset, Slots, Generations,
-    SampleIndices, SampleLimits, LiveRows,
-    CAPACITY: tl.constexpr, LOCAL: tl.constexpr, VOCAB: tl.constexpr,
-    WIDTH: tl.constexpr, POS_PAD: tl.constexpr, WORLD: tl.constexpr,
-    RANK_PAD: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr,
+    SampleIndices, SampleLimits, LiveRows, Drafts=None,
+    CAPACITY: tl.constexpr = 1, LOCAL: tl.constexpr = 256, VOCAB: tl.constexpr = 256,
+    WIDTH: tl.constexpr = 1, POS_PAD: tl.constexpr = 1, WORLD: tl.constexpr = 1,
+    RANK_PAD: tl.constexpr = 1, BLOCKS: tl.constexpr = 1, BLOCK: tl.constexpr = 256,
     HAS_LIMITS: tl.constexpr = False, HAS_INDICES: tl.constexpr = False,
     WORDS: tl.constexpr = 32, PARAMETERS: tl.constexpr = 6,
     BATCH: tl.constexpr = 1, HAS_LIVE_ROWS: tl.constexpr = False,
-    POINT_MASS_PROPOSAL: tl.constexpr = False, Drafts=None,
+    POINT_MASS_PROPOSAL: tl.constexpr = False,
 ):
     """Score residual correction tiles directly from deferred unnormalized score slabs."""
     tile = tl.program_id(0)
@@ -1642,13 +1726,14 @@ def _complete_block(
     Slots, Generations, LiveRows, Generation, Status,
     Seeds, RngGeneration, RngOffset,
     OutTokenIds, OutProposed, OutAccepted, OutOffered, OutValid, OutRngInc, OutSurvival,
-    WIDTH: tl.constexpr, WORLD: tl.constexpr, RANK_PAD: tl.constexpr,
-    CAPACITY: tl.constexpr, BATCH: tl.constexpr, VOCAB: tl.constexpr,
-    RUNNING: tl.constexpr, RESERVATION: tl.constexpr,
+    SampleLimits=None,
+    WIDTH: tl.constexpr = 1, WORLD: tl.constexpr = 1, RANK_PAD: tl.constexpr = 1,
+    CAPACITY: tl.constexpr = 1, BATCH: tl.constexpr = 1, VOCAB: tl.constexpr = 256,
+    RUNNING: tl.constexpr = 1, RESERVATION: tl.constexpr = 4,
     HAS_LIMITS: tl.constexpr = False, WORDS: tl.constexpr = 32,
     SURVIVAL: tl.constexpr = 0, POSITIONS: tl.constexpr = 1,
     POINT_MASS_PROPOSAL: tl.constexpr = False,
-    SampleLimits=None, HAS_INDICES: tl.constexpr = False,
+    HAS_INDICES: tl.constexpr = False,
 ):
     """Execute backward block verification (Sun et al., 2024) and emit accepted tokens."""
     row = tl.program_id(0)
@@ -1664,10 +1749,10 @@ def _complete_block(
     lim = tl.full((), WIDTH, tl.int32)
     if HAS_LIMITS:
         lim = tl.load(TokenLimits + row)
-    if HAS_INDICES:
-        lim = tl.minimum(lim, tl.load(SampleLimits + row))
 
     lim_valid = (lim >= 1) & (lim <= WIDTH)
+    if HAS_INDICES:
+        lim_valid = lim_valid & (tl.load(SampleLimits + row) >= lim)
     safe_lim = tl.where(lim_valid, lim, 0)
     offered = tl.maximum(safe_lim - 1, 0)
 
@@ -1799,8 +1884,8 @@ def _complete_block(
     tl.store(OutRngInc + row, RESERVATION)
 
 
-def _make_exchange(source, gathered, *, runtime, session, coordinator, name):
-    """Build a summary all-gather callable (or local copy when world_size == 1)."""
+def _make_exchange(source, gathered, *, runtime, session, coordinator, name, has_gate: bool = False):
+    """Build a summary all-gather callable (or None when world_size == 1)."""
     if runtime is None:
         return None
     return PreparedAllGather(
@@ -1810,6 +1895,7 @@ def _make_exchange(source, gathered, *, runtime, session, coordinator, name):
         session=session,
         coordinator=coordinator,
         name=name,
+        has_gate=has_gate,
     )
 
 
@@ -1900,7 +1986,6 @@ class PreparedVocabularySoftmax:
         self.confidence = confidence
         self.raw_lse = raw_lse
         self.logprob_requested = logprob_requested
-        self.row_offsets = row_offsets
         self.sample_indices = sample_indices
         self.sample_limits = sample_limits
 
@@ -1943,8 +2028,20 @@ class PreparedVocabularySoftmax:
             self.grammar_delivery = None
         elif grammar_delivery is not None:
             self.grammar_delivery = grammar_delivery
+        elif self.is_proposal or tokens is not None:
+            self.grammar_delivery = None
         else:
             self.grammar_delivery = getattr(state, "grammar_delivery", None)
+
+        if self.grammar_delivery is not None and self.grammar_delivery.mask_words < (self.vocab + 31) // 32:
+            raise ValueError("grammar_delivery.mask_words must cover vocabulary")
+        self.row_offsets = row_offsets if self.grammar_delivery is not None else None
+        self._has_row_offsets = self.row_offsets is not None
+        self._grammar_wait = None
+        if self.grammar_delivery is not None:
+            from ignition.components.grammar_delivery import PreparedGrammarWait
+
+            self._grammar_wait = PreparedGrammarWait(self.grammar_delivery)
 
         self.embedding = embedding
         if isinstance(head, RowScaledFP8MarkovWeight):
@@ -1959,10 +2056,16 @@ class PreparedVocabularySoftmax:
         self.rank = int(embedding.shape[1]) if self.markov else 64
 
         self.markov_batched_opt = markov_batched_opt
-        self.stage_rows = bool(stage_rows) and self.markov
+        self.stage_rows = bool(stage_rows) and self.markov and self.is_proposal
         self.use_tiled_markov = bool(self.markov and self.stage_rows and self.batch >= 17)
         self.use_batched_markov = bool(
-            self.markov and self.is_proposal and self.batch > 1 and not self.use_tiled_markov
+            self.markov
+            and self.is_proposal
+            and self.batch > 1
+            and not self.use_tiled_markov
+            and not self.has_raw_lse
+            and not self.has_indices
+            and not self.apply_filters
         )
         self.batched_finish = bool(self.use_batched_markov and not self.deferred_norm)
         self.tile_rows = tile_rows
@@ -1978,6 +2081,16 @@ class PreparedVocabularySoftmax:
             torch.tensor([self.start], dtype=torch.int32), device=device, session=session
         ) if device.type == "cuda" else torch.tensor([self.start], dtype=torch.int32, device=device)
 
+        if self.step_gated:
+            open_gates = torch.ones((max(self.width, 1), 4), dtype=torch.int32)
+            self._always_open_gates = (
+                persistent_copy(open_gates, device=device, session=session)
+                if device.type == "cuda"
+                else open_gates.to(device=device)
+            )
+        else:
+            self._always_open_gates = None
+
         rows = self.batch if self.is_proposal else self.batch * self.width
         scratch_spec = {
             "partials": ((rows, self.partial_words, self.blocks), torch.float32),
@@ -1988,8 +2101,10 @@ class PreparedVocabularySoftmax:
             scratch_spec["raw_partials"] = ((rows, 2, self.blocks), torch.float32)
         if self.batched_finish:
             scratch_spec["gathered_steps"] = ((self.width, self.batch, self.world * SUMMARY_WORDS), torch.float32)
-        if self.stage_rows and self.is_proposal:
+        if self.stage_rows:
             scratch_spec["staged"] = ((max(self.active_steps, 1), self.batch, self.rank), self.embedding.dtype)
+        if self.is_proposal and self.has_limits:
+            scratch_spec["step_gates"] = ((max(self.width, 1), 4), torch.int32)
         self.scratch_spec = scratch_spec
         self.scratch = bind_scratch(scratch_spec, device=device, workspace=workspace)
 
@@ -2001,54 +2116,54 @@ class PreparedVocabularySoftmax:
         else:
             self.arrival_counts = None
 
-        self.exchange = _make_exchange(
+        self.gather = _make_exchange(
             self.scratch["summary"], self.scratch["gathered"],
             runtime=runtime, session=session, coordinator=coordinator,
             name=f"{name}.gather",
+            has_gate=bool(self.step_gated or (self.apply_filters and not self.is_proposal)),
         )
         self.steps = ()
         self._batched_finish_op = None
         self._extract_ops = ()
         self._gate_prep_op = None
+        self._stage_pending_op = None
+        self._prepared = False
         self._is_functional = False
 
-    def _grammar_args(self, row_offsets):
+    def _grammar_runtime_args(self, row_offsets):
         gd = self.grammar_delivery
         if gd is None:
-            return (
-                False,
-                False,
-                1,
-                1,
-                1,
-                self.slots,
-                self.slots,
-                self.state.grammar_mask,
-                1,
-            )
+            return self.slots, self.slots, self.state.grammar_mask, 1
         return (
-            True,
-            row_offsets is not None,
-            int(gd.row_mask_index.shape[0]),
-            int(gd.masks.shape[1]),
-            int(gd.masks.shape[0]),
-            row_offsets if row_offsets is not None else self.slots,
+            row_offsets if (self._has_row_offsets and row_offsets is not None) else self.slots,
             gd.row_mask_index,
             gd.masks,
             int(gd.masks.stride(0)),
         )
 
-    def _build_score_kernel(self, step: int, *, step_gate, logits, scores, candidates, pending, seeds, offsets,
-                            token_limits, sample_indices, sample_limits, row_offsets, partials, raw_partials,
-                            summary, staged):
-        use_staged = self.stage_rows and step > 0 and staged is not None
-        emb_arg = staged[step - 1] if use_staged else self.embedding
+    def _score_args(
+        self,
+        step: int,
+        *,
+        step_gate,
+        logits,
+        scores,
+        candidates,
+        pending,
+        seeds,
+        offsets,
+        token_limits,
+        sample_indices,
+        sample_limits,
+        row_offsets,
+        partials,
+        raw_partials,
+        summary,
+        staged,
+    ) -> tuple:
+        emb_arg = staged[step] if (self.stage_rows and staged is not None) else self.embedding
         if self.use_batched_markov:
-            rows_per_cta = min(self.batch, self.tile_rows or 8)
-            grid = (self.blocks, triton.cdiv(self.batch, rows_per_cta), 1)
-            kernel = _score_tiles_markov_batched_t if self.markov_batched_opt in (2, 3) else _score_tiles_markov_batched
-            chunk = 64 if self.markov_batched_opt in (1, 3) else 32
-            args = (
+            return (
                 self.offset_tensor, logits, scores, partials,
                 emb_arg, self.head, self.scale, pending, candidates, self.state.histogram,
                 self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
@@ -2056,27 +2171,10 @@ class PreparedVocabularySoftmax:
                 seeds, offsets, token_limits, step_gate, summary, self.arrival_counts,
                 logits.stride(0), logits.stride(1), self.state.histogram.stride(0), self.state.grammar_mask.stride(0),
             )
-            options = dict(
-                LOCAL=self.local, VOCAB=self.vocab, WIDTH=self.width, DRAFTS=self.drafts_cols,
-                PREFIX=step, BLOCKS=self.blocks, CAPACITY=self.capacity, BATCH=self.batch,
-                RUNNING=RUNNING, MARKOV=True, RANK=self.rank, FP8=self.fp8,
-                SAMPLE=True, STEP=step, BLOCK=self.block, ROWS_PER_CTA=rows_per_cta,
-                FUSE_SUMMARY=self.fused_summary, SUMMARY_PAD=triton.next_power_of_2(self.blocks),
-                HAS_CONFIDENCE=self.has_confidence, HAS_LIMITS=self.has_limits,
-                STAGED=use_staged, PARAMETERS=self.parameters_cols,
-                HAS_GATE=step_gate is not None, MARKOV_CHUNK=chunk,
-                num_warps=8, enable_fp_fusion=False,
-            )
-            return kernel, args, grid, options
-
-        has_async, has_row_off, max_packed, mask_words, max_masks, ro_arg, rmi_arg, cm_arg, cm_stride = (
-            self._grammar_args(row_offsets)
-        )
-        rows = self.batch if self.is_proposal else self.batch * self.width
-        grid = (self.blocks, rows, 1)
+        ro_arg, rmi_arg, cm_arg, cm_stride = self._grammar_runtime_args(row_offsets)
         logit_row_stride = logits.stride(0)
         logit_step_stride = 0 if self.has_indices else logits.stride(1)
-        args = (
+        return (
             self.offset_tensor, logits, scores, partials,
             emb_arg, self.head, self.scale, pending, candidates, self.state.histogram,
             self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
@@ -2086,89 +2184,190 @@ class PreparedVocabularySoftmax:
             raw_partials, self.logprob_requested, summary, self.arrival_counts,
             ro_arg, rmi_arg, cm_arg, cm_stride,
         )
+
+    def _score_spec(self, step: int):
+        if self.use_batched_markov:
+            rows_per_cta = min(self.batch, self.tile_rows or 8)
+            grid = (self.blocks, triton.cdiv(self.batch, rows_per_cta), 1)
+            kernel = _score_tiles_markov_batched_t if self.markov_batched_opt in (2, 3) else _score_tiles_markov_batched
+            chunk = 64 if self.markov_batched_opt in (1, 3) else 32
+            options = dict(
+                LOCAL=self.local, VOCAB=self.vocab, WIDTH=self.width, DRAFTS=self.drafts_cols,
+                PREFIX=step, BLOCKS=self.blocks, CAPACITY=self.capacity, BATCH=self.batch,
+                RUNNING=RUNNING, MARKOV=True, RANK=self.rank, FP8=self.fp8,
+                SAMPLE=True, STEP=step, BLOCK=self.block, ROWS_PER_CTA=rows_per_cta,
+                FUSE_SUMMARY=self.fused_summary, SUMMARY_PAD=triton.next_power_of_2(self.blocks),
+                HAS_CONFIDENCE=self.has_confidence, HAS_LIMITS=self.has_limits,
+                STAGED=self.stage_rows, PARAMETERS=self.parameters_cols,
+                HAS_GATE=self.step_gated, MARKOV_CHUNK=chunk,
+                num_warps=8, enable_fp_fusion=False,
+            )
+            return kernel, grid, options
+
+        gd = self.grammar_delivery
+        rows = self.batch if self.is_proposal else self.batch * self.width
+        grid = (self.blocks, rows, 1)
         options = dict(
             LOCAL=self.local, VOCAB=self.vocab, WIDTH=self.width, DRAFTS=self.drafts_cols,
             PREFIX=step if self.is_proposal else self.drafts_cols,
             BLOCKS=self.blocks, CAPACITY=self.capacity, BATCH=self.batch,
             RUNNING=RUNNING, MARKOV=self.markov, RANK=self.rank, FP8=self.fp8,
             SAMPLE=self.is_proposal, STEP=step, BLOCK=self.block,
-            HAS_LIMITS=self.has_limits, STAGED=use_staged, PARAMETERS=self.parameters_cols,
-            HAS_GATE=step_gate is not None, MARKOV_CHUNK=32,
+            HAS_LIMITS=self.has_limits, STAGED=self.stage_rows, PARAMETERS=self.parameters_cols,
+            HAS_GATE=self.step_gated, MARKOV_CHUNK=32,
             FUSE_SUMMARY=self.fused_summary, SUMMARY_PAD=triton.next_power_of_2(self.blocks),
             HAS_CONFIDENCE=self.has_confidence, HAS_INDICES=self.has_indices,
-            HAS_RAW_LSE=self.has_raw_lse, HAS_ASYNC_GRAMMAR=has_async,
-            HAS_ROW_OFFSETS=has_row_off, MAX_PACKED_ROWS=max_packed,
-            ASYNC_MASK_WORDS=mask_words, MAX_MASK_ROWS=max_masks,
+            HAS_RAW_LSE=self.has_raw_lse, HAS_ASYNC_GRAMMAR=gd is not None,
+            HAS_ROW_OFFSETS=self._has_row_offsets,
+            MAX_PACKED_ROWS=int(gd.max_packed_rows) if gd is not None else 1,
+            ASYNC_MASK_WORDS=int(gd.masks.stride(0)) if gd is not None else 1,
+            MAX_MASK_ROWS=int(gd.masks.shape[0]) if gd is not None else 1,
             num_warps=8 if self.markov else 4, enable_fp_fusion=False,
         )
-        return _score_tiles, args, grid, options
+        return _score_tiles, grid, options
 
-    def _build_summary_kernel(self, *, step_gate, partials, summary, raw_partials):
+    def _summary_args(self, *, step_gate, partials, summary, raw_partials) -> tuple:
+        return (partials, summary, step_gate, raw_partials, self.logprob_requested, self.slots, self.live_rows)
+
+    def _summary_spec(self):
         rows = self.batch if self.is_proposal else self.batch * self.width
-        args = (partials, summary, step_gate, raw_partials, self.logprob_requested, self.slots, self.live_rows)
         options = dict(
             BLOCKS=self.blocks, PAD=triton.next_power_of_2(self.blocks),
-            HAS_GATE=step_gate is not None, HAS_CONFIDENCE=self.has_confidence,
-            HAS_RAW_LSE=self.has_raw_lse, num_warps=4, enable_fp_fusion=False,
+            HAS_GATE=self.step_gated, HAS_CONFIDENCE=self.has_confidence,
+            HAS_RAW_LSE=self.has_raw_lse,
+            WIDTH=1 if self.is_proposal else self.width,
+            CAPACITY=self.capacity,
+            num_warps=4, enable_fp_fusion=False,
         )
-        return _softmax_records, args, (rows, 1, 1), options
+        return _softmax_records, (rows, 1, 1), options
 
-    def _build_finish_kernel(self, step: int, *, step_gate, scores, gathered, valid, tokens, tile_masses,
-                             norm_stats, confidence, raw_lse, token_limits, sample_indices, sample_limits):
-        rows = self.batch if self.is_proposal else self.batch * self.width
-        rank_pad = triton.next_power_of_2(self.world)
+    def _finish_args(
+        self,
+        *,
+        step_gate,
+        scores,
+        gathered,
+        valid,
+        tokens,
+        tile_masses,
+        norm_stats,
+        confidence,
+        raw_lse,
+        token_limits,
+        sample_indices,
+        sample_limits,
+    ) -> tuple:
         if self.deferred_norm:
-            args = (
+            return (
                 self.offset_tensor, gathered, norm_stats, valid, tokens, confidence, raw_lse,
                 self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
                 self.state.parameters, self.state.top_k, token_limits, step_gate, sample_limits,
             )
+        return (
+            self.offset_tensor, scores, gathered, valid, tokens, tile_masses, confidence, raw_lse,
+            self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
+            self.state.parameters, self.state.top_k, token_limits, step_gate, sample_indices, sample_limits,
+        )
+
+    def _finish_spec(self, step: int):
+        rows = self.batch if self.is_proposal else self.batch * self.width
+        rank_pad = triton.next_power_of_2(self.world)
+        if self.deferred_norm:
             options = dict(
                 LOCAL=self.local, VOCAB=self.vocab, WIDTH=self.width, STEP=step,
                 WORLD=self.world, CAPACITY=self.capacity, BATCH=self.batch,
                 RUNNING=RUNNING, SAMPLE=self.is_proposal, RANK_PAD=rank_pad,
                 HAS_CONFIDENCE=self.has_confidence, HAS_RAW_LSE=self.has_raw_lse,
-                HAS_LIMITS=self.has_limits, HAS_GATE=step_gate is not None,
+                HAS_LIMITS=self.has_limits, HAS_GATE=self.step_gated,
                 HAS_INDICES=self.has_indices, PARAMETERS=self.parameters_cols,
                 REJECT_FILTERS=self.reject_filters, num_warps=1, enable_fp_fusion=False,
             )
-            return _finalize_distribution_stats, args, (rows, 1, 1), options
-
-        args = (
-            self.offset_tensor, scores, gathered, valid, tokens, tile_masses, confidence, raw_lse,
-            self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
-            self.state.parameters, self.state.top_k, token_limits, step_gate, sample_indices, sample_limits,
-        )
+            return _finalize_distribution_stats, (rows, 1, 1), options
         options = dict(
             LOCAL=self.local, VOCAB=self.vocab, WIDTH=self.width, STEP=step,
             WORLD=self.world, CAPACITY=self.capacity, BATCH=self.batch,
             RUNNING=RUNNING, SAMPLE=self.is_proposal, BLOCK=self.finish_block,
             BLOCKS=self.finish_blocks, RANK_PAD=rank_pad, HAS_MASSES=self.has_masses,
             HAS_CONFIDENCE=self.has_confidence, HAS_RAW_LSE=self.has_raw_lse,
-            HAS_LIMITS=self.has_limits, HAS_GATE=step_gate is not None,
+            HAS_LIMITS=self.has_limits, HAS_GATE=self.step_gated,
             HAS_INDICES=self.has_indices, PARAMETERS=self.parameters_cols,
             REJECT_FILTERS=self.reject_filters, num_warps=4, enable_fp_fusion=False,
         )
-        return _finish_distribution, args, (self.finish_blocks, rows, 1), options
+        return _finish_distribution, (self.finish_blocks, rows, 1), options
+
+    def _extract_args(
+        self,
+        *,
+        records,
+        valid,
+        tokens,
+        candidates,
+        staged,
+        norm_stats,
+        confidence,
+        token_limits,
+        step_gate,
+    ) -> tuple:
+        return (
+            records, valid, tokens, tokens, candidates, self.embedding,
+            self.slots, self.generations, self.live_rows,
+            self.state.generation, self.state.status, staged, self.offset_tensor,
+            norm_stats, confidence, self.state.parameters,
+            token_limits, step_gate, self.state.top_k,
+        )
+
+    def _batched_finish_args(
+        self,
+        *,
+        scores,
+        gathered_steps,
+        valid,
+        tokens,
+        tile_masses,
+        confidence,
+        raw_lse,
+        token_limits,
+        step_gates,
+    ) -> tuple:
+        return (
+            self.offset_tensor, scores, gathered_steps,
+            valid, tokens, tile_masses, confidence, raw_lse,
+            self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
+            self.state.parameters, token_limits, len(self.steps),
+            step_gates, self.state.top_k,
+        )
 
     def prepare(self):
         """Warm up and cache all Triton kernels for the configured shape."""
-        if self.steps:
+        if self._prepared:
             return
         step_count = self.active_steps if self.is_proposal else 1
-        gate_ex = (
-            torch.zeros((max(self.width, 1), 4), dtype=torch.int32, device=self.logits.device)
-            if self.step_gated
-            else None
-        )
+        gate_buf = self.scratch.get("step_gates")
         raw_partials = self.scratch.get("raw_partials")
         staged = self.scratch.get("staged")
         prepared_steps = []
         extract_ops = []
+        need_extract = self.batched_finish or self.stage_rows
 
+        if self.stage_rows and step_count > 0:
+            self._stage_pending_op = prepare_triton(
+                _stage_pending_markov,
+                (
+                    self.pending, self.embedding, staged,
+                    self.slots, self.generations, self.live_rows,
+                    self.state.generation, self.state.status,
+                ),
+                (self.batch, 1, 1),
+                VOCAB=self.vocab, CAPACITY=self.capacity, BATCH=self.batch,
+                RUNNING=RUNNING, RANK=self.rank, EMBED_PAD=triton.next_power_of_2(self.rank),
+                num_warps=1, enable_fp_fusion=False,
+            )
+
+        summary_kernel, summary_grid, summary_opts = self._summary_spec()
         for step in range(step_count):
-            step_gate = gate_ex[step, :1] if gate_ex is not None else None
-            sk, sa, sg, so = self._build_score_kernel(
+            step_gate = gate_buf[step, :1] if self.step_gated else None
+            sk, sg, so = self._score_spec(step)
+            sa = self._score_args(
                 step, step_gate=step_gate, logits=self.logits, scores=self.probabilities,
                 candidates=self.candidates, pending=self.pending, seeds=self.seeds, offsets=self.offsets,
                 token_limits=self.token_limits, sample_indices=self.sample_indices,
@@ -2179,13 +2378,14 @@ class PreparedVocabularySoftmax:
             score_op = prepare_triton(sk, sa, sg, **so)
             summary_op = None
             if not self.fused_summary:
-                mk, ma, mg, mo = self._build_summary_kernel(
+                ma = self._summary_args(
                     step_gate=step_gate, partials=self.scratch["partials"],
                     summary=self.scratch["summary"], raw_partials=raw_partials,
                 )
-                summary_op = prepare_triton(mk, ma, mg, **mo)
-            fk, fa, fg, fo = self._build_finish_kernel(
-                step, step_gate=step_gate, scores=self.probabilities,
+                summary_op = prepare_triton(summary_kernel, ma, summary_grid, **summary_opts)
+            fk, fg, fo = self._finish_spec(step)
+            fa = self._finish_args(
+                step_gate=step_gate, scores=self.probabilities,
                 gathered=self.scratch["gathered"], valid=self.valid, tokens=self.tokens,
                 tile_masses=self.tile_masses, norm_stats=self.norm_stats,
                 confidence=self.confidence, raw_lse=self.raw_lse,
@@ -2195,13 +2395,12 @@ class PreparedVocabularySoftmax:
             finish_op = prepare_triton(fk, fa, fg, **fo)
             prepared_steps.append((score_op, summary_op, finish_op))
 
-            if self.use_batched_markov or self.stage_rows:
+            if need_extract:
                 stage_next = bool(self.stage_rows and step + 1 < step_count and staged is not None)
-                ea = (
-                    self.scratch["gathered"], self.valid, self.tokens, self.tokens, self.candidates,
-                    self.embedding, self.slots, self.generations, self.live_rows,
-                    self.state.generation, self.state.status, staged, self.offset_tensor,
-                    self.norm_stats, self.confidence, self.state.parameters,
+                ea = self._extract_args(
+                    records=self.scratch["gathered"], valid=self.valid, tokens=self.tokens,
+                    candidates=self.candidates, staged=staged, norm_stats=self.norm_stats,
+                    confidence=self.confidence, token_limits=self.token_limits, step_gate=step_gate,
                 )
                 eo = dict(
                     VOCAB=self.vocab, WIDTH=self.width, STEP=step, WORLD=self.world,
@@ -2210,8 +2409,8 @@ class PreparedVocabularySoftmax:
                     RANK=self.rank, EMBED_PAD=triton.next_power_of_2(self.rank),
                     LOCAL=self.local, WRITE_NORM_STATS=self.deferred_norm,
                     HAS_CONFIDENCE=self.has_confidence, HAS_LIMITS=self.has_limits,
-                    HAS_GATE=step_gate is not None, PARAMETERS=self.parameters_cols,
-                    TokenLimits=self.token_limits, StepGate=step_gate,
+                    HAS_GATE=self.step_gated, PARAMETERS=self.parameters_cols,
+                    REJECT_FILTERS=self.reject_filters,
                     num_warps=1, enable_fp_fusion=False,
                 )
                 extract_ops.append(prepare_triton(_extract_and_stage_markov, ea, (self.batch, 1, 1), **eo))
@@ -2220,11 +2419,11 @@ class PreparedVocabularySoftmax:
         self._extract_ops = tuple(extract_ops)
 
         if self.batched_finish and step_count > 0:
-            ba = (
-                self.offset_tensor, self.probabilities, self.scratch["gathered_steps"],
-                self.valid, self.tokens, self.tile_masses, self.confidence, self.raw_lse,
-                self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
-                self.state.parameters, self.token_limits, step_count,
+            ba = self._batched_finish_args(
+                scores=self.probabilities, gathered_steps=self.scratch["gathered_steps"],
+                valid=self.valid, tokens=self.tokens, tile_masses=self.tile_masses,
+                confidence=self.confidence, raw_lse=self.raw_lse,
+                token_limits=self.token_limits, step_gates=gate_buf if self.step_gated else None,
             )
             bo = dict(
                 LOCAL=self.local, WIDTH=self.width, WORLD=self.world, CAPACITY=self.capacity,
@@ -2232,31 +2431,47 @@ class PreparedVocabularySoftmax:
                 RANK_PAD=triton.next_power_of_2(self.world), HAS_MASSES=self.has_masses,
                 HAS_CONFIDENCE=self.has_confidence, HAS_LIMITS=self.has_limits,
                 PARAMETERS=self.parameters_cols, VOCAB=self.vocab,
+                HAS_GATE=self.step_gated, REJECT_FILTERS=self.reject_filters,
                 num_warps=4, enable_fp_fusion=False,
             )
             self._batched_finish_op = prepare_triton(
-                _finish_distribution_batched, ba, (self.finish_blocks, self.width * self.batch, 1), **bo
+                _finish_distribution_batched, ba, (self.finish_blocks, step_count * self.batch, 1), **bo
             )
 
-        if self.step_gated:
+        if self.is_proposal and self.has_limits:
             ga = (
-                self.token_limits, self.valid, self.tokens, self.confidence, gate_ex,
+                self.token_limits, self.valid, self.tokens, self.confidence, gate_buf,
                 self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
             )
             go = dict(
                 BATCH=self.batch, WIDTH=self.width, ACTIVE_STEPS=self.active_steps,
-                BATCH_PAD=triton.next_power_of_2(self.batch), STEP_PAD=triton.next_power_of_2(self.width),
+                BATCH_PAD=triton.next_power_of_2(self.batch), STEP_PAD=triton.next_power_of_2(max(self.width, 1)),
                 CAPACITY=self.capacity, RUNNING=RUNNING, HAS_CONFIDENCE=self.has_confidence,
                 HAS_LIVENESS=True, num_warps=1, enable_fp_fusion=False,
             )
             self._gate_prep_op = prepare_triton(_prepare_proposal_step_gates, ga, (1, 1, 1), **go)
 
+        self._prepared = True
+
     def functional(self, *, session=None):
         """Release bound tensor references and scratch storage for functional replay."""
-        if not self.steps and (not self.is_proposal or self.active_steps > 0):
+        if not self._prepared:
             raise RuntimeError("vocabulary softmax requires preparation before functional conversion")
-        if self.exchange is not None:
-            self.exchange.functional(session=session)
+        if self.gather is not None:
+            self.gather.functional(session=session)
+        for score_op, summary_op, finish_op in self.steps:
+            score_op.args = ()
+            if summary_op is not None:
+                summary_op.args = ()
+            finish_op.args = ()
+        for ext_op in self._extract_ops:
+            ext_op.args = ()
+        if self._batched_finish_op is not None:
+            self._batched_finish_op.args = ()
+        if self._gate_prep_op is not None:
+            self._gate_prep_op.args = ()
+        if self._stage_pending_op is not None:
+            self._stage_pending_op.args = ()
         self.scratch = None
         self.logits = None
         self.probabilities = None
@@ -2282,22 +2497,20 @@ class PreparedVocabularySoftmax:
 
     def prepare_proposal_step_gates(self, token_limits, *, valid, tokens, confidence=None):
         """Prepare per-step proposal execution gates and zero inactive tail draft outputs."""
-        gates = torch.empty((max(self.width, 1), 4), dtype=torch.int32, device=token_limits.device)
-        op = self._gate_prep_op
+        if self._gate_prep_op is None:
+            raise RuntimeError("prepare_proposal_step_gates requires prepared proposal with token_limits")
+        if self.scratch is not None and "step_gates" in self.scratch:
+            gates = self.scratch["step_gates"]
+        else:
+            gates = torch.empty((max(self.width, 1), 4), dtype=torch.int32, device=token_limits.device)
+        if self.has_confidence and confidence is None:
+            confidence = torch.empty((self.batch, self.width), dtype=torch.float32, device=token_limits.device)
+        conf_arg = confidence if self.has_confidence else None
         args = (
-            token_limits, valid, tokens, confidence, gates,
+            token_limits, valid, tokens, conf_arg, gates,
             self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
         )
-        if op is not None:
-            launch_triton(op.kernel, op.compiled, args, op.grid, **op.options)
-        else:
-            _prepare_proposal_step_gates[(1, 1, 1)](
-                *args,
-                BATCH=self.batch, WIDTH=self.width, ACTIVE_STEPS=self.active_steps,
-                BATCH_PAD=triton.next_power_of_2(self.batch), STEP_PAD=triton.next_power_of_2(max(self.width, 1)),
-                CAPACITY=self.capacity, RUNNING=RUNNING, HAS_CONFIDENCE=confidence is not None,
-                HAS_LIVENESS=True, num_warps=1, enable_fp_fusion=False,
-            )
+        _launch_op(self._gate_prep_op, args)
         return gates
 
     def _execute_step(
@@ -2331,26 +2544,36 @@ class PreparedVocabularySoftmax:
         gathered = scratch["gathered"]
         raw_partials = scratch.get("raw_partials")
 
-        _, sa, sg, so = self._build_score_kernel(
+        if step == 0 and self._stage_pending_op is not None and staged is not None and pending is not None:
+            _launch_op(
+                self._stage_pending_op,
+                (
+                    pending, self.embedding, staged,
+                    self.slots, self.generations, self.live_rows,
+                    self.state.generation, self.state.status,
+                ),
+            )
+
+        sa = self._score_args(
             step, step_gate=step_gate, logits=logits, scores=scores,
             candidates=candidates, pending=pending, seeds=seeds, offsets=offsets,
             token_limits=token_limits, sample_indices=sample_indices,
             sample_limits=sample_limits, row_offsets=row_offsets,
             partials=partials, raw_partials=raw_partials, summary=summary, staged=staged,
         )
-        launch_triton(score_op.kernel, score_op.compiled, sa, sg, **score_op.options)
+        _launch_op(score_op, sa)
 
         if summary_op is not None:
-            _, ma, mg, _ = self._build_summary_kernel(
+            ma = self._summary_args(
                 step_gate=step_gate, partials=partials, summary=summary, raw_partials=raw_partials,
             )
-            launch_triton(summary_op.kernel, summary_op.compiled, ma, mg, **summary_op.options)
+            _launch_op(summary_op, ma)
 
-        records = _call_exchange(self.exchange, summary, output=gathered, gate=step_gate)
+        records = _call_exchange(self.gather, summary, output=gathered, gate=step_gate)
 
         if self.apply_filters and not self.is_proposal:
             def _gather_cb(packet, output=None, *, gate=None):
-                return _call_exchange(self.exchange, packet, output=output, gate=gate)
+                return _call_exchange(self.gather, packet, output=output, gate=gate)
 
             active_gate = filter_scores(
                 scores,
@@ -2366,66 +2589,56 @@ class PreparedVocabularySoftmax:
                 world=self.world,
                 block=self.block,
             )
-            _, ma, mg, _ = self._build_summary_kernel(
+            ma = self._summary_args(
                 step_gate=None, partials=partials, summary=summary, raw_partials=raw_partials,
             )
-            launch_triton(summary_op.kernel, summary_op.compiled, ma, mg, **summary_op.options)
-            records = _call_exchange(self.exchange, summary, output=records, gate=active_gate)
+            _launch_op(summary_op, ma)
+            records = _call_exchange(self.gather, summary, output=records, gate=active_gate)
 
         if gathered_steps is not None:
             gathered_steps[step].copy_(records)
             if self._extract_ops:
                 ext_op = self._extract_ops[step]
-                ea = (
-                    records, valid, tokens, tokens, candidates, self.embedding,
-                    self.slots, self.generations, self.live_rows,
-                    self.state.generation, self.state.status, staged, self.offset_tensor,
-                    norm_stats, confidence, self.state.parameters,
+                ea = self._extract_args(
+                    records=records, valid=valid, tokens=tokens, candidates=candidates,
+                    staged=staged, norm_stats=norm_stats, confidence=confidence,
+                    token_limits=token_limits, step_gate=step_gate,
                 )
-                eo = dict(ext_op.options)
-                eo["TokenLimits"] = token_limits
-                eo["StepGate"] = step_gate
-                launch_triton(ext_op.kernel, ext_op.compiled, ea, ext_op.grid, **eo)
+                _launch_op(ext_op, ea)
             return
 
         if self.stage_rows and self._extract_ops and self.deferred_norm:
             ext_op = self._extract_ops[step]
-            ea = (
-                records, valid, tokens, tokens, candidates, self.embedding,
-                self.slots, self.generations, self.live_rows,
-                self.state.generation, self.state.status, staged, self.offset_tensor,
-                norm_stats, confidence, self.state.parameters,
+            ea = self._extract_args(
+                records=records, valid=valid, tokens=tokens, candidates=candidates,
+                staged=staged, norm_stats=norm_stats, confidence=confidence,
+                token_limits=token_limits, step_gate=step_gate,
             )
-            eo = dict(ext_op.options)
-            eo["TokenLimits"] = token_limits
-            eo["StepGate"] = step_gate
-            launch_triton(ext_op.kernel, ext_op.compiled, ea, ext_op.grid, **eo)
+            _launch_op(ext_op, ea)
             return
 
-        _, fa, fg, _ = self._build_finish_kernel(
-            step, step_gate=step_gate, scores=scores, gathered=records, valid=valid,
+        fa = self._finish_args(
+            step_gate=step_gate, scores=scores, gathered=records, valid=valid,
             tokens=tokens, tile_masses=tile_masses, norm_stats=norm_stats,
             confidence=confidence, raw_lse=raw_lse, token_limits=token_limits,
             sample_indices=sample_indices, sample_limits=sample_limits,
         )
-        launch_triton(finish_op.kernel, finish_op.compiled, fa, fg, **finish_op.options)
+        _launch_op(finish_op, fa)
 
         if self.stage_rows and self._extract_ops and step + 1 < len(self.steps) and staged is not None:
             ext_op = self._extract_ops[step]
-            ea = (
-                records, valid, tokens, tokens, candidates, self.embedding,
-                self.slots, self.generations, self.live_rows,
-                self.state.generation, self.state.status, staged, self.offset_tensor,
-                norm_stats, confidence, self.state.parameters,
+            ea = self._extract_args(
+                records=records, valid=valid, tokens=tokens, candidates=candidates,
+                staged=staged, norm_stats=norm_stats, confidence=confidence,
+                token_limits=token_limits, step_gate=step_gate,
             )
-            eo = dict(ext_op.options)
-            eo["TokenLimits"] = token_limits
-            eo["StepGate"] = step_gate
-            launch_triton(ext_op.kernel, ext_op.compiled, ea, ext_op.grid, **eo)
+            _launch_op(ext_op, ea)
 
     def __call__(self):
         if self._is_functional:
             raise RuntimeError("functional vocabulary softmax must be invoked through run() or run_step()")
+        if self._grammar_wait is not None and self.logits.device.type == "cuda":
+            self._grammar_wait(self.logits)
         step_gates = (
             self.prepare_proposal_step_gates(
                 self.token_limits, valid=self.valid, tokens=self.tokens, confidence=self.confidence
@@ -2448,14 +2661,13 @@ class PreparedVocabularySoftmax:
                 gathered_steps=gathered_steps,
             )
         if self.batched_finish and self._batched_finish_op is not None:
-            op = self._batched_finish_op
-            ba = (
-                self.offset_tensor, self.probabilities, gathered_steps,
-                self.valid, self.tokens, self.tile_masses, self.confidence, self.raw_lse,
-                self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
-                self.state.parameters, self.token_limits, len(self.steps),
+            ba = self._batched_finish_args(
+                scores=self.probabilities, gathered_steps=gathered_steps,
+                valid=self.valid, tokens=self.tokens, tile_masses=self.tile_masses,
+                confidence=self.confidence, raw_lse=self.raw_lse,
+                token_limits=self.token_limits, step_gates=step_gates,
             )
-            launch_triton(op.kernel, op.compiled, ba, op.grid, **op.options)
+            _launch_op(self._batched_finish_op, ba)
 
     def run_step(
         self,
@@ -2477,6 +2689,8 @@ class PreparedVocabularySoftmax:
         staged: torch.Tensor | None = None,
     ):
         """Execute a single proposal step in functional mode."""
+        if self._grammar_wait is not None and logits.device.type == "cuda":
+            self._grammar_wait(logits)
         scratch = self._allocate_scratch(logits.device) if self.scratch is None else self.scratch
         if probabilities is None:
             probabilities = torch.empty((self.batch, self.width, self.local), dtype=torch.float32, device=logits.device)
@@ -2484,9 +2698,22 @@ class PreparedVocabularySoftmax:
             valid = torch.empty((self.batch, self.width), dtype=torch.bool, device=logits.device)
         if tokens is None:
             tokens = candidates
+        if self.has_masses and tile_masses is None:
+            tile_masses = torch.empty(
+                (self.batch, self.width, self.finish_blocks), dtype=torch.float32, device=logits.device
+            )
+        if self.deferred_norm and norm_stats is None:
+            norm_stats = torch.empty(
+                (self.batch, self.width, NORM_STATS_WORDS), dtype=torch.float32, device=logits.device
+            )
+        if self.has_confidence and confidence is None:
+            confidence = torch.empty((self.batch, self.width), dtype=torch.float32, device=logits.device)
         if staged is None:
             staged = scratch.get("staged")
-        gate = step_gates[step, :1] if step_gates is not None else None
+        if self.step_gated:
+            gate = step_gates[step, :1] if step_gates is not None else self._always_open_gates[step, :1]
+        else:
+            gate = None
         self._execute_step(
             step, logits=logits, scores=probabilities, valid=valid, candidates=candidates,
             pending=pending, seeds=seeds, offsets=offsets, tokens=tokens,
@@ -2520,6 +2747,8 @@ class PreparedVocabularySoftmax:
     ):
         """Execute all steps in functional mode and return (probabilities, valid, tokens)."""
         device = logits.device
+        if self._grammar_wait is not None and device.type == "cuda":
+            self._grammar_wait(logits)
         scratch = self._allocate_scratch(device) if self.scratch is None else self.scratch
         if probabilities is None:
             out_shape = tuple(logits.shape) if self.has_indices else (self.batch, self.width, self.local)
@@ -2528,18 +2757,27 @@ class PreparedVocabularySoftmax:
             valid = torch.empty((self.batch, self.width), dtype=torch.bool, device=device)
         if self.is_proposal and tokens is None:
             tokens = torch.empty((self.batch, self.width), dtype=torch.int64, device=device)
-        if self.is_proposal and self.deferred_norm and norm_stats is None:
+        if self.has_masses and tile_masses is None:
+            tile_masses = torch.empty((self.batch, self.width, self.finish_blocks), dtype=torch.float32, device=device)
+        if self.deferred_norm and norm_stats is None:
             norm_stats = torch.empty((self.batch, self.width, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+        if self.has_confidence and confidence is None:
+            confidence = torch.empty((self.batch, self.width), dtype=torch.float32, device=device)
+        if self.has_raw_lse and raw_lse is None:
+            raw_lse = torch.empty((self.batch, self.width), dtype=torch.float32, device=device)
         if staged is None:
             staged = scratch.get("staged")
 
-        step_gates = (
-            self.prepare_proposal_step_gates(
-                token_limits, valid=valid, tokens=tokens, confidence=confidence
+        if self.step_gated:
+            step_gates = (
+                self.prepare_proposal_step_gates(
+                    token_limits, valid=valid, tokens=tokens, confidence=confidence
+                )
+                if token_limits is not None
+                else self._always_open_gates
             )
-            if self.step_gated and token_limits is not None
-            else None
-        )
+        else:
+            step_gates = None
         gathered_steps = scratch.get("gathered_steps") if self.batched_finish else None
         for step in range(len(self.steps)):
             gate = step_gates[step, :1] if step_gates is not None else None
@@ -2553,14 +2791,13 @@ class PreparedVocabularySoftmax:
                 gathered_steps=gathered_steps,
             )
         if self.batched_finish and self._batched_finish_op is not None:
-            op = self._batched_finish_op
-            ba = (
-                self.offset_tensor, probabilities, gathered_steps,
-                valid, tokens, tile_masses, confidence, raw_lse,
-                self.slots, self.generations, self.live_rows, self.state.generation, self.state.status,
-                self.state.parameters, token_limits, len(self.steps),
+            ba = self._batched_finish_args(
+                scores=probabilities, gathered_steps=gathered_steps,
+                valid=valid, tokens=tokens, tile_masses=tile_masses,
+                confidence=confidence, raw_lse=raw_lse,
+                token_limits=token_limits, step_gates=step_gates,
             )
-            launch_triton(op.kernel, op.compiled, ba, op.grid, **op.options)
+            _launch_op(self._batched_finish_op, ba)
         return probabilities, valid, tokens
 
 
@@ -2643,7 +2880,7 @@ class PreparedVocabularyBlockVerification:
         )
         self.block = _DEFAULT_BLOCK
         self.blocks = triton.cdiv(self.local, self.block)
-        self.words = verification_summary_words(self.width)
+        self.summary_words = verification_summary_words(self.width)
         self.pos_pad = min(self.width, 2)
         self.draw_reservation = _draw_reservation(self.width)
 
@@ -2656,21 +2893,21 @@ class PreparedVocabularyBlockVerification:
 
         scratch_spec = {
             "partials": ((self.batch, self.width, 3, self.blocks), torch.float32),
-            "sel_summary": ((self.batch, self.words), torch.float32),
-            "selected": ((self.batch, self.world * self.words), torch.float32),
-            "res_summary": ((self.batch * self.width, self.words), torch.float32),
-            "residual": ((self.batch * self.width, self.world * self.words), torch.float32),
+            "selected_summary": ((self.batch, self.summary_words), torch.float32),
+            "selected": ((self.batch, self.world * self.summary_words), torch.float32),
+            "residual_summary": ((self.batch * self.width, self.summary_words), torch.float32),
+            "residual": ((self.batch * self.width, self.world * self.summary_words), torch.float32),
         }
         self.scratch_spec = scratch_spec
         self.scratch = bind_scratch(scratch_spec, device=device, workspace=workspace)
 
         self.selected_exchange = _make_exchange(
-            self.scratch["sel_summary"], self.scratch["selected"],
+            self.scratch["selected_summary"], self.scratch["selected"],
             runtime=runtime, session=session, coordinator=coordinator,
             name=f"{name}.selected.gather",
         )
         self.residual_exchange = _make_exchange(
-            self.scratch["res_summary"], self.scratch["residual"],
+            self.scratch["residual_summary"], self.scratch["residual"],
             runtime=runtime, session=session, coordinator=coordinator,
             name=f"{name}.residual.gather",
         )
@@ -2680,11 +2917,13 @@ class PreparedVocabularyBlockVerification:
         self._corr_op = None
         self._corr_rec_op = None
         self._complete_op = None
+        self.kernels = ()
+        self._prepared = False
         self._is_functional = False
 
     def prepare(self):
         """Warm up and cache all verification Triton kernels."""
-        if self._complete_op is not None:
+        if self._prepared:
             return
         rank_pad = triton.next_power_of_2(self.world)
         block_pad = triton.next_power_of_2(self.blocks)
@@ -2692,11 +2931,13 @@ class PreparedVocabularyBlockVerification:
         if not self.deferred_norm and not self.precomputed_masses:
             self._mass_op = prepare_triton(
                 _distribution_masses,
-                (self.target_probabilities, self.draft_probabilities, self.scratch["partials"], self.token_limits),
+                (
+                    self.target_probabilities, self.draft_probabilities, self.scratch["partials"],
+                    self.token_limits, self.sample_indices, self.sample_limits,
+                ),
                 (self.blocks, self.batch * self.width, 1),
                 LOCAL=self.local, WIDTH=self.width, BLOCKS=self.blocks, BLOCK=self.block,
                 HAS_LIMITS=self.has_limits, HAS_INDICES=self.has_indices,
-                SampleIndices=self.sample_indices, SampleLimits=self.sample_limits,
                 num_warps=4, enable_fp_fusion=False,
             )
 
@@ -2706,11 +2947,11 @@ class PreparedVocabularyBlockVerification:
                 (
                     self.offset_tensor, self.target_probabilities, self.draft_probabilities, self.drafts,
                     self.target_norm_stats, self.draft_norm_stats, self.target_valid, self.draft_valid,
-                    self.state.parameters, self.slots, self.scratch["sel_summary"],
+                    self.state.parameters, self.slots, self.scratch["selected_summary"],
                     self.token_limits, self.sample_indices, self.sample_limits,
                 ),
                 (self.batch, 1, 1),
-                CAPACITY=self.capacity, LOCAL=self.local, WIDTH=self.width, WORDS=self.words,
+                CAPACITY=self.capacity, LOCAL=self.local, WIDTH=self.width, WORDS=self.summary_words,
                 PARAMETERS=self.parameters_cols, HAS_LIMITS=self.has_limits,
                 HAS_INDICES=self.has_indices, POINT_MASS_PROPOSAL=self.point_mass_proposal,
                 VOCAB=self.vocab, num_warps=1, enable_fp_fusion=False,
@@ -2722,15 +2963,16 @@ class PreparedVocabularyBlockVerification:
                     self.target_norm_stats, self.draft_norm_stats, self.target_valid, self.draft_valid,
                     self.state.parameters, self.scratch["selected"], self.scratch["partials"],
                     self.token_limits, self.state.seed, self.rng.generation, self.rng.target_offset,
-                    self.slots, self.generations, self.sample_indices, self.sample_limits, self.live_rows,
+                    self.slots, self.generations, self.sample_indices, self.sample_limits,
+                    self.live_rows, self.drafts,
                 ),
                 (self.blocks, self.batch, triton.cdiv(self.width, self.pos_pad)),
                 CAPACITY=self.capacity, LOCAL=self.local, VOCAB=self.vocab, WIDTH=self.width,
                 POS_PAD=self.pos_pad, WORLD=self.world, RANK_PAD=rank_pad,
                 BLOCKS=self.blocks, BLOCK=self.block, HAS_LIMITS=self.has_limits,
-                HAS_INDICES=self.has_indices, WORDS=self.words, PARAMETERS=self.parameters_cols,
+                HAS_INDICES=self.has_indices, WORDS=self.summary_words, PARAMETERS=self.parameters_cols,
                 BATCH=self.batch, HAS_LIVE_ROWS=True, POINT_MASS_PROPOSAL=self.point_mass_proposal,
-                Drafts=self.drafts, num_warps=4, enable_fp_fusion=False,
+                num_warps=4, enable_fp_fusion=False,
             )
         else:
             self._selected_op = prepare_triton(
@@ -2738,11 +2980,11 @@ class PreparedVocabularyBlockVerification:
                 (
                     self.offset_tensor, self.target_probabilities, self.draft_probabilities, self.drafts,
                     self.scratch["partials"], self.target_tile_masses, self.draft_tile_masses,
-                    self.scratch["sel_summary"], self.token_limits, self.sample_indices, self.sample_limits,
+                    self.scratch["selected_summary"], self.token_limits, self.sample_indices, self.sample_limits,
                 ),
                 (self.batch, 1, 1),
                 LOCAL=self.local, WIDTH=self.width, BLOCKS=self.blocks, PAD=block_pad,
-                WORDS=self.words, PRECOMPUTED_MASSES=self.precomputed_masses,
+                WORDS=self.summary_words, PRECOMPUTED_MASSES=self.precomputed_masses,
                 HAS_LIMITS=self.has_limits, HAS_INDICES=self.has_indices,
                 POINT_MASS_PROPOSAL=self.point_mass_proposal, VOCAB=self.vocab,
                 num_warps=4, enable_fp_fusion=False,
@@ -2753,22 +2995,22 @@ class PreparedVocabularyBlockVerification:
                     self.offset_tensor, self.target_probabilities, self.draft_probabilities,
                     self.scratch["selected"], self.scratch["partials"], self.token_limits,
                     self.state.seed, self.rng.generation, self.rng.target_offset,
-                    self.slots, self.generations, self.sample_indices, self.sample_limits,
+                    self.slots, self.generations, self.sample_indices, self.sample_limits, self.drafts,
                 ),
                 (self.blocks, self.batch, triton.cdiv(self.width, self.pos_pad)),
                 CAPACITY=self.capacity, LOCAL=self.local, VOCAB=self.vocab, WIDTH=self.width,
                 POS_PAD=self.pos_pad, WORLD=self.world, RANK_PAD=rank_pad,
                 BLOCKS=self.blocks, BLOCK=self.block, HAS_LIMITS=self.has_limits,
-                HAS_INDICES=self.has_indices, WORDS=self.words,
-                POINT_MASS_PROPOSAL=self.point_mass_proposal, Drafts=self.drafts,
+                HAS_INDICES=self.has_indices, WORDS=self.summary_words,
+                POINT_MASS_PROPOSAL=self.point_mass_proposal,
                 num_warps=4, enable_fp_fusion=False,
             )
 
         self._corr_rec_op = prepare_triton(
             _correction_records,
-            (self.scratch["partials"], self.scratch["res_summary"]),
+            (self.scratch["partials"], self.scratch["residual_summary"]),
             (self.batch * self.width, 1, 1),
-            BLOCKS=self.blocks, PAD=block_pad, WORDS=self.words,
+            BLOCKS=self.blocks, PAD=block_pad, WORDS=self.summary_words,
             num_warps=4, enable_fp_fusion=False,
         )
 
@@ -2784,27 +3026,35 @@ class PreparedVocabularyBlockVerification:
                 self.state.seed, self.rng.generation, self.rng.target_offset,
                 self.output.token_ids, self.output.proposed_count, self.output.accepted_drafts,
                 self.output.offered_drafts, self.output.valid, self.output.rng_increment,
-                self.output.survival,
+                self.output.survival, self.sample_limits,
             ),
             (self.batch, 1, 1),
             WIDTH=self.width, WORLD=self.world, RANK_PAD=rank_pad,
             CAPACITY=self.capacity, BATCH=self.batch, VOCAB=self.vocab,
             RUNNING=RUNNING, RESERVATION=self.draw_reservation,
-            HAS_LIMITS=self.has_limits, WORDS=self.words,
+            HAS_LIMITS=self.has_limits, WORDS=self.summary_words,
             SURVIVAL=survival_cols, POSITIONS=positions,
             POINT_MASS_PROPOSAL=self.point_mass_proposal,
-            SampleLimits=self.sample_limits, HAS_INDICES=self.has_indices,
+            HAS_INDICES=self.has_indices,
             num_warps=4, enable_fp_fusion=False,
         )
+        self.kernels = tuple(
+            op
+            for op in (self._mass_op, self._selected_op, self._corr_op, self._corr_rec_op, self._complete_op)
+            if op is not None
+        )
+        self._prepared = True
 
     def functional(self, *, session=None):
         """Release bound tensor references and scratch storage for functional replay."""
-        if self._complete_op is None:
+        if not self._prepared:
             raise RuntimeError("vocabulary verification requires preparation before functional conversion")
         if self.selected_exchange is not None:
             self.selected_exchange.functional(session=session)
         if self.residual_exchange is not None:
             self.residual_exchange.functional(session=session)
+        for op in self.kernels:
+            op.args = ()
         self.scratch = None
         self.draft_probabilities = None
         self.drafts = None
@@ -2841,82 +3091,68 @@ class PreparedVocabularyBlockVerification:
         output,
     ):
         partials = scratch["partials"]
-        sel_summary = scratch["sel_summary"]
+        selected_summary = scratch["selected_summary"]
         selected_buf = scratch["selected"]
-        res_summary = scratch["res_summary"]
+        residual_summary = scratch["residual_summary"]
         residual_buf = scratch["residual"]
 
         if self._mass_op is not None:
-            opts = dict(self._mass_op.options)
-            opts["SampleIndices"] = sample_indices
-            opts["SampleLimits"] = sample_limits
-            launch_triton(
-                self._mass_op.kernel, self._mass_op.compiled,
-                (target_probabilities, draft_probabilities, partials, token_limits),
-                self._mass_op.grid, **opts,
+            _launch_op(
+                self._mass_op,
+                (target_probabilities, draft_probabilities, partials, token_limits, sample_indices, sample_limits),
             )
 
         if self.deferred_norm:
-            launch_triton(
-                self._selected_op.kernel, self._selected_op.compiled,
+            _launch_op(
+                self._selected_op,
                 (
                     self.offset_tensor, target_probabilities, draft_probabilities, drafts,
                     target_norm_stats, draft_norm_stats, target_valid, draft_valid,
-                    self.state.parameters, self.slots, sel_summary,
+                    self.state.parameters, self.slots, selected_summary,
                     token_limits, sample_indices, sample_limits,
                 ),
-                self._selected_op.grid, **self._selected_op.options,
             )
         else:
-            launch_triton(
-                self._selected_op.kernel, self._selected_op.compiled,
+            _launch_op(
+                self._selected_op,
                 (
                     self.offset_tensor, target_probabilities, draft_probabilities, drafts,
-                    partials, target_tile_masses, draft_tile_masses, sel_summary,
+                    partials, target_tile_masses, draft_tile_masses, selected_summary,
                     token_limits, sample_indices, sample_limits,
                 ),
-                self._selected_op.grid, **self._selected_op.options,
             )
 
-        selected = _call_exchange(self.selected_exchange, sel_summary, output=selected_buf)
+        selected = _call_exchange(self.selected_exchange, selected_summary, output=selected_buf)
 
-        corr_opts = dict(self._corr_op.options)
-        corr_opts["Drafts"] = drafts
         if self.deferred_norm:
-            launch_triton(
-                self._corr_op.kernel, self._corr_op.compiled,
+            _launch_op(
+                self._corr_op,
                 (
                     self.offset_tensor, target_probabilities, draft_probabilities,
                     target_norm_stats, draft_norm_stats, target_valid, draft_valid,
                     self.state.parameters, selected, partials, token_limits,
                     self.state.seed, self.rng.generation, self.rng.target_offset,
-                    self.slots, self.generations, sample_indices, sample_limits, self.live_rows,
+                    self.slots, self.generations, sample_indices, sample_limits,
+                    self.live_rows, drafts,
                 ),
-                self._corr_op.grid, **corr_opts,
             )
         else:
-            launch_triton(
-                self._corr_op.kernel, self._corr_op.compiled,
+            _launch_op(
+                self._corr_op,
                 (
                     self.offset_tensor, target_probabilities, draft_probabilities,
                     selected, partials, token_limits,
                     self.state.seed, self.rng.generation, self.rng.target_offset,
-                    self.slots, self.generations, sample_indices, sample_limits,
+                    self.slots, self.generations, sample_indices, sample_limits, drafts,
                 ),
-                self._corr_op.grid, **corr_opts,
             )
 
-        launch_triton(
-            self._corr_rec_op.kernel, self._corr_rec_op.compiled,
-            (partials, res_summary), self._corr_rec_op.grid, **self._corr_rec_op.options,
-        )
+        _launch_op(self._corr_rec_op, (partials, residual_summary))
 
-        residual = _call_exchange(self.residual_exchange, res_summary, output=residual_buf)
+        residual = _call_exchange(self.residual_exchange, residual_summary, output=residual_buf)
 
-        comp_opts = dict(self._complete_op.options)
-        comp_opts["SampleLimits"] = sample_limits
-        launch_triton(
-            self._complete_op.kernel, self._complete_op.compiled,
+        _launch_op(
+            self._complete_op,
             (
                 selected, residual, drafts, draft_valid, target_valid, token_limits,
                 self.slots, self.generations, self.live_rows,
@@ -2924,8 +3160,8 @@ class PreparedVocabularyBlockVerification:
                 self.state.seed, self.rng.generation, self.rng.target_offset,
                 output.token_ids, output.proposed_count, output.accepted_drafts,
                 output.offered_drafts, output.valid, output.rng_increment, output.survival,
+                sample_limits,
             ),
-            self._complete_op.grid, **comp_opts,
         )
         return output
 

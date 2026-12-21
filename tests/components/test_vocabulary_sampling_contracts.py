@@ -1,0 +1,702 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU and Triton-interpreter contract tests for vocabulary_sampling."""
+
+from __future__ import annotations
+
+from functools import partial
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+def _fake_request_state(batch: int, vocab: int, *, grammar_delivery=None):
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=max(batch, 4))
+    state.status.fill_(RUNNING)
+    state.generation.fill_(7)
+    state.seed[:batch].copy_(torch.arange(batch, dtype=torch.int64) + 1001)
+    state.parameters[:batch].copy_(torch.tensor([0.8, 1.0, 0.0, 1.0, 0.0, 0.0]))
+    state.top_k.fill_(-1)
+    if grammar_delivery is not None:
+        state.grammar_delivery = grammar_delivery
+    return state
+
+
+def _stub_prepare_triton(kernel, args, grid, **options):
+    return SimpleNamespace(kernel=kernel, compiled=object(), args=args, grid=grid, options=options)
+
+
+def test_grammar_delivery_opt_out_validation_and_stride(monkeypatch):
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    import ignition.components.grammar_delivery as gd_mod
+
+    batch, width, vocab = 2, 3, 64
+    # Stride > shape[1] verifies ASYNC_MASK_WORDS reads masks.stride(0), not masks.shape[1].
+    padded_masks = torch.full((batch * width, 4), -1, dtype=torch.int32)
+    strided_masks = padded_masks[:, :2]
+    assert strided_masks.shape == (batch * width, 2) and strided_masks.stride(0) == 4
+    gd = SimpleNamespace(
+        row_mask_index=torch.full((batch * width,), -1, dtype=torch.int32),
+        masks=strided_masks,
+        mask_words=2,
+        max_packed_rows=batch * width,
+        ready=SimpleNamespace(cuda_event=12345),
+        timings=None,
+        readiness_interval=None,
+    )
+    waits: list[object] = []
+
+    class _FakeGrammarWait:
+        def __init__(self, state):
+            self.state = state
+
+        def __call__(self, source):
+            waits.append((self.state, source))
+
+    monkeypatch.setattr(gd_mod, "PreparedGrammarWait", _FakeGrammarWait)
+    monkeypatch.setattr(vs, "prepare_triton", _stub_prepare_triton)
+
+    state = _fake_request_state(batch, vocab, grammar_delivery=gd)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    logits = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    probs = torch.empty_like(logits)
+    valid = torch.empty((batch, width), dtype=torch.bool)
+
+    target = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="gd.target",
+    )
+    assert target.grammar_delivery is gd
+    assert isinstance(target._grammar_wait, _FakeGrammarWait)
+    target.prepare()
+    assert target.steps[0][0].options["ASYNC_MASK_WORDS"] == 4
+
+    # Verify _grammar_wait fires before _score_tiles on CUDA-typed logits.
+    events: list[str] = []
+
+    class _RecordingWait:
+        def __call__(self, source):
+            events.append("wait")
+
+    target._grammar_wait = _RecordingWait()
+    fake_cuda_logits = SimpleNamespace(
+        device=SimpleNamespace(type="cuda"),
+        stride=lambda dim: logits.stride(dim),
+        shape=logits.shape,
+    )
+    monkeypatch.setattr(vs, "_launch_op", lambda op, args: events.append(op.kernel.__name__))
+    monkeypatch.setattr(vs, "_call_exchange", lambda ex, pkt, output=None, gate=None: output)
+    target.logits = fake_cuda_logits
+    target()
+    assert events[0] == "wait" and events[1] == "_score_tiles"
+    events.clear()
+    target.functional()
+    monkeypatch.setattr(
+        target,
+        "_allocate_scratch",
+        lambda _dev: {k: torch.empty(shape, dtype=dtype) for k, (shape, dtype) in target.scratch_spec.items()},
+    )
+    target.run(fake_cuda_logits, drafts, probabilities=probs, valid=valid)
+    assert events[0] == "wait" and events[1] == "_score_tiles"
+
+    # Proposal mode opts out of state.grammar_delivery automatically.
+    prop_logits = torch.zeros((batch, width - 1, vocab), dtype=torch.float32)
+    prop_probs = torch.empty_like(prop_logits)
+    prop_valid = torch.empty((batch, width - 1), dtype=torch.bool)
+    proposal = vs.PreparedVocabularySoftmax(
+        prop_logits, prop_probs, prop_valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="gd.proposal",
+        seeds=torch.zeros(batch, dtype=torch.int64),
+        offsets=torch.zeros(batch, dtype=torch.int64),
+        tokens=drafts,
+    )
+    assert proposal.grammar_delivery is None
+    assert proposal._grammar_wait is None
+
+    # Undersized mask_words is rejected.
+    bad_gd = SimpleNamespace(
+        row_mask_index=gd.row_mask_index,
+        masks=padded_masks[:, :1],
+        mask_words=1,
+        max_packed_rows=gd.max_packed_rows,
+        ready=gd.ready,
+        timings=None,
+        readiness_interval=None,
+    )
+    with pytest.raises(ValueError, match="mask_words"):
+        vs.PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, gens, live, drafts,
+            start=0, runtime=None, session=None, coordinator=None, name="gd.bad",
+            grammar_delivery=bad_gd,
+        )
+
+
+def test_gather_gating_options_purity_feature_combos_and_verification_attrs(monkeypatch):
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from hyperflare_recipes.components.speculation import SpeculativeRngState
+
+    created_gathers: list[dict] = []
+
+    class _FakeAllGather:
+        def __init__(self, source, output, *, runtime, session, coordinator, name, has_gate=False):
+            self.gated = bool(has_gate)
+            self.name = name
+            self.functional_called = False
+            created_gathers.append(dict(name=name, has_gate=has_gate))
+
+        def functional(self, *, session=None):
+            self.functional_called = True
+            return self
+
+    monkeypatch.setattr(vs, "PreparedAllGather", _FakeAllGather)
+    monkeypatch.setattr(vs, "prepare_triton", _stub_prepare_triton)
+
+    batch, depth, vocab, rank = 4, 3, 64, 64
+    width = depth + 1
+    runtime = SimpleNamespace(world_size=2)
+    state = _fake_request_state(batch, vocab)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    drafts = torch.zeros((batch, depth), dtype=torch.int64)
+    limits = torch.full((batch,), width, dtype=torch.int32)
+    pending = torch.zeros(batch, dtype=torch.int64)
+    seeds = torch.arange(batch, dtype=torch.int64)
+    offsets = torch.zeros(batch, dtype=torch.int64)
+    emb = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    head = torch.zeros((vocab // 2, rank), dtype=torch.bfloat16)
+
+    q_logits = torch.zeros((batch, depth, vocab // 2), dtype=torch.bfloat16)
+    q_probs = torch.empty((batch, depth, vocab // 2), dtype=torch.float32)
+    q_valid = torch.empty((batch, depth), dtype=torch.bool)
+    p_logits = torch.zeros((batch, width, vocab // 2), dtype=torch.float32)
+    p_probs = torch.empty((batch, width, vocab // 2), dtype=torch.float32)
+    p_valid = torch.empty((batch, width), dtype=torch.bool)
+
+    # Proposal with step gating -> gather.gated is True, scratch["step_gates"] present, no tensors in options.
+    prop = vs.PreparedVocabularySoftmax(
+        q_logits, q_probs, q_valid, state, slots, gens, live, drafts,
+        start=0, runtime=runtime, session=None, coordinator=None, name="prop",
+        embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=drafts, token_limits=limits, stage_rows=True,
+    )
+    assert prop.step_gated and prop.gather.gated
+    assert "step_gates" in prop.scratch
+    prop.prepare()
+    for step_ops in prop.steps:
+        for op in step_ops:
+            if op is not None:
+                assert not any(isinstance(v, torch.Tensor) for v in op.options.values())
+    for op in (*prop._extract_ops, prop._batched_finish_op, prop._gate_prep_op, prop._stage_pending_op):
+        assert op is not None
+        assert not any(isinstance(v, torch.Tensor) for v in op.options.values())
+
+    # Unfiltered target -> gather.gated is False; filtered target -> gather.gated is True.
+    tgt_plain = vs.PreparedVocabularySoftmax(
+        p_logits, p_probs, p_valid, state, slots, gens, live, drafts,
+        start=0, runtime=runtime, session=None, coordinator=None, name="tgt.plain",
+        token_limits=limits,
+    )
+    assert not tgt_plain.step_gated and not tgt_plain.gather.gated
+    tgt_filt = vs.PreparedVocabularySoftmax(
+        p_logits, p_probs, p_valid, state, slots, gens, live, drafts,
+        start=0, runtime=runtime, session=None, coordinator=None, name="tgt.filt",
+        apply_filters=True, token_limits=limits,
+    )
+    assert tgt_filt.gather.gated
+
+    # Deferred Markov without stage_rows skips _extract_ops compilation.
+    q_ns = torch.empty((batch, depth, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    prop_def = vs.PreparedVocabularySoftmax(
+        q_logits, q_probs, q_valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="prop.def",
+        embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=drafts, norm_stats=q_ns, stage_rows=False,
+    )
+    assert prop_def.use_batched_markov and not prop_def.batched_finish
+    prop_def.prepare()
+    assert prop_def._extract_ops == ()
+
+    # Batched Markov disabled when raw_lse, apply_filters, or sample_indices is active.
+    prop_raw = vs.PreparedVocabularySoftmax(
+        q_logits, q_probs, q_valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="prop.raw",
+        embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=drafts, raw_lse=torch.empty((batch, depth)),
+    )
+    assert not prop_raw.use_batched_markov and not prop_raw.batched_finish
+    prop_filt = vs.PreparedVocabularySoftmax(
+        q_logits, q_probs, q_valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="prop.filt",
+        embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=drafts, apply_filters=True,
+    )
+    assert not prop_filt.use_batched_markov and not prop_filt.batched_finish
+
+    # active_steps == 0 prepare() is idempotent and functional() succeeds.
+    prop_zero = vs.PreparedVocabularySoftmax(
+        q_logits, q_probs, q_valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="prop.zero",
+        seeds=seeds, offsets=offsets, tokens=drafts, active_steps=0,
+    )
+    calls = 0
+
+    def _counting_prepare(kernel, args, grid, **options):
+        nonlocal calls
+        calls += 1
+        return _stub_prepare_triton(kernel, args, grid, **options)
+
+    monkeypatch.setattr(vs, "prepare_triton", _counting_prepare)
+    prop_zero.prepare()
+    prop_zero.prepare()
+    assert prop_zero._prepared and calls == 0
+    prop_zero.functional()
+
+    # width == 1 proposal with token_limits prepares _gate_prep_op so raw JIT is never needed.
+    w1_logits = torch.zeros((batch, 1, vocab // 2), dtype=torch.float32)
+    w1_probs = torch.empty_like(w1_logits)
+    w1_valid = torch.empty((batch, 1), dtype=torch.bool)
+    w1_drafts = torch.zeros((batch, 1), dtype=torch.int64)
+    prop_w1 = vs.PreparedVocabularySoftmax(
+        w1_logits, w1_probs, w1_valid, state, slots, gens, live, w1_drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="prop.w1",
+        seeds=seeds, offsets=offsets, tokens=w1_drafts, token_limits=limits,
+    )
+    assert not prop_w1.step_gated
+    prop_w1.prepare()
+    assert prop_w1._gate_prep_op is not None
+
+    # PreparedVocabularyBlockVerification exposes kernels, summary_words, selected_summary,
+    # pure options, and clears op.args on functional().
+    rng = SpeculativeRngState.allocate("cpu", capacity=max(batch, 4))
+    verify = vs.PreparedVocabularyBlockVerification(
+        q_probs, drafts, p_probs, state, slots, gens, live,
+        start=0, runtime=runtime, session=None, coordinator=None, name="verify",
+        rng=rng, draft_valid=q_valid, target_valid=p_valid, token_limits=limits,
+    )
+    assert verify.summary_words == vs.verification_summary_words(width)
+    assert "selected_summary" in verify.scratch
+    verify.prepare()
+    assert len(verify.kernels) == 5
+    assert verify.kernels[2] is verify._corr_op
+    for op in verify.kernels:
+        assert not any(isinstance(v, torch.Tensor) for v in op.options.values())
+    verify.functional()
+    for op in verify.kernels:
+        assert op.args == ()
+    prop.functional()
+    for step_ops in prop.steps:
+        for op in step_ops:
+            if op is not None:
+                assert op.args == ()
+
+
+def test_vocabulary_sampling_interpreter_contracts():
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve())],
+        env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""),
+        text=True,
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+class _InterpreterLaunch:
+    def __init__(self, op):
+        self.op = op
+
+    def __getitem__(self, grid):
+        return partial(self.op.kernel[grid], **self.op.options)
+
+
+def _bind_interpreter_ops(obj):
+    if hasattr(obj, "steps"):
+        for step_ops in obj.steps:
+            for op in step_ops:
+                if op is not None:
+                    op.compiled = _InterpreterLaunch(op)
+        for op in getattr(obj, "_extract_ops", ()):
+            op.compiled = _InterpreterLaunch(op)
+        for attr in ("_batched_finish_op", "_gate_prep_op", "_stage_pending_op"):
+            op = getattr(obj, attr, None)
+            if op is not None:
+                op.compiled = _InterpreterLaunch(op)
+    if hasattr(obj, "kernels"):
+        for op in obj.kernels:
+            op.compiled = _InterpreterLaunch(op)
+
+
+def _run_interpreter_checks():
+    import triton
+    import triton.language as tl
+
+    # Match test_inkling2_parallax_contracts.py CPU-interpreter shim for libdevice.log1p.
+    tl.extra.cuda.libdevice.log1p = lambda x: tl.log(1.0 + x)
+
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from hyperflare_recipes.components.speculation import (
+        DRAFT_RNG_DOMAIN,
+        SpeculativeRngState,
+        TARGET_RNG_DOMAIN,
+    )
+
+    vs._TARGET_DOMAIN = TARGET_RNG_DOMAIN
+
+    def _fake_prepare(kernel, args, grid, **options):
+        op = SimpleNamespace(kernel=kernel, compiled=None, args=args, grid=grid, options=options)
+        op.compiled = _InterpreterLaunch(op)
+        return op
+
+    orig_prepare = vs.prepare_triton
+    vs.prepare_triton = _fake_prepare
+    try:
+        _check_gumbel_clamping_and_proposal_rng(vs, DRAFT_RNG_DOMAIN)
+        _check_causal_markov_staged_and_step_gates(vs, DRAFT_RNG_DOMAIN)
+        _check_run_step_bidirectional_gate_abi(vs, DRAFT_RNG_DOMAIN)
+        _check_compact_verification_fail_closed(vs, SpeculativeRngState)
+        _check_nan_temp_filter_policy_and_logprob_requested(vs)
+    finally:
+        vs.prepare_triton = orig_prepare
+
+
+def _check_gumbel_clamping_and_proposal_rng(vs, draft_domain):
+    import triton
+    import triton.language as tl
+    from hyperflare_recipes.components.vocabulary_sampling import (
+        _GUMBEL_COUNTER_DOMAIN,
+        _philox_gumbel_f32,
+    )
+
+    globals()["_GUMBEL_COUNTER_DOMAIN"] = _GUMBEL_COUNTER_DOMAIN
+    globals()["_philox_gumbel_f32"] = _philox_gumbel_f32
+
+    @triton.jit
+    def _test_gumbel_kernel(Out, Seed, Offset, N: tl.constexpr):
+        tok = tl.arange(0, N)
+        seed = tl.load(Seed).to(tl.int64)
+        draw = tl.load(Offset).to(tl.uint64)
+        g = _philox_gumbel_f32(
+            seed,
+            tok.to(tl.uint32),
+            draw.to(tl.uint32),
+            (draw >> 32).to(tl.uint32),
+            tl.full((), _GUMBEL_COUNTER_DOMAIN, tl.uint32),
+        )
+        tl.store(Out + tok, g)
+
+    @triton.jit
+    def _test_max_bits_clamp(Out):
+        # Verify bits = 0xFFFFFFFF (which rounds raw uniform to 1.0 in FP32) clamps below 1.0 -> finite Gumbel.
+        bits = tl.full((1,), 0xFFFFFFFF, tl.uint32)
+        u_raw = ((bits >> 16).to(tl.float32) * 65536.0 + (bits & 65535).to(tl.float32) + 0.5) * 2.3283064365386963e-10
+        u = tl.minimum(u_raw, 0.9999999403953552)
+        g = -tl.log(-tl.extra.cuda.libdevice.log1p(-u))
+        tl.store(Out + tl.arange(0, 1), g)
+
+    max_g = torch.empty((1,), dtype=torch.float32)
+    _test_max_bits_clamp[(1,)](max_g)
+    assert torch.isfinite(max_g).all()
+
+    vocab = 64
+    out_g = torch.empty((vocab,), dtype=torch.float32)
+    seed_val = 424242 ^ draft_domain
+    draw_val = 123456
+    _test_gumbel_kernel[(1,)](
+        out_g,
+        torch.tensor([seed_val], dtype=torch.int64),
+        torch.tensor([draw_val], dtype=torch.int64),
+        N=vocab,
+    )
+    assert torch.isfinite(out_g).all()
+
+    # Check proposal _score_tiles picks exact argmax(logits / temp + gumbel) matching _philox_gumbel_f32.
+    batch, depth = 1, 1
+    state = _fake_request_state(batch, vocab)
+    state.parameters[0, 0] = 1.0
+    logits = torch.randn((batch, depth, vocab), generator=torch.Generator().manual_seed(77), dtype=torch.float32)
+    probs = torch.empty_like(logits)
+    valid = torch.empty((batch, depth), dtype=torch.bool)
+    tokens = torch.zeros((batch, depth), dtype=torch.int64)
+    slots = torch.zeros((batch,), dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    seeds = torch.tensor([seed_val], dtype=torch.int64)
+    offsets = torch.tensor([draw_val], dtype=torch.int64)
+
+    op = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="gumbel.parity",
+        seeds=seeds, offsets=offsets, tokens=tokens,
+    )
+    op.prepare()
+    op()
+    expected_tok = int((logits[0, 0] + out_g).argmax().item())
+    assert int(tokens[0, 0].item()) == expected_tok
+
+
+def _check_causal_markov_staged_and_step_gates(vs, draft_domain):
+    batch, depth, vocab, rank = 4, 4, 64, 64
+    blocks = (vocab + 255) // 256
+    gen = torch.Generator().manual_seed(313)
+    state = _fake_request_state(batch, vocab)
+    state.parameters[:batch, 0] = 0.0  # greedy for deterministic check
+    state.status[3] = 0  # row 3 non-live -> staged[0, 3] must be Embedding[0]
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+
+    emb = (torch.randn((vocab, rank), generator=gen) * 0.2).to(torch.bfloat16)
+    head = (torch.randn((vocab, rank), generator=gen) * 0.2).to(torch.bfloat16)
+    logits = (torch.randn((batch, depth, vocab), generator=gen) * 0.5).to(torch.bfloat16)
+    pending = torch.tensor([5, 11, 23, 41], dtype=torch.int64)
+    seeds = state.seed[:batch] ^ draft_domain
+    offsets = torch.full((batch,), 16, dtype=torch.int64)
+    # Max active drafts across live rows is 2 (row 0 limit=3 -> 2 drafts; row 3 non-live).
+    limits = torch.tensor([3, 2, 1, 5], dtype=torch.int32)
+
+    probs = torch.full((batch, depth, vocab), -99.0, dtype=torch.float32)
+    valid = torch.ones((batch, depth), dtype=torch.bool)
+    tokens = torch.full((batch, depth), -7, dtype=torch.int64)
+    masses = torch.full((batch, depth, blocks), -55.0, dtype=torch.float32)
+    conf = torch.full((batch, depth), -33.0, dtype=torch.float32)
+
+    op = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="staged.gated",
+        embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=tokens, tile_masses=masses, token_limits=limits, confidence=conf,
+        stage_rows=True,
+    )
+    assert op.use_batched_markov and op.batched_finish and op.step_gated and op.stage_rows
+    op.prepare()
+    op()
+
+    # Step gates: steps 0, 1 open; steps 2, 3 closed.
+    assert op.scratch["step_gates"][:, 0].tolist() == [1, 1, 0, 0]
+    # Inactive steps >= 2 must not touch tile_masses (sentinel preserved).
+    assert (masses[:, 2:] == -55.0).all()
+    assert not valid[:, 2:].any()
+    assert (tokens[:, 2:] == 0).all()
+    assert (conf[:, 2:] == 0.0).all()
+
+    # Check causal staged alignment for all executed steps (0, 1, and staged[2] from step 1):
+    staged = op.scratch["staged"]
+    # staged[0] holds Embedding[pending] for live rows 0..2, Embedding[0] for non-live row 3.
+    torch.testing.assert_close(staged[0, :3], emb[pending[:3]])
+    torch.testing.assert_close(staged[0, 3], emb[0])
+    # staged[1] holds Embedding[draft_0] (row 0, 1 valid; rows 2, 3 invalid -> token 0).
+    torch.testing.assert_close(staged[1], emb[tokens[:, 0]])
+    # staged[2] holds Embedding[draft_1] (row 0 valid; rows 1..3 invalid -> token 0).
+    torch.testing.assert_close(staged[2], emb[tokens[:, 1]])
+
+    # Also test full-depth functional run() with external `staged` buffer matching PreparedDraftConfidence.
+    limits_full = torch.full((batch,), depth + 1, dtype=torch.int32)
+    op.functional()
+    ext_staged = torch.zeros((depth, batch, rank), dtype=torch.bfloat16)
+    out_q, out_v, out_t = op.run(
+        logits, torch.zeros_like(tokens), pending=pending, seeds=seeds, offsets=offsets,
+        token_limits=limits_full, staged=ext_staged,
+    )
+    assert out_v[:3].all() and not out_v[3].any()
+    torch.testing.assert_close(ext_staged[0, :3], emb[pending[:3]])
+    torch.testing.assert_close(ext_staged[0, 3], emb[0])
+    for s in range(1, depth):
+        torch.testing.assert_close(ext_staged[s], emb[out_t[:, s - 1]])
+
+
+def _check_run_step_bidirectional_gate_abi(vs, draft_domain):
+    batch, vocab = 2, 64
+    state = _fake_request_state(batch, vocab)
+    state.parameters[:batch, 0] = 0.0
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    seeds = state.seed[:batch] ^ draft_domain
+    offsets = torch.zeros((batch,), dtype=torch.int64)
+
+    # Direction A: step_gated=True (width=3) called with run_step(..., step_gates=None).
+    width = 3
+    logits = torch.randn((batch, width, vocab), generator=torch.Generator().manual_seed(19))
+    probs = torch.empty_like(logits)
+    valid = torch.empty((batch, width), dtype=torch.bool)
+    drafts = torch.zeros((batch, width), dtype=torch.int64)
+    limits = torch.tensor([4, 2], dtype=torch.int32)
+    op_gated = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="abi.gated",
+        seeds=seeds, offsets=offsets, tokens=drafts, token_limits=limits,
+    )
+    assert op_gated.step_gated
+    op_gated.prepare()
+    op_gated.functional()
+    out_p = torch.empty_like(logits)
+    out_v = torch.empty_like(valid)
+    out_t = torch.zeros_like(drafts)
+    for step in range(width):
+        op_gated.run_step(
+            step, logits, out_t, seeds=seeds, offsets=offsets,
+            probabilities=out_p, valid=out_v, tokens=out_t, token_limits=limits,
+        )
+    assert out_v[0].tolist() == [True, True, True]
+    assert out_v[1].tolist() == [True, False, False]
+
+    # Direction B: step_gated=False (width=1) called with prepare_proposal_step_gates + run_step(..., step_gates=gates).
+    logits1 = logits[:, :1].contiguous()
+    probs1 = torch.empty_like(logits1)
+    valid1 = torch.empty((batch, 1), dtype=torch.bool)
+    drafts1 = torch.zeros((batch, 1), dtype=torch.int64)
+    limits1 = torch.tensor([2, 1], dtype=torch.int32)
+    op_w1 = vs.PreparedVocabularySoftmax(
+        logits1, probs1, valid1, state, slots, gens, live, drafts1,
+        start=0, runtime=None, session=None, coordinator=None, name="abi.w1",
+        seeds=seeds, offsets=offsets, tokens=drafts1, token_limits=limits1,
+    )
+    assert not op_w1.step_gated
+    op_w1.prepare()
+    op_w1.functional()
+    out_p1 = torch.empty_like(logits1)
+    out_v1 = torch.ones_like(valid1)
+    out_t1 = torch.full_like(drafts1, -1)
+    gates1 = op_w1.prepare_proposal_step_gates(limits1, valid=out_v1, tokens=out_t1)
+    op_w1.run_step(
+        0, logits1, out_t1, seeds=seeds, offsets=offsets,
+        probabilities=out_p1, valid=out_v1, tokens=out_t1,
+        token_limits=limits1, step_gates=gates1,
+    )
+    assert out_v1[:, 0].tolist() == [True, False]
+    assert int(out_t1[1, 0].item()) == 0
+
+
+def _check_compact_verification_fail_closed(vs, SpeculativeRngState):
+    batch, width, tokens, vocab = 2, 8, 5, 64
+    active_steps = 4
+    blocks = 1
+    state = _fake_request_state(batch, vocab)
+    state.parameters[:batch, 0] = 1.0
+    rng = SpeculativeRngState.allocate("cpu", capacity=4)
+    rng.generation[:batch].fill_(7)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+
+    for query_limit, sample_limit, expect_valid in ((5, 5, True), (6, 5, False)):
+        q_limits = torch.tensor([query_limit, 0], dtype=torch.int32)
+        s_limits = torch.tensor([sample_limit, 0], dtype=torch.int32)
+        sample_indices = torch.full((batch * width,), -1, dtype=torch.int64)
+        sample_indices[:sample_limit] = torch.arange(sample_limit, dtype=torch.int64)
+
+        compact_logits = torch.randn((tokens, vocab), generator=torch.Generator().manual_seed(90 + query_limit))
+        draft_probs = torch.full((batch, width - 1, vocab), float("nan"))
+        draft_probs[0, :active_steps] = torch.softmax(
+            torch.randn((active_steps, vocab), generator=torch.Generator().manual_seed(11)), dim=-1
+        )
+        draft_masses = draft_probs.sum(dim=-1, keepdim=True)
+        drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+        draft_valid = torch.zeros((batch, width - 1), dtype=torch.bool)
+        draft_valid[0, :active_steps] = True
+
+        cmp_probs = torch.empty((tokens, vocab), dtype=torch.float32)
+        cmp_valid = torch.empty((batch, width), dtype=torch.bool)
+        cmp_masses = torch.empty((batch, width, blocks), dtype=torch.float32)
+
+        t_op = vs.PreparedVocabularySoftmax(
+            compact_logits, cmp_probs, cmp_valid, state, slots, gens, live, drafts,
+            start=0, runtime=None, session=None, coordinator=None, name="compact.t",
+            tile_masses=cmp_masses, token_limits=q_limits,
+            sample_indices=sample_indices, sample_limits=s_limits,
+        )
+        t_op.prepare()
+        v_op = vs.PreparedVocabularyBlockVerification(
+            draft_probs, drafts, cmp_probs, state, slots, gens, live,
+            start=0, runtime=None, session=None, coordinator=None, name="compact.v",
+            rng=rng, draft_valid=draft_valid, target_valid=cmp_valid, token_limits=q_limits,
+            draft_tile_masses=draft_masses, target_tile_masses=cmp_masses,
+            sample_indices=sample_indices, sample_limits=s_limits,
+        )
+        v_op.prepare()
+        t_op()
+        out = v_op()
+        summary = v_op.scratch["selected_summary"]
+        assert torch.isfinite(summary).all()
+        assert bool(out.valid[0].item()) is expect_valid
+        if expect_valid:
+            assert int(out.offered_drafts[0].item()) == active_steps
+        else:
+            assert int(out.offered_drafts[0].item()) == 0
+
+
+def _check_nan_temp_filter_policy_and_logprob_requested(vs):
+    batch, width, vocab = 4, 2, 64
+    state = _fake_request_state(batch, vocab)
+    # Row 0: valid + logprob requested; Row 1: valid + logprob NOT requested;
+    # Row 2: NaN temperature; Row 3: out-of-range top_p (-0.1).
+    state.parameters[0] = torch.tensor([1.0, 1.0, 0.0, 1.0, 0.0, 0.0])
+    state.parameters[1] = torch.tensor([1.0, 1.0, 0.0, 1.0, 0.0, 0.0])
+    state.parameters[2] = torch.tensor([float("nan"), 1.0, 0.0, 1.0, 0.0, 0.0])
+    state.parameters[3] = torch.tensor([1.0, -0.1, 0.0, 1.0, 0.0, 0.0])
+
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    logits = torch.randn((batch, width, vocab), generator=torch.Generator().manual_seed(505))
+    lp_req = torch.tensor([1, 0, 1, 1], dtype=torch.int32)
+
+    # Eager + deferred target checks.
+    for deferred in (False, True):
+        probs = torch.empty_like(logits)
+        valid = torch.empty((batch, width), dtype=torch.bool)
+        raw_lse = torch.full((batch, width), -99.0, dtype=torch.float32)
+        ns = torch.empty((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32) if deferred else None
+        op = vs.PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, gens, live, drafts,
+            start=0, runtime=None, session=None, coordinator=None, name=f"nan.d{int(deferred)}",
+            norm_stats=ns, raw_lse=raw_lse, logprob_requested=lp_req,
+        )
+        op.prepare()
+        op()
+        assert valid[0].all() and valid[1].all()
+        assert not valid[2].any() and not valid[3].any()
+        expected_lse0 = torch.logsumexp(logits[0].double(), dim=-1).float()
+        torch.testing.assert_close(raw_lse[0], expected_lse0, rtol=1e-5, atol=1e-5)
+        assert (raw_lse[1] == 0.0).all()
+
+    # Batched Markov proposal (eager _finish_distribution_batched + _extract_and_stage_markov).
+    emb = torch.zeros((vocab, 64), dtype=torch.bfloat16)
+    head = torch.zeros((vocab, 64), dtype=torch.bfloat16)
+    pending = torch.zeros(batch, dtype=torch.int64)
+    seeds = torch.arange(batch, dtype=torch.int64)
+    offsets = torch.zeros(batch, dtype=torch.int64)
+    for deferred in (False, True):
+        p_logits = logits[:, :width].contiguous().bfloat16()
+        p_probs = torch.empty((batch, width, vocab), dtype=torch.float32)
+        p_valid = torch.empty((batch, width), dtype=torch.bool)
+        p_toks = torch.zeros((batch, width), dtype=torch.int64)
+        p_ns = torch.empty((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32) if deferred else None
+        op_m = vs.PreparedVocabularySoftmax(
+            p_logits, p_probs, p_valid, state, slots, gens, live, p_toks,
+            start=0, runtime=None, session=None, coordinator=None, name=f"markov.nan.d{int(deferred)}",
+            embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+            tokens=p_toks, norm_stats=p_ns, stage_rows=True,
+        )
+        assert op_m.use_batched_markov
+        op_m.prepare()
+        op_m()
+        assert p_valid[0].all() and p_valid[1].all()
+        assert not p_valid[2].any() and not p_valid[3].any()
+
+
+if __name__ == "__main__":
+    _run_interpreter_checks()
