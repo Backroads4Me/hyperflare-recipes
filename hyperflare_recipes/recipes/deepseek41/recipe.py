@@ -829,7 +829,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         else ({"is_exl3": True} if is_exl3 else {})
     )
     spans_hosts = ranks is not None and len(set(ranks.hosts)) > 1
-    plan_gpus = tuple(getattr(plan, "gpus", ()) or ())
+    plan_gpus = tuple(gpu for gpu in (getattr(plan, "gpus", ()) or ()) if hasattr(gpu, "capability"))
     is_sm121 = (
         bool(all(gpu.capability == (12, 1) for gpu in plan_gpus))
         if plan_gpus
