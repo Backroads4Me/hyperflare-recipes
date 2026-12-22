@@ -51,7 +51,14 @@ from hyperflare_recipes.parameters import (
 )
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
+from hyperflare_recipes.components.collectives import (
+    _sm_p2p_all_gather,
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+    create_result_broadcast_runtime,
+    create_sm_all_gather_runtime,
+)
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 from ignition.preparation.compile_pool import worker_device_bytes_override
@@ -1363,6 +1370,76 @@ class _CaptureCollectives:
             for item in self._items:
                 stack.enter_context(enter_runtime_capture(item, stream=stream))
             yield
+
+
+ENGRAM_SM_ALL_GATHER_MAX_ROWS = 2048
+
+
+def _sm_all_gather_supported_world_sizes() -> tuple[int, ...]:
+    """Return TP world sizes supported by zero-DMA SM-P2P all-gather."""
+    try:
+        from b12x.comm.pcie.pcie_sm_allgather import SUPPORTED_WORLD_SIZES
+
+        return tuple(int(w) for w in SUPPORTED_WORLD_SIZES)
+    except Exception:
+        return (2, 3, 4, 6, 8, 16)
+
+
+def _should_load_engram_full(config, *, world_size: int, coordinator) -> bool:
+    """Return True when prefill Engram can gather local embeddings for full-K projection."""
+    if world_size <= 1:
+        return False
+    max_prefill_tokens = max(
+        max(config.prefill_capacities, default=0),
+        config.packed_prefill_max_tokens,
+    )
+    if max_prefill_tokens < 512:
+        return False
+    policy = getattr(config, "policy", None)
+    if policy is not None and not policy.memory.engram_full_projection:
+        return False
+    spans_hosts = coordinator is not None and coordinator.spans_hosts
+    if config.tiered_moe_offload.enabled:
+        return (not spans_hosts) and (world_size in _sm_all_gather_supported_world_sizes())
+    return (not spans_hosts) or bool(config.row_shard_prefill)
+
+
+def _engram_gather_runtime(
+    config,
+    group,
+    device,
+    *,
+    coordinator,
+    core_storage,
+    prefill_collective=None,
+    load_engram_full: bool = False,
+):
+    """Return the prefill Engram gather channel, using zero-DMA SM-P2P under tiered offload."""
+    if prefill_collective is not None:
+        return prefill_collective
+    world = len(config.devices)
+    if (
+        not config.tiered_moe_offload.enabled
+        or not load_engram_full
+        or world < 2
+        or world not in _sm_all_gather_supported_world_sizes()
+        or coordinator is None
+        or coordinator.spans_hosts
+    ):
+        return None
+    max_prefill_tokens = max(
+        max(config.prefill_capacities, default=0),
+        config.packed_prefill_max_tokens,
+    )
+    gather_rows = min(max_prefill_tokens, ENGRAM_SM_ALL_GATHER_MAX_ROWS)
+    if gather_rows < 1:
+        return None
+    return create_sm_all_gather_runtime(
+        group,
+        device,
+        max_bytes=gather_rows * 6144 * 2,
+        ipc=core_storage.peer_storage,
+    )
 
 
 def _capture_collective_target(*collectives):
@@ -2807,12 +2884,8 @@ def _prepare_rank_impl(
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
     coordinator = CollectivePreparation(group) if group is not None else None
-    load_engram_full = (
-        shard.world_size > 1
-        and not config.tiered_moe_offload.enabled
-        and max(max(config.prefill_capacities, default=0), config.packed_prefill_max_tokens) >= 512
-        and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
-        and (policy is None or policy.memory.engram_full_projection)
+    load_engram_full = _should_load_engram_full(
+        config, world_size=shard.world_size, coordinator=coordinator
     )
     from hyperflare_recipes.components.sm103 import is_sm103
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
@@ -3078,6 +3151,9 @@ def _prepare_rank_impl(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             verification_samples=verification_samples, load_engram_full=load_engram_full,
             small_ipc=small_ipc)
+        engram_gather_collective = _engram_gather_runtime(
+            config, group, device, coordinator=coordinator, core_storage=core_storage,
+            prefill_collective=prefill_collective, load_engram_full=load_engram_full)
         kv_collective = _kv_gather_runtime(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             prefill_collective=prefill_collective, small_ipc=small_ipc)
@@ -3374,7 +3450,8 @@ def _prepare_rank_impl(
             engram_chunk_rows=prefill_engram_chunk_rows,
             share_engram_residual=share_engram_residual,
             engram_full_projection=(
-                load_engram_full and _is_dma_runtime(prefill_collective)
+                load_engram_full
+                and (_is_dma_runtime(prefill_collective) or _sm_p2p_all_gather(engram_gather_collective))
             ),
         )
         split_count = 0 if policy is None else int(policy.memory.scratch_pool_split)
@@ -3446,7 +3523,7 @@ def _prepare_rank_impl(
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
             kv_runtime=kv_collective,
-            engram_gather_runtime=prefill_collective,
+            engram_gather_runtime=engram_gather_collective,
             examples=examples,
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
@@ -3895,6 +3972,7 @@ def _prepare_rank_impl(
         capture_collectives = _capture_collective_target(
             collective,
             prefill_collective,
+            engram_gather_collective,
             *(dcp_context.capture_collectives() if dcp_context is not None else ()),
         )
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
@@ -4058,13 +4136,13 @@ def _prepare_rank_impl(
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, h24_split_arrive,
-            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab,
+            collective, prefill_collective, engram_gather_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab,
             *(dcp_context.close_resources() if dcp_context is not None else ()),
             dcp_subgroup_closer,
             coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, engram_gather_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
              *(dcp_context.close_resources() if dcp_context is not None else ()),
              small_peer_slab, dcp_subgroup_closer,
              getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
