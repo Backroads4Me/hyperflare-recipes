@@ -197,6 +197,7 @@ def _make_stub_layer(*, engram=None, **overrides):
         pipelined_attn=None,
         row_shard_dma=False,
         row_shard_roce=False,
+        persistent_decode=None,
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -330,6 +331,7 @@ def test_configure_engram_side_l1_fail_closed_fallbacks():
         {"pipelined_attn": "full"},
         {"row_shard_dma": True},
         {"row_shard_roce": True},
+        {"persistent_decode": object()},
     ):
         eng_flag = _StubEngram()
         flag_layers = [_make_stub_layer(**flag_kw), _make_stub_layer(engram=eng_flag)]
@@ -643,6 +645,7 @@ def test_prepared_layer_unsplit_baseline_and_incompatible_rejection():
         ("defer_ffn_sinkhorn", True),
         ("pipelined_ffn", True),
         ("pipelined_attn", "full"),
+        ("persistent_decode", object()),
     ):
         bad_order: list[str] = []
         bad_layer, _, _ = _build_callable_l0_layer(
@@ -712,6 +715,8 @@ def _make_trace_engram(
     stage1_only: bool,
     reduce_handle: int,
     num_chunks: int = 1,
+    workspace_bytes: int = 64,
+    mxfp8_bases: bool = False,
 ) -> PreparedEngram:
     eng = object.__new__(PreparedEngram)
     eng.direct_local = True
@@ -728,13 +733,30 @@ def _make_trace_engram(
             ),
         ),
     )
-    eng.projection = SimpleNamespace(
-        allocate=lambda device: (
-            torch.empty((tokens, 25600), dtype=torch.bfloat16, device=device),
-            torch.empty((64,), dtype=torch.uint8, device=device),
-            None,
+    bases_layout = None
+    if mxfp8_bases:
+        from b12x.quantization import mxfp8
+
+        values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(tokens, 3072)
+        bases_layout = (
+            (values_shape, torch.float8_e4m3fn),
+            (row_shape, torch.uint8),
+            (mma_shape, torch.uint8),
         )
-    )
+
+    def _allocate(device):
+        partial = torch.empty((tokens, 25600), dtype=torch.bfloat16, device=device)
+        workspace = torch.empty((workspace_bytes,), dtype=torch.uint8, device=device)
+        bases = (
+            None
+            if bases_layout is None
+            else tuple(
+                torch.empty(shape, dtype=dtype, device=device) for shape, dtype in bases_layout
+            )
+        )
+        return partial, workspace, bases
+
+    eng.projection = SimpleNamespace(allocate=_allocate)
     eng.reduce = _make_fake_chunked_all_reduce(tokens, handle=reduce_handle, num_chunks=num_chunks)
     return eng
 
@@ -1679,13 +1701,39 @@ def _measure_lowered_live_bytes(fn) -> tuple[dict[str, int], int]:
     return live_by_op, peak
 
 
-@pytest.mark.parametrize("tokens", [1, 7, 28, 128])
-def test_lowered_storage_peak_live_scratch_delta(tokens):
+def _mxfp8_projection_workspace_bytes(
+    tokens: int, *, out_features: int = 25600, in_features: int = 3072, split_k: int = 1
+) -> int:
+    """Return the production b12x MXFP8 quantized-mode `_a16._layout` workspace size.
+
+    `PreparedEngram.projection` uses `activation_mode="auto"` without encoded rows
+    or `mxfp8_min_amax`, so it allocates no separate MXFP8 bases and b12x places the
+    activation values, scales, alpha, and split-K partials in this caller-provided
+    workspace. This model excludes optional Stream-K workspace at large `M` and
+    `a16` TC-GEMV modes at `T <= 64`.
+    """
+    value_bytes = tokens * in_features
+    scale_bytes = ((tokens + 127) // 128) * ((in_features // 32 + 3) // 4) * 512
+    scale_start = ((value_bytes + 255) // 256) * 256
+    alpha_start = ((scale_start + scale_bytes + 255) // 256) * 256
+    partial_start = alpha_start + 256
+    partial_bytes = max(
+        split_k * tokens * out_features * 4 if split_k > 1 else 0,
+        2 * min(tokens, 8) * out_features * 4,
+    )
+    return partial_start + partial_bytes
+
+
+@pytest.mark.parametrize(
+    ("tokens", "split_k"),
+    [(1, 1), (7, 1), (28, 1), (128, 1), (512, 1), (7, 4), (512, 2)],
+)
+def test_lowered_storage_peak_live_scratch_delta(tokens, split_k):
     """Measure exact dynamic live-buffer delta between stage-split and unsplit schedules in _lower_storage."""
     task_handle = 999_831
     side_task = _make_fake_side_task(task_handle)
     side_streams._TASKS[task_handle] = side_task
-    workspace_bytes = 64
+    workspace_bytes = _mxfp8_projection_workspace_bytes(tokens, split_k=split_k)
     try:
         token_ids = torch.zeros((tokens,), dtype=torch.int64)
         live_counts = torch.tensor([tokens], dtype=torch.int32)
@@ -1693,7 +1741,14 @@ def test_lowered_storage_peak_live_scratch_delta(tokens):
         pre_mix_in = torch.zeros((tokens, 4), dtype=torch.float32)
 
         def _make_run(defer_collective: bool):
-            eng = _make_trace_engram(tokens, side_task, stage1_only=defer_collective, reduce_handle=999_832)
+            eng = _make_trace_engram(
+                tokens,
+                side_task,
+                stage1_only=defer_collective,
+                reduce_handle=999_832,
+                workspace_bytes=workspace_bytes,
+                mxfp8_bases=False,
+            )
             l0, _ = _build_aot_l0_layer(tokens, side_task, reduce_handle=999_832, has_readiness_barrier=False)
             l0.engram_side = eng
             l0.engram_side_defer_collective = defer_collective
@@ -1726,16 +1781,19 @@ def test_lowered_storage_peak_live_scratch_delta(tokens):
         live_split, _ = _measure_lowered_live_bytes(_make_run(defer_collective=True))
         live_unsplit, _ = _measure_lowered_live_bytes(_make_run(defer_collective=False))
 
-        projected_bytes = tokens * 25600 * 2
+        reduction_bytes = tokens * 25600 * 2
         local_bytes = tokens * 3072 * 2
         barrier_bytes = 2 * 4  # two 1-element int32 operands
         anchor_bytes = tokens * 4  # Stage 1 launch/join anchor tensor
 
         # During Layer 0 Attention, stage-split avoids pre-allocating projected (saves 51,200 * T bytes).
-        assert live_split["flare::test_l1_engram_l0_attn"] == live_unsplit["flare::test_l1_engram_l0_attn"] - projected_bytes
+        assert live_split["flare::test_l1_engram_l0_attn"] == live_unsplit["flare::test_l1_engram_l0_attn"] - reduction_bytes
 
-        # During Layer 0 MoE, partial (51,200 * T B) cancels projected (51,200 * T B) byte-for-byte;
-        # only Stage 1's local lookup + workspace + barrier operands + anchor remain live across Layer 0 MoE.
+        # During Layer 0 MoE, both schedules hold one 51,200 * T reduction buffer (split's partial,
+        # unsplit's projected). Split retains Stage 1's local lookup, the production projection's
+        # `_a16._layout` workspace (which holds MXFP8 activations, scales, alpha, and partials),
+        # barrier operands, and anchor through its join and reduction; unsplit released those at the
+        # post-attention join.
         expected_moe_delta = local_bytes + workspace_bytes + barrier_bytes + anchor_bytes
         assert live_split["flare::test_l1_engram_l0_moe"] - live_unsplit["flare::test_l1_engram_l0_moe"] == expected_moe_delta
     finally:

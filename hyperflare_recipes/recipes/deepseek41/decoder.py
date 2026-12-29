@@ -5928,7 +5928,8 @@ class PreparedLayer:
                 workspace=workspace,
                 router_plan=self.router.plan,
                 reserve_sms=0 if reserve_sms is None else reserve_sms,
-                # Decode/verify/draft experts never overlap collectives; engram_side joins before attention_reduce.
+                # Decode/verify/draft experts never overlap collectives. Deferred Engram
+                # Stage 1 has no collective; otherwise engram_side joins before attention_reduce.
                 exact_reserve_sms=mode in ("decode", "verify", "draft"),
                 prequant_mxfp8=self.split_mhc,
             )
